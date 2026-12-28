@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 4.5
+    Shadow Tweaks 4.6
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -189,18 +189,30 @@ public class ShadowRoute {
             return r.Status != System.Net.NetworkInformation.IPStatus.Success ? -1 : Math.Abs(exact - r.RoundtripTime) < 3 ? exact : r.RoundtripTime;
         }
     }
-    // Where the time goes: address and shortest time of each stop on the way, like tracert. No answer: "|-1".
+    // Where the time goes: address and shortest time of each stop on the way, like tracert, but all stops at once. No answer: "|-1".
     public static string[] Stops(string host, int max) {
-        System.Net.IPAddress to = Find(host); List<string> o = new List<string>();
-        using (System.Net.NetworkInformation.Ping p = new System.Net.NetworkInformation.Ping()) for (int ttl = 1; ttl <= max; ttl++) {
-            string at = ""; double best = -1; bool end = false;
-            for (int i = 0, miss = 0; i < 6 && miss < 2; i++) {
-                Stopwatch w = Stopwatch.StartNew(); System.Net.NetworkInformation.PingReply r = p.Send(to, 800, new byte[32], new System.Net.NetworkInformation.PingOptions(ttl, true)); double ms = w.Elapsed.TotalMilliseconds; end = r.Status == System.Net.NetworkInformation.IPStatus.Success;
-                if (end || r.Status == System.Net.NetworkInformation.IPStatus.TtlExpired || r.Status == System.Net.NetworkInformation.IPStatus.TimeExceeded) { at = r.Address.ToString(); if (best < 0 || ms < best) best = ms; } else miss++;
-            }
-            o.Add(at + "|" + best.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)); if (end) break;
+        System.Net.IPAddress to = Find(host); string[] o = new string[max]; bool[] end = new bool[max]; List<System.Threading.Thread> all = new List<System.Threading.Thread>();
+        for (int i = 0; i < max; i++) {
+            int me = i; System.Threading.Thread t = new System.Threading.Thread(delegate() {
+                string at = ""; double best = -1;
+                using (System.Net.NetworkInformation.Ping p = new System.Net.NetworkInformation.Ping()) for (int k = 0, miss = 0; k < 6 && miss < 2; k++) {
+                    try {
+                        Stopwatch w = Stopwatch.StartNew(); System.Net.NetworkInformation.PingReply r = p.Send(to, 800, new byte[32], new System.Net.NetworkInformation.PingOptions(me + 1, true)); double ms = w.Elapsed.TotalMilliseconds; bool there = r.Status == System.Net.NetworkInformation.IPStatus.Success;
+                        if (there || r.Status == System.Net.NetworkInformation.IPStatus.TtlExpired || r.Status == System.Net.NetworkInformation.IPStatus.TimeExceeded) { at = r.Address.ToString(); if (best < 0 || ms < best) best = ms; if (there) end[me] = true; } else miss++;
+                    } catch { miss++; }
+                }
+                o[me] = at + "|" + best.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+            }); t.IsBackground = true; all.Add(t); t.Start();
         }
-        return o.ToArray();
+        foreach (System.Threading.Thread t in all) t.Join(6000);
+        List<string> way = new List<string>(); for (int i = 0; i < max; i++) { way.Add(o[i] ?? "|-1"); if (end[i]) return way.ToArray(); }
+        while (way.Count > 0 && way[way.Count - 1].StartsWith("|")) way.RemoveAt(way.Count - 1); return way.ToArray();
+    }
+    // The names of the routers on the way. Providers often write the city in them. "" when there is none in time.
+    public static string[] Names(string[] ips, int ms) {
+        string[] o = new string[ips.Length]; List<System.Threading.Thread> all = new List<System.Threading.Thread>(); Stopwatch w = Stopwatch.StartNew();
+        for (int i = 0; i < ips.Length; i++) { int me = i; o[i] = ""; if (ips[i] == "") continue; System.Threading.Thread t = new System.Threading.Thread(delegate() { try { string n = System.Net.Dns.GetHostEntry(ips[me]).HostName; if (n != ips[me]) o[me] = n; } catch { } }); t.IsBackground = true; all.Add(t); t.Start(); }
+        foreach (System.Threading.Thread t in all) t.Join((int)Math.Max(0, ms - w.ElapsedMilliseconds)); return (string[])o.Clone();
     }
     static System.Net.Sockets.Socket Open(System.Net.IPAddress a, int p, int ms) {
         System.Net.Sockets.Socket c = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
@@ -829,7 +841,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.5'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.6'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -7585,8 +7597,8 @@ function Test-STPing {
 }
 
 # ---------------------------------------------------------------------------
-#  Shadow Booster: the normal route of the internet provider against the route through Cloudflare's network (WARP, free). Measures both to the
-#  server region, keeps the better one while you play, and puts everything back afterwards. A paid booster has its own servers for this.
+#  Shadow Booster: the normal route of the internet provider against the route through Cloudflare's network (WARP, free) and the one through a server
+#  in Dallas that the user rents. Measures all to the server region, keeps the fastest while you play, and puts everything back afterwards.
 # ---------------------------------------------------------------------------
 $Global:STBoostHost = 'dynamodb.{0}.amazonaws.com'; $Global:STBoostPort = 80
 # The addresses Epic Games names for testing the ping to Fortnite ("Fortnite latency and ping troubleshooting"). They answer a normal ping: port 0.
@@ -7597,7 +7609,52 @@ function Get-STServer([string]$Code) {
     if ($Code -eq 'dallas') { return @{ Host = 'speedtest.dallas.linode.com'; Port = 0 } }
     return @{ Host = $Global:STBoostHost -f $Code; Port = $Global:STBoostPort }
 }
-function Get-STStops([string]$To) { return [ShadowRoute]::Stops($To, 6) }
+function Get-STStops([string]$To) { return [ShadowRoute]::Stops($To, 22) }
+function Get-STStopNames([string[]]$Ip) { return [ShadowRoute]::Names($Ip, 2500) }
+# Cities with big internet exchanges: name, place on the map, and how providers write them in the names of their routers.
+$Global:STCities = @('Dallas|32.8|-96.8|dllstx dlstx dfw dal dls dallas', 'Houston|29.8|-95.4|hstntx hstqtx iah hou houston', 'Austin|30.3|-97.7|austtx austin', 'San Antonio|29.4|-98.5|snantx snantxca sanantonio', 'El Paso|31.8|-106.5|elpstx elpaso', 'Lubbock|33.6|-101.9|lbcktx lubbock', 'Oklahoma City|35.5|-97.5|okcyok okc oklahoma', 'Tulsa|36.2|-95.9|tulsok tulsa', 'Little Rock|34.7|-92.3|ltrkar littlerock', 'New Orleans|30.0|-90.1|nworla neworleans',
+    'Kansas City|39.1|-94.6|kscymo mci kansascity', 'St. Louis|38.6|-90.2|stlsmo stl stlouis', 'Memphis|35.1|-90.0|mmphtn memphis', 'Nashville|36.2|-86.8|nsvltn bna nashville', 'Atlanta|33.7|-84.4|atlnga atlaga atl atlanta', 'Miami|25.8|-80.2|miamfl miauflws mia miami', 'Tampa|27.9|-82.5|tampfl tpa tampa', 'Jacksonville|30.3|-81.7|jcvlfl jax jacksonville', 'Charlotte|35.2|-80.8|chrlnc clt charlotte', 'Ashburn|39.0|-77.5|asbnva ashbva iad ash ashburn', 'Washington|38.9|-77.0|washdc dca washington', 'Philadelphia|40.0|-75.2|phlapa phl philadelphia',
+    'New York|40.7|-74.0|nycmny nwrknj nyc jfk lga ewr nyk newyork newark', 'Boston|42.4|-71.1|bstnma bos boston', 'Cleveland|41.5|-81.7|clevoh cle cleveland', 'Columbus|40.0|-83.0|clmboh cmh columbus', 'Detroit|42.3|-83.0|dtrtmi dtw detroit', 'Chicago|41.9|-87.6|chcgil chcjil cgcil ord chi chicago', 'Minneapolis|45.0|-93.3|mplsmn msp minneapolis', 'Denver|39.7|-105.0|dnvrco den denver', 'Salt Lake City|40.8|-111.9|slkcut slc saltlakecity', 'Phoenix|33.4|-112.1|phnxaz phx phoenix', 'Las Vegas|36.2|-115.1|lsvgnv lasvegas',
+    'Los Angeles|34.1|-118.2|lsanca lax losangeles', 'San Diego|32.7|-117.2|sndgca sandiego', 'San Jose|37.3|-121.9|snjsca sjc sjo sanjose', 'San Francisco|37.8|-122.4|snfcca sfo sanfrancisco', 'Sacramento|38.6|-121.5|scrmca sacramento', 'Portland|45.5|-122.7|ptldor pdx portland', 'Seattle|47.6|-122.3|sttlwa sea seattle', 'Toronto|43.7|-79.4|toroon yyz toronto', 'Montreal|45.5|-73.6|mtrlpq yul montreal', 'Vancouver|49.3|-123.1|vancbc yvr vancouver', 'Mexico City|19.4|-99.1|mexicocity', 'Queretaro|20.6|-100.4|qro queretaro', 'Monterrey|25.7|-100.3|mty monterrey',
+    'Sao Paulo|-23.5|-46.6|gru saopaulo', 'London|51.5|-0.1|lhr ldn lon london', 'Amsterdam|52.4|4.9|ams amsterdam', 'Frankfurt|50.1|8.7|fra ffm frankfurt', 'Paris|48.9|2.4|cdg paris', 'Madrid|40.4|-3.7|madrid', 'Milan|45.5|9.2|mxp milan', 'Zurich|47.4|8.5|zrh zurich', 'Vienna|48.2|16.4|vie vienna', 'Prague|50.1|14.4|prg prague', 'Warsaw|52.2|21.0|waw warsaw', 'Stockholm|59.3|18.1|arn sto stockholm', 'Copenhagen|55.7|12.6|cph copenhagen', 'Oslo|59.9|10.8|osl oslo', 'Helsinki|60.2|24.9|hel helsinki', 'Dublin|53.3|-6.3|dub dublin', 'Bahrain|26.0|50.5|bah bahrain', 'Dubai|25.2|55.3|dxb dubai',
+    'Mumbai|19.1|72.9|bom mumbai', 'Singapore|1.4|103.8|sin singapore', 'Hong Kong|22.3|114.2|hkg hongkong', 'Tokyo|35.7|139.7|nrt tyo tokyo', 'Osaka|34.7|135.5|kix osaka', 'Seoul|37.6|127.0|icn seoul', 'Sydney|-33.9|151.2|syd sydney', 'Melbourne|-37.8|145.0|melbourne', 'Johannesburg|-26.2|28.0|jnb johannesburg')
+# The city in the name of a router: ae1.cr2-dal3.example.net is in Dallas. The company's own name at the end does not count.
+function Get-STCity([string]$HostName) {
+    $p = @($HostName.ToLower().Split('.')); if ($p.Count -lt 3) { return }
+    if (-not $Global:STCityMap) { $Global:STCityMap = @{}; foreach ($c in $Global:STCities) { $n, $la, $lo, $w = $c.Split('|'); foreach ($x in $w.Split(' ')) { $Global:STCityMap[$x] = @{ Name = $n; Lat = [double]::Parse($la, [Globalization.CultureInfo]::InvariantCulture); Lon = [double]::Parse($lo, [Globalization.CultureInfo]::InvariantCulture) } } } }
+    foreach ($x in ($p[0..($p.Count - 3)] -join '-').Split('-_'.ToCharArray())) {
+        $m = [regex]::Match($x, '^([a-z]+)'); if (-not $m.Success) { continue }
+        $c = $Global:STCityMap[$m.Value]; if ($c) { return $c }
+        # The long codes of telephone companies are followed by more letters: dllstx976iw, dllatxl3
+        if ($m.Value.Length -gt 6) { $c = $Global:STCityMap[$m.Value.Substring(0, 6)]; if ($c) { return $c } }
+    }
+}
+function Get-STKm($A, $B) {
+    $r = [Math]::PI / 180; $h = [Math]::Pow([Math]::Sin(($B.Lat - $A.Lat) * $r / 2), 2) + [Math]::Cos($A.Lat * $r) * [Math]::Cos($B.Lat * $r) * [Math]::Pow([Math]::Sin(($B.Lon - $A.Lon) * $r / 2), 2)
+    return 12742 * [Math]::Asin([Math]::Min(1.0, [Math]::Sqrt($h)))
+}
+# Where the servers are. Epic Games only names the city for NA-Central; the other Fortnite places are the nearest big one of that region.
+$Global:STWhere = @{ 'dallas' = '32.8|-96.8'; 'us-east-1' = '38.9|-77.4'; 'us-east-2' = '40.0|-83.0'; 'us-west-1' = '37.4|-121.9'; 'us-west-2' = '45.8|-119.7'; 'ca-central-1' = '45.5|-73.6'; 'sa-east-1' = '-23.5|-46.6'; 'eu-west-1' = '53.3|-6.3'; 'eu-west-2' = '51.5|-0.1'; 'eu-central-1' = '50.1|8.7'; 'eu-north-1' = '59.3|18.1'; 'me-south-1' = '26.0|50.5'; 'ap-south-1' = '19.1|72.9'; 'ap-southeast-1' = '1.4|103.8'; 'ap-northeast-1' = '35.7|139.7'; 'ap-southeast-2' = '-33.9|151.2'
+    'F:nae' = '38.9|-77.4'; 'F:nac' = '32.8|-96.8'; 'F:naw' = '37.4|-121.9'; 'F:eu' = '50.1|8.7'; 'F:br' = '-23.5|-46.6'; 'F:oce' = '-33.9|151.2'; 'F:asia' = '35.7|139.7'; 'F:me' = '26.0|50.5' }
+function Get-STSpot([string]$Code) { $la, $lo = ([string]$Global:STWhere[$Code]).Split('|'); if ($la) { return @{ Lat = [double]::Parse($la, [Globalization.CultureInfo]::InvariantCulture); Lon = [double]::Parse($lo, [Globalization.CultureInfo]::InvariantCulture) } } }
+# The cities on the way, in order. Light needs 1 ms there and back for 100 km, so a stop that answers faster than that cannot be where its name says.
+function Get-STWay([array]$Stops, [array]$Names) {
+    $way = @(); $from = $null
+    for ($i = 0; $i -lt $Stops.Count; $i++) {
+        $c = Get-STCity ([string]$Names[$i]); if (-not $c) { continue }
+        $ms = [double]::Parse($Stops[$i].Split('|')[1], [Globalization.CultureInfo]::InvariantCulture)
+        if (-not $from) { $from = $c } elseif ((Get-STKm $from $c) -gt $ms * 100 + 60) { continue }
+        if (-not $way.Count -or $way[-1].Name -ne $c.Name) { $way += @{ Name = $c.Name; Lat = $c.Lat; Lon = $c.Lon; Ms = $ms } }
+    }
+    return $way
+}
+# The city that makes the way longer than it has to be, when it is more than 300 km out of the way.
+function Get-STDetour([array]$Way, $To) {
+    if ($Way.Count -lt 2 -or -not $To) { return }
+    $best = $null; $straight = Get-STKm $Way[0] $To
+    foreach ($c in @($Way | Select-Object -Skip 1)) { $more = (Get-STKm $Way[0] $c) + (Get-STKm $c $To) - $straight; if ($more -gt 300 -and (-not $best -or $more -gt $best.Km)) { $best = @{ Name = $c.Name; Km = $more; Ms = $more / 100 } } }
+    return $best
+}
 # Splits the lowest ping into three parts: PC to router, router to the provider, provider to the server. -1: could not be told apart.
 function Get-STPingParts([array]$Stops, [double]$Low) {
     $router = -1.0; $line = -1.0
@@ -7616,10 +7673,13 @@ function Get-STPingParts([array]$Stops, [double]$Low) {
 }
 # What stands between this ping and 10 ms, and what helps. 1 ms per 100 km of fiber, real routes about twice the distance in a straight line (arXiv 1811.10737);
 # first stop of a fiber line about 1.5 ms, cable about 7, DSL 4 to 24 (measured lists), a network cable to the router about 0.5.
-function Get-STPingAdvice($Parts, [double]$Ping, [bool]$Cable, [bool]$Fortnite) {
+function Get-STPingAdvice($Parts, [double]$Ping, [bool]$Cable, [bool]$Fortnite, [double]$Km = -1) {
     $best = $Parts.Low - [Math]::Max(0.0, $Parts.Home - 0.5); $say = @()
     if ($Ping -lt 10.5) { return '10 ms reached: you are at {0:N0} ms.' -f $Ping }
-    if ($best -lt 10.5) { $say += '10 ms is possible here. You are at {0:N0} ms, and about {1:N0} ms is the lowest your line and the distance allow.' -f $Ping, $best }
+    # The same line with a route of normal length to a server this far away
+    $direct = 99.0; if ($Km -ge 0) { $direct = 0.5 + [Math]::Max(0.0, $Parts.Line) + $Km * 0.021 }
+    if ($best -ge 10.5 -and $direct -lt 10.5) { $say += '10 ms looks possible with a more direct route. The server is about {0:N0} km away, and a direct route of that length takes about {1:N0} ms on your line. You are at {2:N0} ms. Another route can get you there: Cloudflare, or your own server in Dallas if you play there.' -f ([Math]::Round($Km / 10) * 10), $direct, $Ping }
+    elseif ($best -lt 10.5) { $say += '10 ms is possible here. You are at {0:N0} ms, and about {1:N0} ms is the lowest your line and the distance allow.' -f $Ping, $best }
     else { $say += '10 ms is not possible to this server from here: about {0:N0} ms is the lowest your line and the distance allow. No tweak gets below that.' -f $best }
     if ($Parts.Home -ge 2.5) {
         if ($Cable) { $say += 'At home: your router needs {0:N0} ms to answer. That is a lot for a network cable. Pause downloads and streams on other devices, or restart the router.' -f $Parts.Home }
@@ -7631,17 +7691,20 @@ function Get-STPingAdvice($Parts, [double]$Ping, [bool]$Cable, [bool]$Fortnite) 
     return $say
 }
 function Get-STWarpExe { $f = Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe'; if (Test-Path -LiteralPath $f) { return $f } }
-function Invoke-STWarp([string]$What) {
-    $i = New-Object Diagnostics.ProcessStartInfo (Get-STWarpExe), $What
+# One command line program: what it said. In goes to its input.
+function Invoke-STTool([string]$Exe, [string]$What, [string]$In = '', [string]$Late = '') {
+    $i = New-Object Diagnostics.ProcessStartInfo $Exe, $What
     $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true
     $p = [Diagnostics.Process]::Start($i)
     try {
-        # It asks to accept its terms when that was never done. That is up to the user, so no answer is sent.
+        if ($In) { $p.StandardInput.Write($In) }
         $p.StandardInput.Close(); $o = $p.StandardOutput.ReadToEndAsync(); $x = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch { }; throw 'Cloudflare WARP does not answer. Open it once from the Start menu, accept its terms, and boost again.' }
+        if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch { }; throw $(if ($Late) { $Late } else { "$([IO.Path]::GetFileName($Exe)) does not answer." }) }
         return "$($o.Result) $($x.Result)".Trim()
     } finally { $p.Dispose() }
 }
+# It asks to accept its terms when that was never done. That is up to the user, so no answer is sent.
+function Invoke-STWarp([string]$What) { return (Invoke-STTool (Get-STWarpExe) $What '' 'Cloudflare WARP does not answer. Open it once from the Start menu, accept its terms, and boost again.') }
 function Test-STWarpOn { return ((Invoke-STWarp 'status') -match ':\s*Connected\b') }
 function Set-STWarp([bool]$On) {
     if ($On -and (Invoke-STWarp 'status') -match 'Registration Missing') { [void](Invoke-STWarp 'registration new') }
@@ -7649,13 +7712,163 @@ function Set-STWarp([bool]$On) {
     for ($i = 0; $i -lt 40; $i++) { if ((Test-STWarpOn) -eq $On) { Start-Sleep -Milliseconds 1500; return }; Start-Sleep -Milliseconds 500 }
     throw "Cloudflare WARP did not $(if ($On) { 'connect' } else { 'disconnect' }). Open it once from the Start menu, accept its terms, and boost again. It said: $say"
 }
+# Where traffic enters Cloudflare's network, as an airport code: colo=DFW
+function Get-STWarpCity {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $q = [Net.HttpWebRequest]::Create('https://1.1.1.1/cdn-cgi/trace'); $q.Timeout = 3000; $q.ReadWriteTimeout = 3000; $a = $q.GetResponse()
+        try { $t = (New-Object IO.StreamReader $a.GetResponseStream()).ReadToEnd() } finally { $a.Close() }
+        return (Get-STCity ([regex]::Match($t, '(?m)^colo=(\w+)').Groups[1].Value + '.colo.net'))
+    } catch { Write-STLog "boost: Cloudflare entrance: $(Get-STWhy $_)" }
+}
+# ----- Your own server in Dallas. A booster like ExitLag rents servers near the games; this does the same with one server and WireGuard, which is free.
+$Global:STDallas = 'ShadowDallas'
+function Get-STWgDir { return (Join-Path $env:ProgramFiles 'WireGuard') }
+function Get-STWgExe([string]$Name = 'wireguard.exe') { $f = Join-Path (Get-STWgDir) $Name; if (Test-Path -LiteralPath $f) { return $f } }
+# A link is everything one PC needs: address of the server, its public key, the key of this PC and its number. As a code it can go to another PC.
+function ConvertTo-STDallasCode($L) { return 'DALLAS-' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($L.Ip)|$($L.Pub)|$($L.Key)|$($L.N)")) }
+function Test-STDallasIp([string]$Ip) {
+    $a = $null; if ($Ip -notmatch '^\d{1,3}(\.\d{1,3}){3}\z' -or -not [Net.IPAddress]::TryParse($Ip, [ref]$a)) { return $false }
+    return ($Ip -notmatch '^(0|10|127|22[4-9]|2[3-5]\d)\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\.')
+}
+function ConvertFrom-STDallasCode([string]$Code) {
+    $m = [regex]::Match(($Code -replace '\s', ''), '^DALLAS-([A-Za-z0-9+/=]{40,400})\z'); if (-not $m.Success) { return }
+    try { $p = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($m.Groups[1].Value)).Split('|') } catch { return }
+    # Every part goes into a settings file, so nothing else than these exact forms gets through.
+    if ($p.Count -ne 4 -or -not (Test-STDallasIp $p[0]) -or $p[1] -notmatch '^[A-Za-z0-9+/]{43}=\z' -or $p[2] -notmatch '^[A-Za-z0-9+/]{43}=\z' -or $p[3] -notmatch '^([2-9]|1[01])\z') { return }
+    return @{ Ip = $p[0]; Pub = $p[1]; Key = $p[2]; N = [int]$p[3] }
+}
+# Keys for the server and for ten PCs, made here by WireGuard itself. The server gets only the public ones of the PCs.
+function New-STDallasServer {
+    $wg = Get-STWgExe 'wg.exe'; if (-not $wg) { throw 'Install WireGuard first.' }
+    $make = { $k = Invoke-STTool $wg 'genkey'; $p = Invoke-STTool $wg 'pubkey' $k; foreach ($x in $k, $p) { if ($x -notmatch '^[A-Za-z0-9+/]{43}=\z') { throw "WireGuard could not make a key: $x" } }; return @{ Key = $k; Pub = $p } }
+    $s = & $make; $pcs = @(1..10 | ForEach-Object { & $make })
+    $peers = @(for ($i = 0; $i -lt 10; $i++) { "[Peer]`nPublicKey = $($pcs[$i].Pub)`nAllowedIPs = 10.66.66.$($i + 2)/32" }) -join "`n"
+    return @{ Ip = ''; Pub = $s.Pub; PcKeys = @($pcs | ForEach-Object { $_.Key }); Given = 0; Script = $Global:STDallasScript.Replace("`r", '').Replace('@KEY@', $s.Key).Replace('@PEERS@', $peers) }
+}
+# The 169.254 line keeps people who use the server away from the page where the host shows this text, with the server's key in it.
+$Global:STDallasScript = @'
+#!/bin/bash
+# Shadow Booster: your own server. For Ubuntu 22.04 or 24.04 and Debian 12.
+# Keep this text to yourself: the key of your server is in it.
+set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o DPkg::Lock::Timeout=300 update
+apt-get -o DPkg::Lock::Timeout=300 install -y wireguard-tools iptables
+net=$(ip -4 route show default | awk '{print $5; exit}')
+umask 077
+mkdir -p /etc/wireguard
+cat > /etc/wireguard/wg0.conf <<END
+[Interface]
+Address = 10.66.66.1/24
+ListenPort = 51820
+PrivateKey = @KEY@
+PostUp = iptables -I INPUT -p udp --dport 51820 -j ACCEPT
+PostUp = iptables -I INPUT -i %i -p icmp -j ACCEPT
+PostUp = iptables -I FORWARD -i %i -o $net -j ACCEPT
+PostUp = iptables -I FORWARD -i $net -o %i -m state --state RELATED,ESTABLISHED -j ACCEPT
+PostUp = iptables -I FORWARD -i %i -d 169.254.0.0/16 -j DROP
+PostUp = iptables -I FORWARD -i %i -o %i -j DROP
+PostUp = iptables -t nat -A POSTROUTING -s 10.66.66.0/24 -o $net -j MASQUERADE
+PostDown = iptables -D INPUT -p udp --dport 51820 -j ACCEPT
+PostDown = iptables -D INPUT -i %i -p icmp -j ACCEPT
+PostDown = iptables -D FORWARD -i %i -o $net -j ACCEPT
+PostDown = iptables -D FORWARD -i $net -o %i -m state --state RELATED,ESTABLISHED -j ACCEPT
+PostDown = iptables -D FORWARD -i %i -d 169.254.0.0/16 -j DROP
+PostDown = iptables -D FORWARD -i %i -o %i -j DROP
+PostDown = iptables -t nat -D POSTROUTING -s 10.66.66.0/24 -o $net -j MASQUERADE
+@PEERS@
+END
+echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/99-shadow-booster.conf
+sysctl -p /etc/sysctl.d/99-shadow-booster.conf
+systemctl enable --now wg-quick@wg0
+'@
+# Two halves in place of 0.0.0.0/0: that would also switch on WireGuard's block for everything outside the tunnel, printers and other PCs at home included.
+function Get-STDallasConf($L) { return "[Interface]`r`nPrivateKey = $($L.Key)`r`nAddress = 10.66.66.$($L.N)/32`r`n`r`n[Peer]`r`nPublicKey = $($L.Pub)`r`nEndpoint = $($L.Ip):51820`r`nAllowedIPs = 0.0.0.0/1, 128.0.0.0/1`r`nPersistentKeepalive = 25`r`n" }
+function Test-STDallasThere { $wg = Get-STWgExe 'wg.exe'; return [bool]($wg -and (Invoke-STTool $wg 'show interfaces') -match "\b$($Global:STDallas)\b") }
+function Set-STDallas([bool]$On, $L = $null) {
+    $exe = Get-STWgExe; $f = Join-Path $ST.Data "$($Global:STDallas).conf"
+    if (-not $On) {
+        if (Test-STDallasThere) {
+            $say = Invoke-STTool $exe "/uninstalltunnelservice $($Global:STDallas)"
+            for ($i = 0; $i -lt 30 -and (Test-STDallasThere); $i++) { Start-Sleep -Milliseconds 500 }
+            if (Test-STDallasThere) { throw "The way through your Dallas server could not be switched off. Open WireGuard from the Start menu and remove $($Global:STDallas) there. It said: $say" }
+            Start-Sleep -Milliseconds 700
+        }
+        if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
+        return
+    }
+    # The key is in this file, so only Windows itself and administrators may read it, from before anything is in it.
+    [IO.File]::WriteAllText($f, ''); [void](Invoke-STTool 'icacls.exe' "`"$f`" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F"); [IO.File]::WriteAllText($f, (Get-STDallasConf $L))
+    try {
+        $say = Invoke-STTool $exe "/installtunnelservice `"$f`""
+        # WireGuard makes it start with Windows. After a power cut that could leave the PC on a dead server with no internet, so it only starts by hand.
+        Set-Service -Name "WireGuardTunnel`$$($Global:STDallas)" -StartupType Manual -ErrorAction Stop
+        for ($i = 0; $i -lt 20; $i++) { if ((Invoke-STTool (Get-STWgExe 'wg.exe') "show $($Global:STDallas) latest-handshakes") -match '=\s+[1-9]\d*\s*$') { Start-Sleep -Milliseconds 700; return }; Start-Sleep -Milliseconds 500 }
+        throw "Your Dallas server ($($L.Ip)) does not answer. Is it switched on, and was the script pasted in when you made it? A new server needs about 3 minutes. $say"
+    } catch { $x = $_; try { Set-STDallas $false } catch { Write-STLog "boost: $(Get-STWhy $_)" }; throw $x }
+}
+function Set-STRouteOn([string]$Route, [bool]$On, $L) { if ($Route -eq 'Warp') { Set-STWarp $On } elseif ($Route -eq 'Dallas') { Set-STDallas $On $L } }
+# ----- Ten things that raise the ping. First what can be read on this PC, before any route is changed.
+$Global:STLoaders = @{ steam = 'Steam'; EpicGamesLauncher = 'Epic Games Launcher'; 'Battle.net' = 'Battle.net'; EADesktop = 'EA app'; upc = 'Ubisoft Connect'; UbisoftConnect = 'Ubisoft Connect'; XboxPcApp = 'Xbox app'; OneDrive = 'OneDrive'; Dropbox = 'Dropbox'; GoogleDriveFS = 'Google Drive'; iCloudDrive = 'iCloud Drive'; qbittorrent = 'qBittorrent'; uTorrent = 'uTorrent'; BitTorrent = 'BitTorrent'; obs64 = 'OBS'; Medal = 'Medal' }
+function Get-STNetBytes {
+    $d = 0.0; $u = 0.0
+    foreach ($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) { try { if ([string]$n.OperationalStatus -eq 'Up' -and [string]$n.NetworkInterfaceType -notin 'Loopback', 'Tunnel' -and $n.GetIPProperties().GatewayAddresses.Count) { $s = $n.GetIPv4Statistics(); $d += $s.BytesReceived; $u += $s.BytesSent } } catch { } }
+    return $d, $u
+}
+function Get-STPingFacts {
+    $f = @{ Down = -1.0; Up = -1.0; Apps = @(); Vpn = ''; Scan = $null }
+    try { $a = Get-STNetBytes; $w = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds 1500; $b = Get-STNetBytes; $f.Down = ($b[0] - $a[0]) * 8e-6 / $w.Elapsed.TotalSeconds; $f.Up = ($b[1] - $a[1]) * 8e-6 / $w.Elapsed.TotalSeconds } catch { Write-STLog "boost: load: $(Get-STWhy $_)" }
+    try { $f.Apps = @(Get-Process -ErrorAction Stop | ForEach-Object { $Global:STLoaders[[string]$_.Name] } | Where-Object { $_ } | Sort-Object -Unique) } catch { }
+    try { $f.Vpn = [string]@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { [string]$_.OperationalStatus -eq 'Up' -and "$($_.Name) $($_.Description)" -notmatch "$($Global:STDallas)|WARP|Pseudo|Teredo|ISATAP|6to4|WAN Miniport" -and ([string]$_.NetworkInterfaceType -eq 'Ppp' -or "$($_.Name) $($_.Description)" -match 'VPN|WireGuard|Wintun|TAP-|OpenVPN|NordLynx|Mullvad|Surfshark|Proton|ExitLag|GearUP|Hamachi|Radmin') } | ForEach-Object { $_.Name })[0] } catch { }
+    try { $f.Scan = Get-STNetScan } catch { Write-STLog "boost: scan: $(Get-STWhy $_)" }
+    return $f
+}
+# State: ok, bad (raises your ping and can be changed), far (raises it, but no setting changes it), none (not measured). Number 7 and 10 are filled in by the window.
+function Get-STPingChecks($F, $R, [bool]$Cable) {
+    $o = New-Object System.Collections.ArrayList; $p = $R.Parts; $w = $null; $gw = $null; if ($F.Scan) { $w = $F.Scan.Wifi; $gw = $F.Scan.Router }
+    $home0 = -1.0; if ($p) { $home0 = [double]$p.Home }
+    $add = { param($n, $st, $say, $ms = 0.0) [void]$o.Add(@{ Name = $n; State = $st; Say = $say; Ms = [double]$ms }) }
+    if ($Cable) { & $add 'Cable or Wi-Fi' 'ok' 'You are on a network cable. That is the best there is.' }
+    elseif ($home0 -ge 0 -and $home0 -lt 2) { & $add 'Cable or Wi-Fi' 'bad' 'You are on Wi-Fi. It is fast right now, but Wi-Fi can spike at any moment. A network cable does not.' }
+    elseif ($home0 -ge 0) { & $add 'Cable or Wi-Fi' 'bad' ('You are on Wi-Fi: {0:N0} ms to your router. A network cable takes under 1 ms and has no Wi-Fi spikes.' -f $home0) ([Math]::Max(0.0, $home0 - 0.5)) }
+    else { & $add 'Cable or Wi-Fi' 'bad' 'You are on Wi-Fi. A network cable to the router takes under 1 ms and has no Wi-Fi spikes.' }
+    if (-not $gw -or $gw.Avg -lt 0) { & $add 'Your router' 'none' 'Your router does not answer a ping, so it could not be measured. Many do that; it is fine.' }
+    elseif ($gw.Loss -gt 0 -and -not $gw.Limited) { & $add 'Your router' 'bad' "$($gw.Loss)% of the answers from your router got lost. Check the cable, or move closer to the router." }
+    elseif ($gw.Jitter -gt 4 -or ($Cable -and $gw.Avg -gt 3)) { & $add 'Your router' 'bad' "Your router's answers jump by $($gw.Jitter) ms. Restart it, and pause downloads and streams on other devices." }
+    else { & $add 'Your router' 'ok' "Steady: $($gw.Avg) ms, and it changes by $($gw.Jitter) ms." }
+    if ($Cable) { & $add 'Wi-Fi signal' 'ok' 'Not in use, because you are on a cable.' }
+    elseif (-not $w) { & $add 'Wi-Fi signal' 'none' 'Windows did not say how good the signal is.' }
+    elseif ($w.Band -eq '2.4 GHz') { & $add 'Wi-Fi signal' 'bad' 'You are on 2.4 GHz, which is slow and crowded. Pick the 5 GHz or 6 GHz network of your router.' }
+    elseif (($w.Rssi -lt -67) -or ($w.Signal -gt 0 -and $w.Signal -lt 60)) { & $add 'Wi-Fi signal' 'bad' 'The signal is weak. Move closer to the router or clear the line between you.' }
+    elseif ($w.Strong -ge 2) { & $add 'Wi-Fi signal' 'bad' "$($w.Strong) strong networks nearby use your channel ($($w.Channel)). Pick another channel in your router." }
+    else { & $add 'Wi-Fi signal' 'ok' "Good signal on $($w.Band)." }
+    $apps = ''; if ($F.Apps.Count) { $apps = " Open programs that often do this: $(@($F.Apps | Select-Object -First 4) -join ', ')." }
+    if ($F.Down -lt 0) { & $add 'Downloads and uploads' 'none' 'Could not be measured.' }
+    elseif ($F.Down -gt 2 -or $F.Up -gt 0.5) { & $add 'Downloads and uploads' 'bad' ('This PC was loading before you boosted: {0:N1} Mbit/s down, {1:N1} up.{2} Pause them while you play.' -f $F.Down, $F.Up, $apps) }
+    else { & $add 'Downloads and uploads' 'ok' 'Nothing big was loading on this PC.' }
+    if ($R.Paused) { & $add 'Windows downloads' 'ok' "$($R.Paused) background download(s) of Windows are paused until you stop the boost." } else { & $add 'Windows downloads' 'ok' 'Windows is not downloading in the background.' }
+    if ($F.Vpn) { & $add 'Another VPN or booster' 'bad' "$($F.Vpn) is on. If your game goes through it, everything takes a detour. Turn it off while you play." } else { & $add 'Another VPN or booster' 'ok' 'None is on.' }
+    & $add 'Ping tweaks' 'none' ''
+    if (-not $p -or $p.Line -lt 0) { & $add 'Your internet line' 'none' 'The first station of your provider does not answer, so it could not be measured.' }
+    elseif ($p.Line -ge 5) { & $add 'Your internet line' 'far' ('{0:N0} ms before the traffic has left your provider''s first station. Only the provider can change that: fiber takes 1 to 2 ms.' -f $p.Line) $p.Line }
+    else { & $add 'Your internet line' 'ok' ('Fast: {0:N0} ms to your provider.' -f $p.Line) }
+    $use = $R[$R.Use]; $won = 0.0; if ($R.Use -ne 'Normal' -and $R.Normal.Ping -ge 0) { $won = $R.Normal.Ping - $use.Ping }
+    if ($won -ge 1) { & $add 'The way to the server' 'ok' ('The boosted route saves {0:N0} ms on the way.' -f $won) }
+    elseif ($R.Detour) { & $add 'The way to the server' 'bad' ('Your provider sends you through {0}, about {1:N0} km out of the way. Another route can avoid that: your own Dallas server or Cloudflare.' -f $R.Detour.Name, ([Math]::Round($R.Detour.Km / 50) * 50)) $R.Detour.Ms }
+    elseif ($p -and $p.Way -ge 8) { & $add 'The way to the server' 'far' ('{0:N0} ms from your provider to the server. Only a nearer server shortens that.' -f $p.Way) $p.Way }
+    else { & $add 'The way to the server' 'ok' 'Short and direct.' }
+    & $add 'Ping while the line is busy' 'none' ''
+    return $o.ToArray()
+}
 function Measure-STRoute([string]$To, [int]$Port) { $m = [ShadowRoute]::Measure($To, $Port, 20, 120); return @{ Ping = $m[0]; Jitter = $m[1]; Loss = $m[2]; Low = $m[3]; Cost = $m[0] + 2 * $m[1] + 10 * $m[2] } }
-function Start-STBoost([string]$Region) {
+function Start-STBoost([string]$Region, [string]$Code = '') {
     Stop-STBoost
-    $warp = [bool](Get-STWarpExe); $was = $false
+    $warp = [bool](Get-STWarpExe); $was = $false; $own = $null
+    if ($Code -and (Get-STWgExe)) { $own = ConvertFrom-STDallasCode $Code }
     if ($warp) { try { $was = Test-STWarpOn } catch { } }
     # Written down first, so a crash or a power cut in between is put right at the next start.
-    $ST.Store.boost = @{ was = $was; warp = $warp; bits = @() }; Save-STStore
+    $ST.Store.boost = @{ was = $was; warp = $warp; dallas = [bool]$own; bits = @() }; Save-STStore
     try {
         if ($was) { Set-STWarp $false }
         $fort = $Region -like 'F:*'
@@ -7668,39 +7881,58 @@ function Start-STBoost([string]$Region) {
             if ($n -lt 0) { throw 'No server answered. Check your internet connection and your firewall.' }
             $Region = $all[$n]
         }
+        Set-STProgress 'Checking 10 things that raise your ping...'
+        $facts = Get-STPingFacts
         $s = Get-STServer $Region; $to = $s.Host; $port = $s.Port
         Set-STProgress 'Measuring your normal route...'
         $place = [string]@($Global:STRegions.Keys | Where-Object { $Global:STRegions[$_] -eq $Region })[0]
         if ($fort) { $place = 'Fortnite ' + @($Global:STFortnite.Keys | Where-Object { "F:$($Global:STFortnite[$_])" -eq $Region })[0] }
-        $r = @{ Region = $Region; Place = $place; Fortnite = $fort; To = $to; Port = $port; Normal = $null; Warp = $null; Use = 'Normal'; Why = ''; Paused = 0; Parts = $null; Advice = @() }
+        $r = @{ Region = $Region; Place = $place; Fortnite = $fort; To = $to; Port = $port; Normal = $null; Warp = $null; Dallas = $null; Use = 'Normal'; Why = @{}; Paused = 0; Parts = $null; Advice = @(); Way = @(); Stops = 0; Detour = $null; Entry = $null; Hop = -1.0; Checks = @() }
         $stops = @()
         for ($i = 0; $i -lt 3; $i++) { $r.Normal = Measure-STRoute $to $port; if ($r.Normal.Ping -ge 0) { break }; Start-Sleep -Seconds 2 }
-        if ($r.Normal.Ping -ge 0) { try { Set-STProgress 'Looking where your ping comes from...'; $stops = @(Get-STStops $to) } catch { Write-STLog "boost: stops on the way: $(Get-STWhy $_)" } }
-        if ($warp) {
+        if ($r.Normal.Ping -ge 0) {
             try {
-                Set-STProgress 'Switching to the Cloudflare route. The connection changes for a moment...'
-                Set-STWarp $true
-                Set-STProgress 'Measuring the Cloudflare route...'
-                $r.Warp = Measure-STRoute $to $port
-            } catch { $r.Why = Get-STWhy $_ }
-            # Less than 2 ms is inside the noise, and then the normal route is the simpler one.
-            if ($r.Warp -and $r.Warp.Ping -ge 0 -and ($r.Normal.Ping -lt 0 -or $r.Warp.Cost -lt $r.Normal.Cost - 2)) { $r.Use = 'Warp' }
-            elseif (Test-STWarpOn) { Set-STWarp $false }
+                Set-STProgress 'Following the way to the server...'
+                $stops = @(Get-STStops $to); $r.Stops = $stops.Count
+                $r.Way = @(Get-STWay $stops @(Get-STStopNames ([string[]]@($stops | ForEach-Object { $_.Split('|')[0] })))); $r.Detour = Get-STDetour $r.Way (Get-STSpot $Region)
+            } catch { Write-STLog "boost: stops on the way: $(Get-STWhy $_)" }
         }
-        if ($r[$r.Use].Ping -lt 0) { throw "The servers in this region did not answer. Pick another region or check your internet connection. $($r.Why)" }
-        # Home and line are the same on both routes. Only the way behind them differs.
-        if ($stops.Count) { $r.Parts = Get-STPingParts $stops $r[$r.Use].Low; $r.Advice = @(Get-STPingAdvice $r.Parts $r[$r.Use].Ping ([bool]$ST.Hw.Cable) $fort) }
+        # Every other route is switched on, measured and switched off again; the best one comes back at the end.
+        $on = ''; $best = $r.Normal
+        foreach ($k in @(@('Warp', 'Cloudflare', $warp), @('Dallas', 'Dallas server', [bool]$own))) {
+            if (-not $k[2]) { continue }
+            try {
+                if ($on) { $x = $on; $on = ''; Set-STRouteOn $x $false }
+                Set-STProgress "Switching to the $($k[1]) route. The connection changes for a moment..."
+                Set-STRouteOn $k[0] $true $own; $on = $k[0]
+                Set-STProgress "Measuring the $($k[1]) route..."
+                $r[$k[0]] = Measure-STRoute $to $port
+                if ($on -eq 'Warp') { $r.Entry = Get-STWarpCity } else { $r.Hop = (Get-STDallasHop) }
+                # Less than 2 ms is inside the noise, and then the simpler route is the better one.
+                $m = $r[$k[0]]; if ($m.Ping -ge 0 -and ($best.Ping -lt 0 -or $m.Cost -lt $best.Cost - 2)) { $r.Use = $k[0]; $best = $m }
+            } catch { $r.Why[$k[0]] = Get-STWhy $_ }
+        }
+        if ($on -ne $r.Use) {
+            if ($on) { Set-STRouteOn $on $false }
+            if ($r.Use -ne 'Normal') { Set-STProgress 'Switching to the fastest route...'; try { Set-STRouteOn $r.Use $true $own } catch { $r.Why[$r.Use] = Get-STWhy $_; $r.Use = 'Normal' } }
+        }
+        if ($r[$r.Use].Ping -lt 0) { throw "The servers in this region did not answer. Pick another region or check your internet connection. $($r.Why.Values -join ' ')" }
+        # Home and line are the same on every route. Only the way behind them differs.
+        if ($stops.Count) { $r.Parts = Get-STPingParts $stops $r[$r.Use].Low; $km = -1.0; if ($r.Way.Count) { $km = Get-STKm $r.Way[0] (Get-STSpot $Region) }; $r.Advice = @(Get-STPingAdvice $r.Parts $r[$r.Use].Ping ([bool]$ST.Hw.Cable) $fort $km) }
         try {
             $jobs = @(Get-BitsTransfer -AllUsers -ErrorAction Stop | Where-Object { [string]$_.JobState -in 'Transferring', 'Connecting', 'Queued' })
             foreach ($j in $jobs) { [void](Suspend-BitsTransfer -BitsJob $j -ErrorAction Stop); $ST.Store.boost.bits += [string]$j.JobId; Save-STStore; $r.Paused++ }
         } catch { Write-STLog "boost: background downloads: $(Get-STWhy $_)" }
-        Write-STLog "BOOST $Region normal $([int]$r.Normal.Ping) ms, Cloudflare $(if ($r.Warp) { [int]$r.Warp.Ping } else { '-' }) ms, uses $($r.Use), paused $($r.Paused), home/line/way $(if ($r.Parts) { ($r.Parts.Home, $r.Parts.Line, $r.Parts.Way | ForEach-Object { [int]$_ }) -join '/' }) $($r.Why)"
+        $r.Checks = @(Get-STPingChecks $facts $r ([bool]$ST.Hw.Cable))
+        Write-STLog "BOOST $Region normal $([int]$r.Normal.Ping) ms, Cloudflare $(if ($r.Warp) { [int]$r.Warp.Ping } else { '-' }) ms, Dallas server $(if ($r.Dallas) { [int]$r.Dallas.Ping } else { '-' }) ms, uses $($r.Use), paused $($r.Paused), home/line/way $(if ($r.Parts) { ($r.Parts.Home, $r.Parts.Line, $r.Parts.Way | ForEach-Object { [int]$_ }) -join '/' }), through $(@($r.Way | ForEach-Object { $_.Name }) -join ' > ') $($r.Why.Values -join ' ')"
         return $r
     } catch { $x = $_; Stop-STBoost; throw $x }
 }
+function Get-STDallasHop { return [ShadowRoute]::Measure('10.66.66.1', 0, 5, 40)[3] }
 function Stop-STBoost {
     $b = $ST.Store.boost
     if (-not $b.Count) { return }
+    if ($b.dallas) { try { Set-STDallas $false } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
     if ($b.warp -and (Get-STWarpExe)) { try { if ((Test-STWarpOn) -ne [bool]$b.was) { Set-STWarp ([bool]$b.was) } } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
     $ids = @($b.bits | Where-Object { $_ })
     if ($ids.Count) { try { foreach ($j in @(Get-BitsTransfer -AllUsers -ErrorAction Stop | Where-Object { $ids -contains [string]$_.JobId -and [string]$_.JobState -eq 'Suspended' })) { [void](Resume-BitsTransfer -BitsJob $j -Asynchronous -ErrorAction Stop) } } catch { Write-STLog "boost: background downloads: $(Get-STWhy $_)" } }
@@ -11206,6 +11438,102 @@ public class StatTile : Border {
     }
 }
 
+// One way to the game server: the places on it with a known position, from you to the server.
+public class RouteStop { public string Name = ""; public double Lat, Lon, Ms = -1; }
+public class RouteLine {
+    public string Name = ""; public double Ms = -1; public bool Use; public readonly List<RouteStop> Stops = new List<RouteStop>();
+    public void Add(string name, double lat, double lon, double ms) { RouteStop s = new RouteStop(); s.Name = name; s.Lat = lat; s.Lon = lon; s.Ms = ms; Stops.Add(s); }
+}
+
+// The route map of Shadow Booster: zooms to where you and the server are and shows every measured way between them. The one in use is bright.
+public class RouteScene : Scene {
+    // Natural Earth, public domain (tools/mkroutemap.py): land in steps of 0.25 degrees, borders of states and of countries
+    const string Land = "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";
+    const string States = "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";
+    const string Borders = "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";
+    const int Cols = 1440, Rows = 536; static byte[] land; static List<Point[]> states, borders;
+    readonly Image map = new Image(); readonly Layer live = new Layer(); readonly Ellipse glow = new Ellipse(); readonly Canvas under = new Canvas();
+    double cLat = 38, cLon = -96, deg = 30, mw, mh, born = -9; readonly Dictionary<string, Point> spot = new Dictionary<string, Point>(); readonly List<RouteLine> lines = new List<RouteLine>();
+    public double Ping = -1; public bool Busy, On; public string Say = "";
+    public RouteScene() {
+        under.IsHitTestVisible = false; glow.Fill = Fx.Glow("#B0781290", 0.45); under.Children.Add(glow); Children.Add(under); map.Stretch = Stretch.Fill; map.IsHitTestVisible = false; Children.Add(map); Children.Add(live);
+    }
+    protected override double StillTime { get { return 3.4; } }
+    static byte[] Open(string packed) { using (System.IO.MemoryStream i = new System.IO.MemoryStream(Convert.FromBase64String(packed))) using (System.IO.Compression.DeflateStream d = new System.IO.Compression.DeflateStream(i, System.IO.Compression.CompressionMode.Decompress)) using (System.IO.MemoryStream o = new System.IO.MemoryStream()) { d.CopyTo(o); return o.ToArray(); } }
+    static List<Point[]> Lines(string packed) {
+        byte[] b = Open(packed); int n = BitConverter.ToUInt16(b, 0), p = 2; List<Point[]> all = new List<Point[]>();
+        for (int i = 0; i < n; i++) { int c = BitConverter.ToUInt16(b, p), x = BitConverter.ToInt16(b, p + 2), y = BitConverter.ToInt16(b, p + 4); p += 6; Point[] l = new Point[c]; l[0] = new Point(x / 50.0, y / 50.0); for (int k = 1; k < c; k++) { x += (sbyte)b[p++]; y += (sbyte)b[p++]; l[k] = new Point(x / 50.0, y / 50.0); } all.Add(l); }
+        return all;
+    }
+    static bool IsLand(int x, int y) { if (x < 0 || y < 0 || x >= Cols || y >= Rows) return false; int i = y * Cols + x; return (land[i >> 3] & (0x80 >> (i & 7))) != 0; }
+    public void Show(RouteLine[] all, bool on) {
+        lines.Clear(); lines.AddRange(all); On = on; double a = 90, b = -90, l = 180, r = -180;
+        foreach (RouteLine q in lines) foreach (RouteStop s in q.Stops) { a = Math.Min(a, s.Lat); b = Math.Max(b, s.Lat); l = Math.Min(l, s.Lon); r = Math.Max(r, s.Lon); }
+        if (a <= b) { cLat = (a + b) / 2; cLon = (l + r) / 2; double wide = ActualHeight > 0 ? ActualWidth / ActualHeight : 2.6; deg = Fx.Clamp(Math.Max((b - a) * 1.9, (r - l) * 1.45 * Math.Cos(cLat * Math.PI / 180) / wide), 6.5, 134); cLat = Fx.Clamp(cLat, -56 + deg / 2, 78 - deg / 2); }
+        mw = 0; born = T; if (!IsRunning) Still(StillTime);
+    }
+    double K { get { return ActualHeight / deg; } }
+    Point At(double lat, double lon) { return new Point(ActualWidth / 2 + (lon - cLon) * K * Math.Cos(cLat * Math.PI / 180), ActualHeight / 2 - (lat - cLat) * K); }
+    void DrawMap(double w, double h) {
+        if (land == null) { land = Open(Land); states = Lines(States); borders = Lines(Borders); }
+        double kx = K * Math.Cos(cLat * Math.PI / 180), cell = kx / 4; int st = Math.Max(1, (int)Math.Round(7.5 / cell)); double r = Fx.Clamp(cell * st * 0.27, 1, 5.2);
+        DrawingVisual v = new DrawingVisual(); using (DrawingContext dc = v.RenderOpen()) {
+            int x0 = (int)((cLon - w / 2 / kx + 180) * 4) / st * st - st, x1 = (int)((cLon + w / 2 / kx + 180) * 4) + st, y0 = (int)((78 - cLat - deg / 2) * 4) / st * st - st, y1 = (int)((78 - cLat + deg / 2) * 4) + st;
+            Brush inner = Fx.B("#FF553F66"), coast = Fx.B("#FFA878BE");
+            for (int y = Math.Max(0, y0); y <= y1; y += st) for (int x = Math.Max(0, x0); x <= x1; x += st) if (IsLand(x, y)) { bool c = !IsLand(x - st, y) || !IsLand(x + st, y) || !IsLand(x, y - st) || !IsLand(x, y + st); dc.DrawEllipse(c ? coast : inner, null, At(78 - (y + 0.5) / 4, (x + 0.5) / 4 - 180), r, r); }
+            for (int k = 0; k < 2; k++) { if (k == 0 && deg > 60) continue; Pen p = new Pen(Fx.B(k == 0 ? "#50C99AE6" : "#90E0A8F0"), k == 0 ? 0.9 : 1.2); p.LineJoin = PenLineJoin.Round; foreach (Point[] l in k == 0 ? states : borders) {
+                bool seen = false; StreamGeometry g = new StreamGeometry(); using (StreamGeometryContext c = g.Open()) for (int i = 0; i < l.Length; i++) { Point q = At(l[i].Y, l[i].X); if (q.X > 0 && q.X < w && q.Y > 0 && q.Y < h) seen = true; if (i == 0) c.BeginFigure(q, false, false); else c.LineTo(q, true, true); }
+                if (seen) { g.Freeze(); dc.DrawGeometry(null, p, g); } } }
+        }
+        const double Z = 1.5; RenderTargetBitmap m = new RenderTargetBitmap((int)Math.Ceiling(w * Z), (int)Math.Ceiling(h * Z), 96 * Z, 96 * Z, PixelFormats.Pbgra32); m.Render(v); m.Freeze(); map.Source = m; map.Width = w; map.Height = h; mw = w; mh = h;
+        // Two places in one city would lie on top of each other, so they are moved apart. Your own place is only roughly known anyway.
+        spot.Clear(); foreach (RouteLine q in lines) { if (q.Stops.Count > 0) { RouteStop s = q.Stops[q.Stops.Count - 1]; spot[s.Name] = At(s.Lat, s.Lon); } }
+        int turn = 0; foreach (RouteLine q in lines) foreach (RouteStop s in q.Stops) { if (spot.ContainsKey(s.Name)) continue; Point z = At(s.Lat, s.Lon); for (int go = 0; go < 12; go++) { bool hit = false; foreach (Point o in spot.Values) if ((o - z).Length < 52) hit = true; if (!hit) break; double a = (200 + turn * 100 + go * 40) * Math.PI / 180; z = At(s.Lat, s.Lon); z.X += Math.Cos(a) * (56 + go * 5); z.Y -= Math.Sin(a) * (56 + go * 5); z.X = Fx.Clamp(z.X, 40, w - 40); z.Y = Fx.Clamp(z.Y, 30, h - 40); } spot[s.Name] = z; turn++; }
+    }
+    static Point Bend(Point a, Point b, double c) { Vector d = b - a; return new Point((a.X + b.X) / 2 + d.Y * c, (a.Y + b.Y) / 2 - d.X * c); }
+    static Point On3(Point a, Point c, Point b, double e) { double f = 1 - e; return new Point(f * f * a.X + 2 * e * f * c.X + e * e * b.X, f * f * a.Y + 2 * e * f * c.Y + e * e * b.Y); }
+    void Label(DrawingContext dc, List<Rect> used, Point at, double off, string text, string more, string col, double size, double w, double h) {
+        FormattedText a = Fx.Ft(text, size, Brushes.White, true, Fx.Ui), b = more == "" ? null : Fx.Ft(more, size, Fx.B(col), true, Fx.Mono); double tw = a.Width + (b == null ? 0 : b.Width + 8) + 16, th = a.Height + 8; Rect r = new Rect();
+        for (int i = 0; i < 4; i++) { r = i == 0 ? new Rect(at.X + off, at.Y - th / 2, tw, th) : i == 1 ? new Rect(at.X - off - tw, at.Y - th / 2, tw, th) : i == 2 ? new Rect(at.X - tw / 2, at.Y + off, tw, th) : new Rect(at.X - tw / 2, at.Y - off - th, tw, th); bool bad = r.X < 4 || r.Right > w - 4 || r.Y < 4 || r.Bottom > h - 4; foreach (Rect u in used) if (u.IntersectsWith(r)) bad = true; if (!bad) break; if (i == 3) return; }
+        used.Add(r); dc.DrawRoundedRectangle(Fx.B("#D8080410"), new Pen(Fx.B("#50B88AD8"), 1), r, 7, 7); dc.DrawText(a, new Point(r.X + 8, r.Y + 4)); if (b != null) dc.DrawText(b, new Point(r.X + 16 + a.Width, r.Y + 4 + (a.Height - b.Height) / 2));
+    }
+    static string Num(double ms) { return ms < 0 ? "" : ms < 1 ? "under 1 ms" : Math.Round(ms) + " ms"; }
+    protected override void Tick(double dt) {
+        double w = ActualWidth, h = ActualHeight; if (w < 60 || h < 60) return; if (Math.Abs(w - mw) > 0.5 || Math.Abs(h - mh) > 0.5) DrawMap(w, h);
+        double age = IsRunning ? T - born : 9; map.Opacity = 0.35 + 0.65 * Fx.Ease(age / 0.9); List<Rect> used = new List<Rect>(); RouteLine best = lines.Find(delegate(RouteLine q) { return q.Use; });
+        using (DrawingContext dc = live.Open()) {
+            // the list of routes, in the corner with the fewest places
+            double lx = 14, lh = 24, lw = 0; List<RouteLine> named = lines.FindAll(delegate(RouteLine q) { return q.Name != ""; }); if (named.Count > 0) {
+                foreach (RouteLine q in named) lw = Math.Max(lw, Fx.Ft(q.Name, 12, Brushes.White, true, Fx.Ui).Width); double tall = named.Count * lh + 12, wide = lw + 176, ly = 0; int few = 99;
+                for (int i = 0; i < 3; i++) { Rect box = new Rect(i == 0 ? 14 : w - wide - 14, i < 2 ? h - tall - 12 : 12, wide, tall), near = Rect.Inflate(box, 16, 16); int k = 0; foreach (Point o in spot.Values) if (near.Contains(o)) k++; if (k < few) { few = k; lx = box.X; ly = box.Y; } }
+                used.Add(new Rect(lx, ly, wide, tall)); dc.DrawRoundedRectangle(Fx.B("#DC080410"), new Pen(Fx.B("#40B88AD8"), 1), new Rect(lx, ly, wide, tall), 10, 10);
+                for (int i = 0; i < named.Count; i++) { RouteLine q = named[i]; double y = ly + 6 + i * lh + lh / 2; Pen p = new Pen(Fx.B(q.Use ? "#3DDC97" : "#8E7BA6"), q.Use ? 3 : 2); if (!q.Use) p.DashStyle = new DashStyle(new double[] { 2, 2 }, 0); dc.DrawLine(p, new Point(lx + 12, y), new Point(lx + 34, y)); FormattedText a = Fx.Ft(q.Name, 12, q.Use ? Brushes.White : Fx.B("#A99BBC"), q.Use, Fx.Ui), b = Fx.Ft(q.Ms < 0 ? "no answer" : Num(q.Ms), 12, q.Use ? Fx.B("#3DDC97") : Fx.B("#A99BBC"), true, Fx.Mono); dc.DrawText(a, new Point(lx + 44, y - a.Height / 2)); dc.DrawText(b, new Point(lx + 56 + lw, y - b.Height / 2)); if (q.Use) { FormattedText c = Fx.Ft("IN USE", 9.5, Fx.B("#3DDC97"), true, Fx.Mono); dc.DrawText(c, new Point(lx + wide - c.Width - 10, y - c.Height / 2)); } }
+            }
+            // the ways: the ones not in use first, so the bright one is on top
+            for (int pass = 0; pass < 2; pass++) for (int n = 0; n < lines.Count; n++) {
+                RouteLine q = lines[n]; if ((q.Use ? 1 : 0) != pass) continue; double bend = n == 0 ? 0.16 : n == 1 ? -0.16 : 0.34; int parts = q.Stops.Count - 1;
+                for (int i = 0; i < parts; i++) {
+                    Point a = spot[q.Stops[i].Name], b = spot[q.Stops[i + 1].Name], c = Bend(a, b, bend); StreamGeometry g = new StreamGeometry(); using (StreamGeometryContext k = g.Open()) { k.BeginFigure(a, false, false); k.QuadraticBezierTo(c, b, true, false); } g.Freeze();
+                    if (!q.Use) { Pen p = new Pen(Fx.B(q.Name == "" ? "#A0C99AE6" : "#C88E7BA6"), 1.8); p.DashStyle = new DashStyle(new double[] { 3, 3 }, 0); dc.DrawGeometry(null, p, g); continue; }
+                    dc.DrawGeometry(null, new Pen(Fx.B("#30F036D8"), 13), g); dc.DrawGeometry(null, new Pen(Fx.B("#60F036D8"), 6), g); LinearGradientBrush lb = new LinearGradientBrush(Fx.Mix(Fx.C("#FF6AE6"), Fx.C("#3DDC97"), i / (double)parts), Fx.Mix(Fx.C("#FF6AE6"), Fx.C("#3DDC97"), (i + 1.0) / parts), a, b); lb.MappingMode = BrushMappingMode.Absolute; Pen m = new Pen(lb, 3); m.StartLineCap = m.EndLineCap = PenLineCap.Round; dc.DrawGeometry(null, m, g);
+                }
+                // packets go out white and come back green, all the way through every stop
+                if (q.Use && parts > 0) for (int pk = 0; pk < 3; pk++) { double go = (T * 0.55 + pk * 2 / 3.0) % 2; for (int k = 9; k >= 0; k--) { double e = go - k * 0.012; if (e < 0 || (go >= 1 && e < 1)) continue; if (e > 1) e = 2 - e; double f = Math.Min(e * parts, parts - 0.0001); int i = (int)f; Point a = spot[q.Stops[i].Name], b = spot[q.Stops[i + 1].Name], z = On3(a, Bend(a, b, bend), b, f - i); Color tc = go < 1 ? Colors.White : Fx.C("#7DFFC4"); tc.A = (byte)(k == 0 ? 255 : 150 - k * 15); if (k == 0) dc.DrawEllipse(Fx.B("#50FFFFFF"), null, z, 7, 7); double sz = k == 0 ? 3.2 : 2.8 - k * 0.2; dc.DrawEllipse(new SolidColorBrush(tc), null, z, sz, sz); } }
+            }
+            // the places
+            foreach (RouteLine q in lines) for (int i = 0; i < q.Stops.Count; i++) { Point p = spot[q.Stops[i].Name]; used.Add(new Rect(p.X - 9, p.Y - 9, 18, 18)); }
+            HashSet<string> done = new HashSet<string>(); for (int pass = 0; pass < 2; pass++) foreach (RouteLine q in lines) for (int i = 0; i < q.Stops.Count; i++) {
+                RouteStop s = q.Stops[i]; bool you = i == 0, end = i == q.Stops.Count - 1; if ((you || end) != (pass == 0) || !done.Add(s.Name)) continue; Point p = spot[s.Name]; string col = you ? "#FF6AE6" : end ? "#3DDC97" : q.Use ? "#7FDBFF" : "#A99BBC";
+                if (you || end) for (int k = 0; k < 2; k++) { double u = (T * 0.45 + k / 2.0 + (end ? 0.25 : 0)) % 1; SolidColorBrush b = new SolidColorBrush(Fx.C(col)); b.Opacity = (1 - u) * 0.7; dc.DrawEllipse(null, new Pen(b, 1.6), p, 8 + u * (Busy && you ? 90 : 26), 8 + u * (Busy && you ? 90 : 26)); }
+                double rr = you || end ? 7 : 5; Color hc = Fx.C(col); hc.A = 0x50; dc.DrawEllipse(new SolidColorBrush(hc), null, p, rr * 1.9, rr * 1.9); dc.DrawEllipse(Fx.B(col), null, p, rr, rr); dc.DrawEllipse(Brushes.White, null, p, rr * 0.42, rr * 0.42);
+                double ms = end ? (Ping >= 0 ? Ping : best != null ? best.Ms : -1) : s.Ms; Label(dc, used, p, you || end ? 18 : 12, s.Name, you ? "" : Num(ms), end ? NetScene.Tint(ms) : "#C9B8D2", end ? 15 : you ? 13 : 11.5, w, h);
+            }
+            if (Say != "") { FormattedText f = Fx.Ft(Say, 13, Brushes.White, true, Fx.Ui); dc.DrawRoundedRectangle(Fx.B("#D8080410"), null, new Rect(14, 12, f.Width + 24, f.Height + 14), 9, 9); dc.DrawText(f, new Point(26, 19)); }
+        }
+        Point me = lines.Count > 0 && lines[0].Stops.Count > 0 ? spot[lines[0].Stops[lines[0].Stops.Count - 1].Name] : new Point(w / 2, h / 2); double d = h * 1.5; glow.Width = d * 1.4; glow.Height = d; Canvas.SetLeft(glow, me.X - d * 0.7); Canvas.SetTop(glow, me.Y - d / 2);
+    }
+}
+
 // The surface of every card: a little lighter at the top, so cards stand out from the page.
 public static class CardLook {
     static Brush Down(string a, string b) { LinearGradientBrush g = new LinearGradientBrush(Fx.C(a), Fx.C(b), 90); g.Freeze(); return g; }
@@ -13451,6 +13779,7 @@ function Update-STPageDone($pg) {
 }
 function Update-STCards {
     Update-STOcBest
+    if ($UI.CheckGrid) { $n = @(Get-STPingTweaks).Count; if ($n -ne $UI.TweakLeft) { $UI.TweakLeft = $n; Show-STChecks } }
     $admin = [bool]$ST.Hw.IsAdmin -or [bool]$UI.Snapshot
     # A switch that was clicked and still waits for its turn, or is being changed right now, keeps the look it has.
     $busy = Get-STPending
@@ -14757,7 +15086,12 @@ function Build-STTools {
     [void]$aw.Children.Add((New-STButton 'Check everything again' 'Ghost' { Start-STRescan -Full } $null ([string][char]0xE72C)))
     [void]$ab.Child.Children.Add($aw)
     [void]$sec4.Wrap.Children.Add($ab)
-    foreach ($news in @(@('4.5', @(
+    foreach ($news in @(@('4.6', @(
+        'Shadow Booster shows the way your game takes on a live map: you, the cities your provider sends you through, and the server. The route in use is bright, the others are dashed.'
+        'It takes the fastest of three routes now: your normal one, Cloudflare, and your own server in Dallas. The Network page helps you set that server up in three steps. You rent it yourself, for about $5 a month.'
+        'New: 10 things that raise your ping. Boost measures them, fixes what a program can fix and tells you the rest.'
+        'If a boosted route stops answering while you play, your normal route comes back by itself.')),
+        @('4.5', @(
         'A tweak you turn off is really off now. Before, a setting that was already on before you got the app stayed on.'
         'A tweak you click really turns on, also while the app is still busy. Before, those clicks got lost. A click anywhere on a recommended card turns it on, and the list has "Untick all" for when you want only one.'
         'New on the Network page: Shadow Booster, with a key of its own. It turns on the ping tweaks that are still off, compares two routes to the game servers and keeps the faster one, and watches your ping while you play.'
@@ -15255,7 +15589,7 @@ function Update-STNetTiles($d) {
 
 # Shadow Booster: closed until its own key is typed in. An admin key opens it too.
 function Add-STBooster($pg) {
-    $sec = New-STSection $pg 'Shadow Booster' 'Aims at 10 ms: turns on the ping tweaks that are still off, takes the faster of two routes to the game servers, and shows what your ping is made of.' $pg.Top -Full
+    $sec = New-STSection $pg 'Shadow Booster' 'Aims at 10 ms: finds the fastest route to the game server, shows it on the map, and checks 10 things that raise your ping.' $pg.Top -Full
     $UI.BoostWrap = $sec.Wrap
     $open = ($UI.KeyNo -eq 0)
     if (-not $open) { $v = Get-STAIValue 'Booster'; if ($v) { try { $open = (Get-STKeyNumber (Unprotect-STText $v) 'BOOST|') -ge 0 } catch { } } }
@@ -15288,34 +15622,156 @@ function Submit-STBoostKey {
     $UI.BoostWrap.Children.Clear(); [void]$UI.BoostWrap.Children.Add((New-STBoostCard))
 }
 function New-STBoostCard {
+    $all = New-STPanel; $all.Tag = 'full'
     $c = New-STCard 'Where does your game run?' 'Pick the server region you choose in the game. Boost before you start the game: a new route in the middle of a match disconnects you.' ([string][char]0xE945)
-    $w = New-STWrap -Margin '0,12,0,4'
-    $all = @(, @('Nearest to me', '')) + @(, @('Fortnite: nearest', 'F:')) + @($Global:STFortnite.Keys | ForEach-Object { , @("Fortnite $_", "F:$($Global:STFortnite[$_])") }) + @($Global:STRegions.Keys | ForEach-Object { , @($_, $Global:STRegions[$_]) })
-    $old = Get-STUiPref; $UI.BoostRegion = ''; if ($old -and @($all | ForEach-Object { $_[1] }) -contains $old.Region) { $UI.BoostRegion = [string]$old.Region }
-    foreach ($x in $all) {
+    $mb = New-Object System.Windows.Controls.Border; $mb.Height = 420; $mb.Margin = '0,14,0,4'; $mb.CornerRadius = '14'; $mb.BorderThickness = '1'; $mb.BorderBrush = Get-STBrush '#4A2B62'; $mb.Background = Get-STBrush '#C0050309'; $mb.Padding = '1'; $mb.ClipToBounds = $true
+    $UI.RouteMap = New-Object ShadowFx.RouteScene; $mb.Child = $UI.RouteMap; [void]$c.Child.Children.Add($mb)
+    $w = New-STWrap -Margin '0,10,0,4'
+    $dal = 'US South (Dallas, Texas)'; $nac = 'NA-Central (Texas)'
+    $list = @(, @('Nearest to me', '')) + @(, @($dal, 'dallas')) + @(, @("Fortnite $nac", 'F:nac')) + @(, @('Fortnite: nearest', 'F:')) + @($Global:STFortnite.Keys | Where-Object { $_ -ne $nac } | ForEach-Object { , @("Fortnite $_", "F:$($Global:STFortnite[$_])") }) + @($Global:STRegions.Keys | Where-Object { $_ -ne $dal } | ForEach-Object { , @($_, $Global:STRegions[$_]) })
+    $old = Get-STUiPref; $UI.BoostRegion = ''; if ($old -and @($list | ForEach-Object { $_[1] }) -contains $old.Region) { $UI.BoostRegion = [string]$old.Region }
+    foreach ($x in $list) {
         $b = New-Object System.Windows.Controls.RadioButton
         $b.Style = Get-STRes 'Chip'; $b.GroupName = 'boost'; $b.Content = $x[0]; $b.Tag = $x[1]; $b.Margin = '0,0,8,8'; $b.IsChecked = ($x[1] -eq $UI.BoostRegion)
-        $b.Add_Checked({ $UI.BoostRegion = [string]$this.Tag; Save-STUiPref @{ Region = $UI.BoostRegion } })
+        $b.Add_Checked({ $UI.BoostRegion = [string]$this.Tag; Save-STUiPref @{ Region = $UI.BoostRegion }; $UI.BoostInfo = $null; Set-STRouteMap; Show-STChecks; Show-STBoostParts $null @() })
         [void]$w.Children.Add($b)
     }
     $UI.BoostChips = $w; [void]$c.Child.Children.Add($w)
     $g = New-STWrap -Margin '0,4,0,0'
     $UI.BoostGo = New-STButton 'Boost' 'Primary' { try { Switch-STBoost } catch { Show-STError $_ } } $null '' '0,0,10,8'; $UI.BoostGo.MinWidth = 130
-    $UI.BoostGet = New-STButton 'Add the second route (free)' 'Ghost' {
-        Show-STModal -Title 'Add Cloudflare WARP?' -Text "Shadow Booster has no servers of its own. The second route goes through the network of Cloudflare, with their free program WARP.`n`nThis opens the download from Cloudflare. Install it, open it once and accept its terms. Then come back and press Boost. While the second route is on, all internet traffic of this PC goes through Cloudflare." -Ok 'Open the download' -OnOk { Open-STUrl 'https://downloads.cloudflareclient.com/v1/download/windows/ga' }
+    $UI.BoostGet = New-STButton 'Add the Cloudflare route (free)' 'Ghost' {
+        Show-STModal -Title 'Add Cloudflare WARP?' -Text "This route goes through the network of Cloudflare, with their free program WARP.`n`nThis opens the download from Cloudflare. Install it, open it once and accept its terms. Then come back and press Boost. While this route is on, all internet traffic of this PC goes through Cloudflare." -Ok 'Open the download' -OnOk { Open-STUrl 'https://downloads.cloudflareclient.com/v1/download/windows/ga' }
     } $null '' '0,0,0,8'
     [void]$g.Children.Add($UI.BoostGo); [void]$g.Children.Add($UI.BoostGet); [void]$c.Child.Children.Add($g)
     $UI.BoostSay = New-STText '' 13 'Text' -Wrap -Margin '0,4,0,4'; [void]$c.Child.Children.Add($UI.BoostSay)
     $UI.BoostBar = New-Object System.Windows.Controls.Grid; $UI.BoostBar.Height = 46; $UI.BoostBar.Margin = '0,6,0,8'; $UI.BoostBar.Visibility = 'Collapsed'; [void]$c.Child.Children.Add($UI.BoostBar)
-    $UI.BoostTip = New-STText '' 13 'Muted' -Wrap -Margin '0,0,0,8'; [void]$c.Child.Children.Add($UI.BoostTip)
     $UI.BoostTiles = New-STTiles $c.Child @(@('Now', 'Ping to the server', 0xE9D9, '#3DDC97', 0), @('Avg', 'Average', 0xE9D9, '#7FDBFF', 0), @('Jit', 'Jitter', 0xE9E9, '#F36BE6', 0), @('Spk', 'Spikes', 0xE7BA, '#FF6B7D', 0), @('Los', 'No answer', 0xE7BA, '#FFB774', 0))
+    [void]$all.Children.Add($c)
+    $k = New-STCard '10 things that raise your ping' 'Boost measures all ten, fixes what a program can fix and tells you the rest.' ([string][char]0xE9D9)
+    $UI.CheckGrid = New-Object System.Windows.Controls.Primitives.UniformGrid; $UI.CheckGrid.Columns = 2; $UI.CheckGrid.Margin = '-4,12,-4,0'; [void]$k.Child.Children.Add($UI.CheckGrid)
+    $UI.BoostTip = New-STText '' 13 'Muted' -Wrap -Margin '0,8,0,0'; [void]$k.Child.Children.Add($UI.BoostTip); [void]$all.Children.Add($k)
+    $d = New-STCard 'Your own server in Dallas' 'GearUP Booster and ExitLag are fast because they rent servers near the games. This gives you one too: a small server in Dallas that only you use. Boost measures the way through it and takes it when it is the fastest.' ([string][char]0xE774)
+    $UI.DalBox = New-STPanel -Margin '0,12,0,0'; [void]$d.Child.Children.Add($UI.DalBox); [void]$all.Children.Add($d)
     if (-not $UI.BoostTimer) {
         $UI.BoostTimer = New-Object System.Windows.Threading.DispatcherTimer
         $UI.BoostTimer.Interval = [TimeSpan]::FromSeconds(1)
         $UI.BoostTimer.Add_Tick({ try { Update-STBoost } catch { $this.Stop(); Show-STError $_ } })
     }
-    Set-STBoostLook
-    return $c
+    Set-STBoostLook; Show-STChecks; Show-STDallas; Set-STRouteMap
+    return $all
+}
+# The map: before the boost the straight line to the region that is picked, afterwards every measured route with its cities.
+function Set-STRouteMap([switch]$Busy) {
+    $m = $UI.RouteMap; if (-not $m) { return }
+    $b = $UI.BoostInfo; $code = $UI.BoostRegion; if ($b) { $code = $b.Region }
+    $to = Get-STSpot $code; $name = 'Dallas, Texas'
+    if ($code -ne 'dallas') { $name = [string]@($Global:STRegions.Keys | Where-Object { $Global:STRegions[$_] -eq $code })[0]; if ($code -like 'F:?*') { $name = 'Fortnite ' + @($Global:STFortnite.Keys | Where-Object { "F:$($Global:STFortnite[$_])" -eq $code })[0] } }
+    # The first city on the way is where you are, or close to it. Without one it is a guess from the time zone of Windows.
+    $me = @{ Lat = $UI.NetScene.Lat; Lon = $UI.NetScene.Lon }; if ($b -and $b.Way.Count) { $me = $b.Way[0] }; $you = 'You (approx.)'
+    $lines = New-Object System.Collections.ArrayList; $m.Ping = -1; $m.Busy = [bool]$Busy; $m.Say = ''
+    if (-not $to) { $m.Say = 'Press Boost to find the nearest server'; $l = New-Object ShadowFx.RouteLine; $l.Add($you, $me.Lat, $me.Lon, -1); [void]$lines.Add($l) }
+    elseif (-not $b) { $m.Say = "Press Boost to see the way to $name"; $l = New-Object ShadowFx.RouteLine; $l.Add($you, $me.Lat, $me.Lon, -1); $l.Add($name, $to.Lat, $to.Lon, -1); [void]$lines.Add($l) }
+    else {
+        foreach ($k in @(@('Normal', 'Normal route'), @('Warp', 'Cloudflare route'), @('Dallas', 'Your Dallas server'))) {
+            $q = $b[$k[0]]; if (-not $q) { continue }
+            $l = New-Object ShadowFx.RouteLine; $l.Name = $k[1]; $l.Ms = $q.Ping; $l.Use = ($b.Use -eq $k[0]); $l.Add($you, $me.Lat, $me.Lon, -1)
+            if ($k[0] -eq 'Normal') { foreach ($s in $b.Way) { if ((Get-STKm $s $to) -gt 80 -and (Get-STKm $s $me) -gt 80) { $l.Add($s.Name, $s.Lat, $s.Lon, $s.Ms) } } }
+            elseif ($k[0] -eq 'Warp') { if ($b.Entry) { $l.Add("Cloudflare, $($b.Entry.Name)", $b.Entry.Lat, $b.Entry.Lon, -1) } }
+            else { $l.Add('Your server, Dallas', 32.8, -96.8, $b.Hop) }
+            $l.Add($name, $to.Lat, $to.Lon, $q.Ping); [void]$lines.Add($l)
+        }
+    }
+    if ($Busy) { $m.Say = 'Measuring every route...' }
+    $m.Show([ShadowFx.RouteLine[]]$lines.ToArray(), [bool]$b)
+}
+# The ten checks. Before the first boost only their names; the ping tweaks and the test under load belong to the window.
+function Show-STChecks {
+    $g = $UI.CheckGrid; if (-not $g) { return }; $g.Children.Clear()
+    $list = @(); if ($UI.BoostInfo) { $list = @($UI.BoostInfo.Checks) }
+    if (-not $list.Count) { $list = @('Cable or Wi-Fi', 'Your router', 'Wi-Fi signal', 'Downloads and uploads', 'Windows downloads', 'Another VPN or booster', 'Ping tweaks', 'Your internet line', 'The way to the server', 'Ping while the line is busy' | ForEach-Object { @{ Name = $_; State = 'none'; Say = 'Measured when you press Boost.'; Ms = 0.0 } }) }
+    $bad = 0
+    foreach ($x in $list) {
+        $fix = $null; $mark = [string]$x.State; $say = [string]$x.Say
+        if ($x.Name -eq 'Ping tweaks') {
+            $n = @(Get-STPingTweaks).Count; $mark = 'ok'; $say = 'Every ping tweak that fits this PC is on.'
+            if ($n) { $mark = 'bad'; $say = "$n ping tweaks that fit this PC are still off."; $fix = New-STButton 'Turn them on' 'Ghost' { try { Show-STApplyList 'Ping tweaks' @(Get-STPingTweaks) } catch { Show-STError $_ } } }
+        } elseif ($x.Name -eq 'Ping while the line is busy') {
+            $mark = 'none'; $say = 'When someone downloads or streams, the ping can jump. The bufferbloat test below on this page measures it in 20 seconds.'; $v = $UI.LoadRise
+            if ($null -ne $v -and $v -lt 30) { $mark = 'ok'; $say = 'It rises by {0:N0} ms when the line is full. That is fine.' -f $v } elseif ($null -ne $v) { $mark = 'bad'; $say = 'It rises by {0:N0} ms when the line is full. Turn on SQM in your router: see Router settings below.' -f $v }
+            else { $fix = New-STButton 'Test now' 'Ghost' { try { $UI.SpeedBtn.BringIntoView(); Start-STSpeed } catch { Show-STError $_ } } }
+        }
+        $look = switch ($mark) { 'ok' { @(0xE73E, '#3DDC97') } 'bad' { @(0xE7BA, '#FFB774') } 'far' { @(0xE946, '#7FDBFF') } default { @(0xE712, '#8E7BA6') } }
+        if ($mark -eq 'bad') { $bad++ }
+        $bd = New-Object System.Windows.Controls.Border; $bd.CornerRadius = '10'; $bd.Margin = '4'; $bd.Padding = '12,10'; $bd.Background = Get-STBrush '#8A0B0712'; $bd.BorderThickness = '1'; $bd.BorderBrush = Get-STBrush $(if ($mark -eq 'bad') { '#70FFB774' } else { '#30B88AD8' })
+        $dp = New-Object System.Windows.Controls.DockPanel
+        $ic = New-STText ([string][char]$look[0]) 14 $look[1]; $ic.FontFamily = [ShadowFx.Fx]::Icons; $ic.Margin = '0,1,11,0'; [System.Windows.Controls.DockPanel]::SetDock($ic, 'Left'); [void]$dp.Children.Add($ic)
+        if ($x.Ms -ge 0.5) { $mt = New-STText ('+{0:N0} ms' -f [Math]::Max(1.0, $x.Ms)) 13 $look[1] 'SemiBold'; $mt.Margin = '10,0,0,0'; [System.Windows.Controls.DockPanel]::SetDock($mt, 'Right'); [void]$dp.Children.Add($mt) }
+        if ($fix) { $fix.Margin = '12,0,0,0'; $fix.VerticalAlignment = 'Center'; [System.Windows.Controls.DockPanel]::SetDock($fix, 'Right'); [void]$dp.Children.Add($fix) }
+        $sp = New-STPanel; [void]$sp.Children.Add((New-STText $x.Name 13 'Text' 'SemiBold')); [void]$sp.Children.Add((New-STText $say 12 'Muted' -Wrap -Margin '0,2,0,0'))
+        [void]$dp.Children.Add($sp); $bd.Child = $dp; [void]$g.Children.Add($bd)
+    }
+    $UI.CheckBad = $bad
+}
+function Get-STPingTweaks { if (-not $UI.State -or -not $UI.PageMap -or -not $UI.PageMap['Network']) { return }; return @($UI.PageMap['Network'].Cards | Where-Object { $_.Rec -and (Test-STCanApply $_.Id) } | ForEach-Object { $_.Id } | Select-Object -Unique) }
+# ----- Your own Dallas server: what is saved, and the three steps to get one
+function Get-STDallas { try { $v = Get-STAIValue 'Dallas'; if ($v) { return (Unprotect-STText $v | ConvertFrom-Json) } } catch { Write-STLog "The Dallas server could not be read: $($_.Exception.Message)" } }
+function Save-STDallas($D) { if ($D) { Set-STAIValue 'Dallas' (Protect-STText ($D | ConvertTo-Json -Compress)) } else { Remove-STAIValue 'Dallas' }; Show-STDallas; Set-STBoostLook }
+function Get-STDallasCode { $d = Get-STDallas; if ($d -and $d.Code) { return [string]$d.Code }; return '' }
+function Show-STDallas {
+    $p = $UI.DalBox; if (-not $p) { return }; $p.Children.Clear(); $d = Get-STDallas
+    $row = { param([array]$Buttons) $w = New-STWrap -Margin '0,10,0,0'; foreach ($b in $Buttons) { $b.Margin = '0,0,10,8'; [void]$w.Children.Add($b) }; [void]$p.Children.Add($w) }
+    $say = { param([string]$t, [string]$col = 'Muted') [void]$p.Children.Add((New-STText $t 13 $col -Wrap -Margin '0,0,0,4')) }
+    $UI.DalNote = New-STText '' 13 '#FFB774' -Wrap -Margin '0,6,0,0'
+    if (-not (Get-STWgExe)) {
+        & $say 'First install WireGuard. It is free, and it is the program that makes the connection to your server. Then come back to this page.'
+        & $row @((New-STButton 'Get WireGuard (free)' 'Primary' { Open-STUrl 'https://www.wireguard.com/install/' }), (New-STButton 'I installed it' 'Ghost' { Show-STDallas; if (-not (Get-STWgExe)) { $UI.DalNote.Text = 'WireGuard is not there yet.' } }))
+    } elseif ($d -and $d.Code) {
+        & $say "Ready: $($d.Ip). Every boost measures this route too and takes it when it is the fastest." 'Text'
+        $bs = @(); if ($d.PcKeys) { $bs += New-STButton 'Copy a code for another PC' 'Ghost' { try { Copy-STDallasCode } catch { Show-STError $_ } } }
+        $bs += New-STButton 'Remove' 'Ghost' { Show-STModal -Title 'Remove your Dallas server from this app?' -Text 'The app forgets the server and its keys, and they cannot be brought back. The rented server itself keeps running and costing money until you delete it at the company you rented it from.' -Ok 'Remove' -OnOk { Save-STDallas $null } }
+        & $row $bs
+    } elseif ($d) {
+        & $say "1.  Rent a small server in Dallas. The smallest one is enough, about `$5 a month. Choose Dallas as the location and Ubuntu 24.04 as the system." 'Text'
+        & $row @((New-STButton 'Open Vultr' 'Ghost' { Open-STUrl 'https://www.vultr.com/' }), (New-STButton 'Open Akamai (Linode)' 'Ghost' { Open-STUrl 'https://www.linode.com/' }))
+        & $say '2.  Before you create it, paste the script into the box for user data (Vultr: Cloud-Init User-Data, Akamai: Add User Data). Keep the script to yourself: the key of your server is in it.' 'Text'
+        & $row @(, (New-STButton 'Copy the script' 'Primary' { try { [System.Windows.Clipboard]::SetText([string](Get-STDallas).Script); $UI.DalNote.Text = 'Copied. Paste it into the user data box.' } catch { $UI.DalNote.Text = 'Could not copy. Try it again.' } }))
+        & $say '3.  Create the server, wait about 3 minutes, and type its IP address in here.' 'Text'
+        Add-STDallasInput $p 'IP address of your server' 'Save'
+        & $row @(, (New-STButton 'Start over' 'Ghost' { Show-STModal -Title 'Start over?' -Text 'The script you copied stops working with this app, and you need a new one.' -Ok 'Start over' -OnOk { Save-STDallas $null } }))
+    } else {
+        & $say "You need a server that is rented by you, about `$5 a month. GitHub cannot do this: it only stores files, and its rules do not allow it to carry game traffic. It helps when your provider takes a detour to Dallas. If your normal route is already direct, the map shows you that, and you do not need one."
+        & $row @(, (New-STButton 'Set up my Dallas server' 'Primary' { $UI.DalNote.Text = 'Making the keys...'; Invoke-STCall 'New-STDallasServer' @() 'Making the keys for your server...' { param($r, $err) if ($err) { $UI.DalNote.Text = "$err"; return }; Save-STDallas $r.Result } }))
+        & $say 'Or paste a code from another PC. Only use a code from someone you trust: while the boost is on, all internet traffic of this PC goes through that server.'
+        Add-STDallasInput $p 'DALLAS-...' 'Connect'
+    }
+    [void]$p.Children.Add($UI.DalNote)
+}
+function Add-STDallasInput($p, [string]$Hint, [string]$Ok) {
+    $w = New-STWrap -Margin '0,8,0,0'; $t = New-Object System.Windows.Controls.TextBox
+    $t.Style = Get-STRes 'Input'; $t.Tag = $Hint; $t.Width = 360; $t.Height = 34; $t.MaxLength = 500; $t.Margin = '0,0,10,8'; [System.Windows.Automation.AutomationProperties]::SetName($t, $Hint); $UI.DalIn = $t
+    $t.Add_KeyDown({ if ($_.Key -eq 'Return') { $_.Handled = $true; try { Submit-STDallas } catch { Show-STError $_ } } })
+    [void]$w.Children.Add($t); [void]$w.Children.Add((New-STButton $Ok 'Primary' { try { Submit-STDallas } catch { Show-STError $_ } } $null '' '0,0,0,8')); [void]$p.Children.Add($w)
+}
+function Submit-STDallas {
+    $in = $UI.DalIn.Text.Trim(); $d = Get-STDallas
+    if ($d) {
+        if (-not (Test-STDallasIp $in)) { $UI.DalNote.Text = 'This is not the IP address of a server on the internet. It looks like 203.0.113.25 and is shown on the page of your server.'; return }
+        $d.Ip = $in; Add-Member -InputObject $d -NotePropertyName Code -NotePropertyValue (ConvertTo-STDallasCode @{ Ip = $in; Pub = $d.Pub; Key = $d.PcKeys[0]; N = 2 }) -Force; $d.Given = 1
+        # Once the server runs, nobody needs the script any more.
+        $d.Script = ''; Save-STDallas $d
+    } else {
+        $l = ConvertFrom-STDallasCode $in; if (-not $l) { $UI.DalNote.Text = 'This is not a whole Dallas code. It starts with DALLAS- and is one long line.'; return }
+        Save-STDallas @{ Ip = $l.Ip; Code = $in -replace '\s', '' }
+    }
+    $UI.DalNote.Text = 'Saved. Press Boost to measure the way through it.'
+}
+# Every PC needs a code of its own: two PCs with the same one push each other off the server.
+function Copy-STDallasCode {
+    $d = Get-STDallas; $n = [int]$d.Given
+    if ($n -ge @($d.PcKeys).Count) { $UI.DalNote.Text = 'All ten codes of this server are given out.'; return }
+    $code = ConvertTo-STDallasCode @{ Ip = $d.Ip; Pub = $d.Pub; Key = $d.PcKeys[$n]; N = $n + 2 }
+    try { [System.Windows.Clipboard]::SetText($code) } catch { $UI.DalNote.Text = 'Could not copy. Try it again.'; return }
+    $d.Given = $n + 1; Save-STDallas $d; $UI.DalNote.Text = "Code $($n + 1) of 10 is copied. It is for one PC. Give it only to someone you trust: their traffic then goes out under the address of your server."
 }
 # What the buttons say and which can be used. Boost is the live measuring while it is on.
 function Set-STBoostLook([bool]$Busy = $false) {
@@ -15342,48 +15798,55 @@ function Show-STBoostParts($Parts, [array]$Advice) {
 # The tweaks belong to the boost: what is still off comes first, once per start of the app.
 function Switch-STBoost {
     if ($UI.Boost) { Stop-STBoostUi; return }
-    $ids = @($UI.PageMap['Network'].Cards | Where-Object { $_.Rec -and (Test-STCanApply $_.Id) } | ForEach-Object { $_.Id } | Select-Object -Unique)
+    $ids = @(Get-STPingTweaks)
     if ($ids.Count -and -not $UI.BoostAsked -and $ST.Hw.IsAdmin) {
         $UI.BoostAsked = $true
-        Show-STApplyList 'Internet boost' $ids "$($ids.Count) ping tweaks are still off. The boost turns them on first and then takes the best route. Untick any you want to skip." 'Turn on and boost' -Cancel 'Only the route' -Then { Start-STBoostUi }
+        Show-STApplyList 'Internet boost' $ids "$($ids.Count) ping tweaks are still off. The boost turns them on first and then takes the fastest route. Untick any you want to skip." 'Turn on and boost' -Cancel 'Only the route' -Then { Start-STBoostUi }
         return
     }
     Start-STBoostUi
 }
 function Start-STBoostUi {
-    Set-STBoostLook $true; Show-STBoostParts $null @()
+    $UI.BoostInfo = $null; Set-STBoostLook $true; Show-STBoostParts $null @(); Set-STRouteMap -Busy
     $UI.BoostSay.Text = 'Measuring. Your connection can stop for a few seconds.'
-    Invoke-STCall 'Start-STBoost' @($UI.BoostRegion) 'Shadow Booster looks for the best route...' {
+    Invoke-STCall 'Start-STBoost' @($UI.BoostRegion, (Get-STDallasCode)) 'Shadow Booster looks for the fastest route...' {
         param($r, $err)
-        if ($err) { Set-STBoostLook; $UI.BoostSay.Text = "Not boosted. $err"; return }
-        $b = $r.Result; $place = $b.Place
+        if ($err) { Set-STBoostLook; Set-STRouteMap; $UI.BoostSay.Text = "Not boosted. $err"; return }
+        $b = $r.Result; $place = $b.Place; $UI.BoostInfo = $b
         $UI.Boost = New-Object ShadowRoute $b.To, $b.Port
         $UI.Boost.Start(); $UI.BoostAt = Get-Date; $UI.BoostTimer.Start()
-        $say = @("Boost is on for $place. Keep Shadow Tweaks open while you play; you can minimize it.", "Your normal route: $(Format-STRoute $b.Normal)$(if ($b.Use -eq 'Normal') { '   IN USE' })")
-        if ($b.Warp) { $say += "Cloudflare route: $(Format-STRoute $b.Warp)$(if ($b.Use -eq 'Warp') { '   IN USE' })" }
-        if ($b.Warp -and $b.Use -eq 'Normal') { $say += 'Your normal route is the better one, so nothing was changed.' }
-        if ($b.Use -eq 'Warp') { $say += 'If a game does not let you in, press Stop boost: a few games do not allow such a route.' }
-        if ($b.Why) { $say += "The Cloudflare route could not be tested: $($b.Why)" }
-        if (-not $b.Warp -and -not $b.Why) { $say += 'Only one route could be measured. Add the second route to compare.' }
-        if ($b.Paused) { $say += "$($b.Paused) background download(s) of Windows wait until you stop." }
+        $names = [ordered]@{ Normal = 'Your normal route'; Warp = 'Cloudflare route'; Dallas = 'Your Dallas server' }
+        $say = @("Boost is on for $place. Keep Shadow Tweaks open while you play; you can minimize it.")
+        foreach ($k in $names.Keys) {
+            if ($b[$k]) { $say += "$($names[$k]): $(Format-STRoute $b[$k])$(if ($b.Use -eq $k) { '   IN USE' })" }
+            if ($b.Why[$k]) { $say += "$($names[$k]) could not be used: $($b.Why[$k])" }
+        }
+        if ($b.Use -ne 'Normal') { $say += 'If a game does not let you in, press Stop boost: a few games do not allow such a route.' }
+        elseif ($b.Warp -or $b.Dallas) { $say += 'Your normal route is the fastest one, so nothing was changed.' }
+        elseif (-not $b.Why.Count) { $say += 'Only one route could be measured. Add another route to compare: Cloudflare, or your own Dallas server below.' }
         if ($b.Advice.Count) { $say += [string]$b.Advice[0] }
         $UI.BoostSay.Text = $say -join "`n"
-        Show-STBoostParts $b.Parts $b.Advice
+        Show-STBoostParts $b.Parts $b.Advice; Set-STRouteMap; Show-STChecks
         Set-STBoostLook; Set-STStatus "Shadow Booster is on: $place."
     }
 }
-function Stop-STBoostUi {
+function Stop-STBoostUi([string]$Why = '') {
     $b = $UI.Boost; if (-not $b) { return }
     $b.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop()
-    $sum = "Boost is off. It ran for {0:N0} minutes" -f ((Get-Date) - $UI.BoostAt).TotalMinutes
+    $sum = "Boost is off. $(if ($Why) { "$Why " })It ran for {0:N0} minutes" -f ((Get-Date) - $UI.BoostAt).TotalMinutes
     if ($b.Average -ge 0) { $sum += (' with {0:N0} ms on average, {1} spike(s) and {2} time(s) without an answer.' -f $b.Average, $b.Spikes, $b.Lost) } else { $sum += '.' }
     $UI.BoostSay.Text = $sum; Set-STBoostLook $true
+    if ($UI.BoostInfo) { $UI.BoostInfo.Use = 'Normal' }; Set-STRouteMap
     Invoke-STCall 'Stop-STBoost' @() 'Putting your normal route back...' { param($r, $err) Set-STBoostLook; if ($err) { $UI.BoostSay.Text += "`n$err" } }
 }
 function Update-STBoost {
-    $b = $UI.Boost; if (-not $b -or $UI.Current -ne 'Network') { return }
+    $b = $UI.Boost; if (-not $b) { return }
     $l = @($b.Last()); if (-not $l.Count) { return }
+    # The other route is dead: without this the whole PC would have no internet until someone looks here.
+    if ($UI.BoostInfo.Use -ne 'Normal' -and $l.Count -ge 8 -and -not @($l | Select-Object -Last 8 | Where-Object { $_ -ge 0 }).Count) { Stop-STBoostUi 'The boosted route stopped answering, so your normal route is back.'; return }
+    if ($UI.Current -ne 'Network') { return }
     $t = $UI.BoostTiles; $now = $l[$l.Count - 1]; $good = [double[]]@($l | ForEach-Object { [Math]::Max(0.0, $_) })
+    if ($UI.RouteMap) { $UI.RouteMap.Ping = $now }
     if ($now -ge 0) { $t.Now.Set(('{0:N0}' -f $now), 'ms', 'right now') } else { $t.Now.Set([string][char]0x2013, '', 'no answer') }
     $t.Now.Fill($good)
     if ($b.Average -ge 0) { $t.Avg.Set(('{0:N0}' -f $b.Average), 'ms', 'since you pressed Boost'); $t.Avg.Add($b.Average) }
@@ -16229,7 +16692,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/4.5";
+    public string Agent = "ShadowTweaks/4.6";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -16423,6 +16886,7 @@ function Show-STSpeed($S, [bool]$Stopped) {
     [void]$p.Children.Add((New-STRows $rows))
     $worst = @(@($dr, $ur) | Where-Object { $null -ne $_ } | Sort-Object -Descending)
     if (-not $worst.Count) { [void]$p.Children.Add((New-STText 'Ping did not answer during the test, so bufferbloat could not be graded. Your speeds are above.' 12.5 'Muted' -Wrap -Margin '0,10,0,0')); return }
+    $UI.LoadRise = [double]$worst[0]; Show-STChecks
     $g = Get-STBloatGrade ([double]$worst[0])
     $gc = 'Good'; if ($g -eq 'B') { $gc = 'Accent2' } elseif ($g -eq 'C') { $gc = 'Warn' } elseif ($g -eq 'D' -or $g -eq 'F') { $gc = 'Bad' }
     $row = New-STPanel 'Horizontal' -Margin '0,12,0,0'
@@ -19437,6 +19901,7 @@ function Complete-STInit($r, $err) {
     Add-STNetTools $UI.PageMap['Network']
     Add-STNetScan $UI.PageMap['Network']
     Add-STNetHero $UI.PageMap['Network']
+    Set-STRouteMap
     Add-STProcTools $UI.PageMap['Processes']
     Add-STDeviceTools $UI.PageMap['Devices']
     Add-STAdvancedTools $UI.PageMap['Advanced']
