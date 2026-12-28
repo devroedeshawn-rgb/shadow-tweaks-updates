@@ -19086,10 +19086,11 @@ $Global:STUpdateCode = {
     param([string]$Url, [string]$File, [string]$Public)
     # Without this an error skips only its own line, and with it the check in that line.
     $ErrorActionPreference = 'Stop'
-    function Read-STWeb([string]$From, [int]$Max) {
+    function Read-STWeb([string]$From, [int]$Max, [bool]$Again) {
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
         $q = [Net.HttpWebRequest]([Net.WebRequest]::Create($From)); $q.UserAgent = 'ShadowTweaks'; $q.Timeout = 10000; $q.ReadWriteTimeout = 10000
-        $resp = $q.GetResponse()
+        # A busy server says no now and then, so there is one more try.
+        try { $resp = $q.GetResponse() } catch { if ($Again) { throw }; Start-Sleep -Seconds 2; return , (Read-STWeb $From $Max $true) }
         try {
             $in = $resp.GetResponseStream(); $all = New-Object IO.MemoryStream; $buf = New-Object byte[] 65536; $end = (Get-Date).AddSeconds(60)
             while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
