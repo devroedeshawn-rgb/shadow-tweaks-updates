@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 5.1
+    Shadow Tweaks 5.0
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -23,31 +23,6 @@ if (-not $IsAdmin -and -not $NoElevate -and -not $Snapshot -and -not $UndoAll -a
 }
 
 #region SHADOW-CORE
-# Compiling a C# helper takes Windows PowerShell about a second at every start. The installed copy keeps the result next to
-# the script, in a folder only administrators can change, and loads that file the next time.
-function Add-STCode([string]$Name, [string]$Code, [string[]]$Refs = @()) {
-    $o = @{ ErrorAction = 'Stop' }; if ($Refs.Count) { $o.ReferencedAssemblies = $Refs }
-    $dir = [string]$PSScriptRoot; $admin = $false
-    try { $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { }
-    if ($admin -and $dir -and $env:ProgramFiles -and $dir.StartsWith($env:ProgramFiles + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        $dll = ''
-        try {
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            $id = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Code))) -replace '-', '').Substring(0, 16).ToLower()
-            $dll = Join-Path $dir "ShadowFx-$Name-$id.dll"
-            if (-not (Test-Path -LiteralPath $dll)) {
-                Get-ChildItem -LiteralPath $dir -Filter "ShadowFx-$Name-*.dll" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-                Add-Type -TypeDefinition $Code -OutputAssembly $dll @o
-            }
-            Add-Type -LiteralPath $dll -ErrorAction Stop
-            return
-        } catch {
-            # A file that does not load is of no use the next time either.
-            if ($dll) { Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue }
-        }
-    }
-    Add-Type -TypeDefinition $Code @o
-}
 # ---------------------------------------------------------------------------
 #  Native helpers (power plans, input settings, displays, raw input, memory)
 # ---------------------------------------------------------------------------
@@ -147,7 +122,7 @@ public static class Sound {
 }
 '@
 if (-not ('ShadowNative' -as [type])) {
-Add-STCode -Name 'Native' -Refs System.Windows.Forms -Code (@'
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition (@'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -646,7 +621,7 @@ public class ShadowRawRate : NativeWindow, IDisposable
 #  More native helpers (2.0): monitor IDs, Wi-Fi details, pointer settings
 # ---------------------------------------------------------------------------
 if (-not ('ShadowWifi' -as [type])) {
-Add-STCode -Name 'Wifi' -Code @'
+Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -868,7 +843,7 @@ public static class ShadowWifi
             return sb.ToString();
         } finally { WlanCloseHandle(h, IntPtr.Zero); }
     }
-    // Networks Windows saw in its last scan: name, access point, RSSI dBm, quality %, center frequency kHz, PHY type
+    // Networks Windows saw in its last scan: name, access point, RSSI dBm, quality %, centre frequency kHz, PHY type
     public static string[] Networks(string guid) {
         List<string> res = new List<string>();
         Guid g = new Guid(guid);
@@ -908,7 +883,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.1'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.0'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -1426,7 +1401,7 @@ function Invoke-STBcd([string[]]$BcdArgs) {
     $ST.Cache.Bcd = $null
     if ($LASTEXITCODE -ne 0) { throw "bcdedit failed: $((@($out) -join ' ').Trim())" }
 }
-# bcdedit answers in the language of Windows ("Ja", "Oui"), so yes and no are recognized in other languages too,
+# bcdedit answers in the language of Windows ("Ja", "Oui"), so yes and no are recognised in other languages too,
 # and words it did not know are learned from Windows' own answer after a change.
 $Global:STYesWords = 'yes', 'ja', 'oui', 'si', 'sí', 'sì', 'sim', 'да', 'так', 'tak', 'ano', 'áno', 'igen', 'da', 'evet', 'kyllä', 'jah', 'jā', 'taip', 'ναι', 'نعم', 'כן', 'はい', '예', '是', 'ใช่', 'có'
 $Global:STNoWords = 'no', 'nein', 'non', 'não', 'nao', 'nee', 'нет', 'ні', 'nie', 'ne', 'nem', 'nu', 'hayır', 'nej', 'nei', 'ei', 'nē', 'όχι', 'لا', 'לא', 'いいえ', '아니요', '否', 'ไม่ใช่', 'không'
@@ -4847,19 +4822,6 @@ Add-STTweak @{
     Rec = @('All')
     Reg = @((New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' 'DOPercentageMaxBackgroundBandwidth' 25 $null))
 }
-Add-STTweak @{
-    Id = 'bitslimit'; Page = 'Network'; Group = 'Latency'; Name = 'Background downloads of updaters use at most 2 Mbit/s'
-    Desc = 'The updaters of Chrome, Edge, Firefox and other programs, and parts of Windows, download in the background with the BITS service. It takes all the room your connection has left, and a full connection makes your ping jump. This holds those downloads at 2 Mbit/s.'
-    Info = 'Uses the documented BITS policy. You only notice it while such a download runs. Downloads you start yourself keep their full speed.'
-    Note = 'Restart'; Rec = @('All')
-    Reg = @(
-        (New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\BITS' 'EnableBITSMaxBandwidth' 1 $null),
-        (New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\BITS' 'MaxTransferRateOnSchedule' 2000 $null),
-        (New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\BITS' 'MaxBandwidthValidFrom' 0 $null),
-        (New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\BITS' 'MaxBandwidthValidTo' 23 $null),
-        (New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\BITS' 'UseSystemMaximum' 0 $null),
-        (New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\BITS' 'MaxTransferRateOffSchedule' 2000 $null))
-}
 
 # Game traffic priority: a DSCP 46 QoS policy per game. Routers that use DSCP send these packets first.
 $Global:STQosGames = @('VALORANT-Win64-Shipping.exe', 'cs2.exe', 'FortniteClient-Win64-Shipping.exe', 'r5apex.exe', 'r5apex_dx12.exe', 'cod.exe',
@@ -6499,7 +6461,7 @@ $NvOcOff = {
     if ($b -is [hashtable] -and -not (Get-STNvOcState).Error) { try { [void](Invoke-STNvOc ($b.old -join ';')) } finally { [void]$ST.Cache.Remove('NvOc') } }
     Remove-STBackup "x|$($t.Id)"
 }
-$OcInfo = 'Play or run a benchmark for half an hour before you try the next step. Flicker, colored dots or crashes mean the step is too high for your card: go one step down.'
+$OcInfo = 'Play or run a benchmark for half an hour before you try the next step. Flicker, coloured dots or crashes mean the step is too high for your card: go one step down.'
 $OcWarn = 'Every card is different and none is promised to take an overclock. Too much of it crashes games or the whole PC, so save your work first. Compare before and after. It uses more power and makes more heat.'
 $NvOcKeep = ' After a crash or a power cut the overclock stays off at the next start. Use one overclocking tool at a time: with MSI Afterburner, turn its own overclock off first.'
 foreach ($x in @(
@@ -7085,17 +7047,16 @@ Add-STTweak @{
 $Global:STFsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
 Add-STTweak @{
     Id = 'kbfilter'; Page = 'Input'; Group = 'KBM tweaks: extra tweaks'; Name = 'Key repeat faster than Windows allows'
-    Desc = 'The fastest normal setting waits 250 ms and then repeats a held key about 30 times a second. This uses the Windows FilterKeys setting to wait 180 ms and repeat about 60 times a second, or the times you pick in the Filter Keys card on this page.'
+    Desc = 'The fastest normal setting waits 250 ms and then repeats a held key about 30 times a second. This uses the Windows FilterKeys setting to wait 180 ms and repeat about 60 times a second.'
     Info = 'For typing, menus and games that count repeats, such as old rhythm and block games. Shooters read the key itself, so it changes nothing there. A matter of taste. No key press gets slower: the "hold the key" part of FilterKeys stays at 0.'
     Ev = 'Community'
-    Changes = 'FilterKeys on: SlowKeys wait 0 ms, repeat delay 180 ms and repeat rate 16 ms (or the times from the Filter Keys card), BounceKeys 0 ms, no sounds'
-    Test = { $f = [ShadowNative]::GetFilter(); $w = Get-STFilterWant; ($f[0] -band 1) -and $f[1] -eq 0 -and $f[2] -eq $w[0] -and $f[3] -eq $w[1] -and $f[4] -eq 0 }
+    Changes = 'FilterKeys on: SlowKeys wait 0 ms, repeat delay 180 ms, repeat rate 16 ms, BounceKeys 0 ms, no sounds'
+    Test = { $f = [ShadowNative]::GetFilter(); ($f[0] -band 1) -and $f[1] -eq 0 -and $f[2] -eq 180 -and $f[3] -eq 16 -and $f[4] -eq 0 }
     On = {
         $f = [ShadowNative]::GetFilter()
         Save-STBackup 'x|kbfilter' @($f)
         # keeps the shortcut bits (4 and 8) as they are and turns the click sound off
-        $w = Get-STFilterWant
-        if (-not [ShadowNative]::SetFilter([uint32[]]@((($f[0] -band 0x0E) -bor 3), 0, $w[0], $w[1], 0))) { throw 'Windows did not accept the key repeat setting.' }
+        if (-not [ShadowNative]::SetFilter([uint32[]]@((($f[0] -band 0x0E) -bor 3), 0, 180, 16, 0))) { throw 'Windows did not accept the key repeat setting.' }
     }
     Off = {
         $b = @(Get-STBackup 'x|kbfilter'); $f = [ShadowNative]::GetFilter()
@@ -7282,7 +7243,7 @@ Add-STTweak @{
 }
 Add-STTweak @{
     Id = 'tscsync'; Page = 'Advanced'; Group = 'Experimental and beta'; Name = 'Enhanced TSC sync (tscsyncpolicy)'
-    Desc = 'Tells Windows to line up the clocks of all processor cores in its stricter way at every start. A favorite in tweak guides for "smoother input".'
+    Desc = 'Tells Windows to line up the clocks of all processor cores in its stricter way at every start. A favourite in tweak guides for "smoother input".'
     Warn = "$BootKeyWarn Microsoft made this for testing only, and no test shows a gain. If games stutter after it, turn it off again."
     Ev = 'Community'; Risk = 'Medium'; Note = 'Restart'
     Bcd = @(@{ Name = 'tscsyncpolicy'; On = 'Enhanced' })
@@ -9068,8 +9029,7 @@ function Invoke-STJob([hashtable]$Job) {
     switch ($Job.Kind) {
         'init' {
             Set-STProgress 'Looking at your hardware...'
-            $ST.Hw = $Global:STHwEarly; $Global:STHwEarly = $null
-            if (-not $ST.Hw) { $ST.Hw = Get-STHardware }
+            $ST.Hw = Get-STHardware
             Initialize-STData
             try { Stop-STBoost } catch { Write-STLog "boost: $(Get-STWhy $_)" }
             try { Update-STGamesGpu } catch { Write-STLog "games: $(Get-STWhy $_)" }
@@ -9312,7 +9272,7 @@ function Get-STSpecFindings($s) {
     if ($s.Board.BiosDate) {
         try {
             $age = ((Get-Date) - [datetime]$s.Board.BiosDate).TotalDays
-            if ($age -gt 730) { [void]$f.Add([pscustomobject]@{ Level = 'Info'; Title = "BIOS from $(([datetime]$s.Board.BiosDate).Year)"; Detail = 'BIOS updates often fix stutter, memory stability and boost behavior. Check the support page for your board or laptop.'; Kind = 'page'; Arg = 'BIOS' }) }
+            if ($age -gt 730) { [void]$f.Add([pscustomobject]@{ Level = 'Info'; Title = "BIOS from $(([datetime]$s.Board.BiosDate).Year)"; Detail = 'BIOS updates often fix stutter, memory stability and boost behaviour. Check the support page for your board or laptop.'; Kind = 'page'; Arg = 'BIOS' }) }
         } catch { }
     }
     $os = $hw.Build
@@ -9365,18 +9325,6 @@ function Set-STQueuePref([int]$MouseHz, [int]$KbHz) {
     $ST.Store.queue = @{ Mouse = $MouseHz; Kb = $KbHz }
     Save-STStore
     return @{ Mouse = (Get-STQueueFor $MouseHz); Kb = (Get-STQueueFor $KbHz) }
-}
-# Filter Keys: the wait before the first repeat and the time between repeats that the Filter Keys card asked for, in ms.
-# Without a choice it is 180 and 16, the values this tweak has had since 2.6.
-function Get-STFilterWant {
-    $w = $null; if ($ST.Store) { $w = $ST.Store.filter }
-    if ($w -is [hashtable] -and [int]$w.Delay -gt 0 -and [int]$w.Repeat -gt 0) { return @([uint32]$w.Delay, [uint32]$w.Repeat) }
-    return @([uint32]180, [uint32]16)
-}
-function Set-STFilterPref([int]$Delay, [int]$Repeat) {
-    if ($Delay -lt 50 -or $Delay -gt 2000 -or $Repeat -lt 1 -or $Repeat -gt 500) { throw 'These key repeat times are out of range.' }
-    $ST.Store.filter = @{ Delay = $Delay; Repeat = $Repeat }
-    Save-STStore
 }
 function Get-STQueueNow {
     $m = Get-STReg 'HKLM:\SYSTEM\CurrentControlSet\Services\mouclass\Parameters' 'MouseDataQueueSize'
@@ -9825,7 +9773,7 @@ $Global:STXaml = @'
 
     <Style x:Key="NavButton" TargetType="RadioButton">
       <Setter Property="Foreground" Value="{StaticResource Muted}"/>
-      <Setter Property="Margin" Value="0"/>
+      <Setter Property="Margin" Value="0,1"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
@@ -9842,7 +9790,7 @@ $Global:STXaml = @'
                 </Border.Background>
               </Border>
               <Border x:Name="Space" CornerRadius="9" Opacity="0" Background="{DynamicResource NavSpace}"/>
-              <Border x:Name="Bd" Background="Transparent" CornerRadius="9" Padding="12,3" BorderThickness="1" BorderBrush="Transparent">
+              <Border x:Name="Bd" Background="Transparent" CornerRadius="9" Padding="12,5" BorderThickness="1" BorderBrush="Transparent">
                 <Grid>
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="27"/>
@@ -10480,13 +10428,13 @@ $Global:STXaml = @'
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           <StackPanel Orientation="Horizontal">
-            <Button x:Name="BtnColor" Style="{StaticResource Dot}" Background="{StaticResource AccentGrad}" BorderBrush="#4A3D60" Margin="-4,0,10,0" ToolTip="Change the theme and the color" AutomationProperties.Name="Change the theme and the color"/>
+            <Button x:Name="BtnColor" Style="{StaticResource Dot}" Background="{StaticResource AccentGrad}" BorderBrush="#4A3D60" Margin="-4,0,10,0" ToolTip="Change the theme and the colour" AutomationProperties.Name="Change the theme and the colour"/>
             <Popup x:Name="ColorPop" PlacementTarget="{Binding ElementName=BtnColor}" Placement="Top" VerticalOffset="-8" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
               <Border CornerRadius="16" Padding="12,10,12,11" Background="#F2120C1A" BorderBrush="#4F2A86" BorderThickness="1">
                 <StackPanel>
                   <TextBlock Text="Theme" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="4,0,0,6"/>
                   <StackPanel x:Name="ThemePicks" Orientation="Horizontal"/>
-                  <TextBlock Text="Color" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="4,10,0,3"/>
+                  <TextBlock Text="Colour" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="4,10,0,3"/>
                   <StackPanel x:Name="ColorDots" Orientation="Horizontal"/>
                 </StackPanel>
               </Border>
@@ -11019,7 +10967,6 @@ public static class Live {
     public static int Cores, Fast, Slow, Threads;
     public static double[] Load = new double[0];  // busy time of each core, 0 to 1
     public static double Total, Ram; public static int Procs, ThreadCount;
-    public static double Gpu = -1;                // graphics card busy, 0 to 1; below 0: not known. Set by the reader thread of the app.
     static long[] idle0, all0; static bool mapped;
     static void Map() {
         mapped = true; int n = Environment.ProcessorCount; Threads = n; CoreOf = new int[n]; for (int i = 0; i < n; i++) CoreOf[i] = i; Cores = n; Fast = n; Slow = 0;
@@ -11771,8 +11718,8 @@ public class CoreScene : Scene {
 public class StatTile : Border {
     readonly TextBlock big = Fx.T("\u2013", 23, Fx.B("#F6F1FA"), true, Fx.Mono), unit = Fx.T("", 11.5, Fx.B("#B3A9C4"), false, Fx.Mono), sub = Fx.T(" ", 11, Fx.B("#9086A6"), false, Fx.Ui); readonly Layer line = new Layer(); readonly List<double> v = new List<double>(); readonly string col; public double Max; public int Keep = 60;
     public StatTile(string icon, string name, string color, double max) {
-        col = color; Max = max; Background = CardLook.Face; BorderBrush = CardLook.Edge; BorderThickness = new Thickness(1); CornerRadius = new CornerRadius(14); ClipToBounds = true; MinHeight = 106; SnapsToDevicePixels = true;
-        Grid g = new Grid(); g.Children.Add(line); StackPanel sp = new StackPanel(); sp.Margin = new Thickness(14, 11, 12, 28); StackPanel h = new StackPanel(); h.Orientation = Orientation.Horizontal; if (!String.IsNullOrEmpty(icon)) { TextBlock ic = Fx.T(icon, 12, Fx.B("#F36BE6"), false, Fx.Icons); ic.Margin = new Thickness(0, 1, 8, 0); h.Children.Add(ic); }
+        col = color; Max = max; Background = CardLook.Face; BorderBrush = CardLook.Edge; BorderThickness = new Thickness(1); CornerRadius = new CornerRadius(14); ClipToBounds = true; MinHeight = 92; SnapsToDevicePixels = true;
+        Grid g = new Grid(); g.Children.Add(line); StackPanel sp = new StackPanel(); sp.Margin = new Thickness(14, 11, 12, 12); StackPanel h = new StackPanel(); h.Orientation = Orientation.Horizontal; if (!String.IsNullOrEmpty(icon)) { TextBlock ic = Fx.T(icon, 12, Fx.B("#F36BE6"), false, Fx.Icons); ic.Margin = new Thickness(0, 1, 8, 0); h.Children.Add(ic); }
         h.Children.Add(new TrackText(name.ToUpperInvariant(), 9.5, Fx.B("#B3A9C4"), false, Fx.Mono, 1.1)); sp.Children.Add(h); StackPanel n = new StackPanel(); n.Orientation = Orientation.Horizontal; n.Margin = new Thickness(0, 6, 0, 1); unit.VerticalAlignment = VerticalAlignment.Bottom; unit.Margin = new Thickness(5, 0, 0, 3); n.Children.Add(big); n.Children.Add(unit); sp.Children.Add(n); sub.TextTrimming = TextTrimming.CharacterEllipsis; sp.Children.Add(sub); g.Children.Add(sp); Child = g; line.VerticalAlignment = VerticalAlignment.Stretch; SizeChanged += delegate { Draw(); };
     }
     public void Set(string text, string u, string s) { if (big.Text != text) big.Text = text; if (unit.Text != u) unit.Text = u; if (s != null && sub.Text != s) sub.Text = s; }
@@ -11781,7 +11728,7 @@ public class StatTile : Border {
     void Draw() {
         double w = ActualWidth, h = ActualHeight; using (DrawingContext dc = line.Open()) {
             if (w < 20 || v.Count < 2) return; double top = Max; if (top <= 0) { foreach (double x in v) if (x > top) top = x; top = Math.Max(top * 1.35, 0.001); }
-            double bh = Math.Min(20, h * 0.2), y0 = h - 2, st = w / (Keep - 1.0); Color c = Fx.C(col); StreamGeometry g = new StreamGeometry(), f = new StreamGeometry(); double x0 = w - (v.Count - 1) * st;
+            double bh = Math.Min(30, h * 0.34), y0 = h - 2, st = w / (Keep - 1.0); Color c = Fx.C(col); StreamGeometry g = new StreamGeometry(), f = new StreamGeometry(); double x0 = w - (v.Count - 1) * st;
             using (StreamGeometryContext k = g.Open()) using (StreamGeometryContext q = f.Open()) { q.BeginFigure(new Point(x0, y0), true, true); for (int i = 0; i < v.Count; i++) { Point p = new Point(x0 + i * st, y0 - 2 - Fx.Clamp(v[i] / top, 0, 1) * bh); if (i == 0) k.BeginFigure(p, false, false); else k.LineTo(p, true, true); q.LineTo(p, false, false); } q.LineTo(new Point(w, y0), false, false); }
             LinearGradientBrush lg = new LinearGradientBrush(Color.FromArgb(0x46, c.R, c.G, c.B), Color.FromArgb(0, c.R, c.G, c.B), 90); dc.DrawGeometry(lg, null, f); dc.DrawGeometry(null, new Pen(new SolidColorBrush(c), 1.6), g);
         }
@@ -11884,286 +11831,6 @@ public class RouteScene : Scene {
     }
 }
 
-// Hold a key in this box: it shows what Windows really sends for a held key. The press, the wait, then every repeat.
-public class KeyRepeat : FrameworkElement {
-    readonly List<double> hits = new List<double>(); long t0; bool down, held; Key key; double first = -1, last; int n;
-    static readonly Brush face = Fx.B("#0C0812"), dim = Fx.B("#8E84A3"), text = Fx.B("#F2EDF7"), mark = Fx.B("#F012D8"), press = Fx.B("#3DDC97"), rail = Fx.B("#2A2136");
-    static readonly Pen edge = new Pen(Fx.B("#2A1F3A"), 1), edgeOn = new Pen(Fx.B("#C04BFF"), 1.4);
-    // Time before the first repeat and between two repeats, in milliseconds; -1 while there is none.
-    public double FirstMs { get { return first < 0 ? -1 : first * 1000; } }
-    public double EveryMs { get { return n < 2 ? -1 : (last - first) * 1000 / (n - 1); } }
-    public int Repeats { get { return n; } }
-    public KeyRepeat() {
-        Height = 92; Focusable = true; FocusVisualStyle = null; Cursor = Cursors.Hand; SnapsToDevicePixels = true;
-        System.Windows.Automation.AutomationProperties.SetName(this, "Key repeat test. Hold any key down. Tab leaves the box.");
-        MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { Focus(); e.Handled = true; };
-        GotKeyboardFocus += delegate { InvalidateVisual(); }; LostKeyboardFocus += delegate { down = false; InvalidateVisual(); };
-    }
-    protected override void OnPreviewKeyDown(KeyEventArgs e) {
-        Key k = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (k == Key.Tab || k == Key.Escape) return;   // the way out for the keyboard
-        e.Handled = true; Feed(k, e.IsRepeat, System.Diagnostics.Stopwatch.GetTimestamp());
-    }
-    protected override void OnPreviewKeyUp(KeyEventArgs e) { if (down) { e.Handled = true; down = false; InvalidateVisual(); } }
-    // One key-down message: the first of a press, or a repeat of the key that is held.
-    public void Feed(Key k, bool repeat, long stamp) {
-        if (!down || !repeat || k != key) { down = true; held = true; key = k; t0 = stamp; first = -1; last = 0; n = 0; hits.Clear(); }
-        else { double s = (stamp - t0) / (double)System.Diagnostics.Stopwatch.Frequency; if (n == 0) first = s; last = s; n++; if (hits.Count < 600) hits.Add(s); }
-        InvalidateVisual();
-    }
-    public string Line {
-        get {
-            if (!held) return IsKeyboardFocused ? "Now hold any key down" : "Click here, then hold any key down";
-            if (n == 0) return down ? "Holding. Waiting for the first repeat..." : "No repeat yet. Hold the key down longer.";
-            string a = "Repeats start after " + Math.Round(first * 1000).ToString(CultureInfo.InvariantCulture) + " ms";
-            if (n < 2) return a;
-            double ev = EveryMs; return a + ", then one every " + ev.ToString(ev < 10 ? "0.0" : "0", CultureInfo.InvariantCulture) + " ms (" + Math.Round(1000 / Math.Max(0.1, ev)).ToString(CultureInfo.InvariantCulture) + " a second)";
-        }
-    }
-    protected override void OnRender(DrawingContext dc) {
-        double w = ActualWidth, h = ActualHeight; if (w < 80 || h < 50) return;
-        dc.DrawRoundedRectangle(face, IsKeyboardFocused ? edgeOn : edge, new Rect(0.7, 0.7, w - 1.4, h - 1.4), 9, 9);
-        FormattedText a = Fx.Ft(Line, 13, held && n > 0 ? text : dim, true, Fx.Ui); a.MaxTextWidth = Math.Max(40, w - 28); a.MaxLineCount = 2; a.Trimming = TextTrimming.CharacterEllipsis; dc.DrawText(a, new Point(14, 11));
-        // the time line: the press on the left, one mark for every repeat
-        double x0 = 14, x1 = w - 14, y = h - 22, span = Math.Max(1.0, (first < 0 ? 0 : first) + 0.6);
-        dc.DrawRectangle(rail, null, new Rect(x0, y + 5, x1 - x0, 1));
-        if (held) {
-            dc.DrawRectangle(press, null, new Rect(x0, y - 4, 2, 14));
-            for (int i = 0; i < hits.Count; i++) { double x = x0 + hits[i] / span * (x1 - x0); if (x > x1) break; dc.DrawRectangle(mark, null, new Rect(Math.Round(x), y, 1, 10)); }
-            if (first > 0) { FormattedText g = Fx.Ft("wait", 9.5, dim, false, Fx.Mono); double gx = x0 + first / span * (x1 - x0); if (gx - x0 > g.Width + 14) dc.DrawText(g, new Point(x0 + (gx - x0 - g.Width) / 2, y - 9)); }
-        }
-        FormattedText k0 = Fx.Ft(held ? "KEY " + key.ToString().ToUpperInvariant() : "KEY", 9.5, dim, false, Fx.Mono); dc.DrawText(k0, new Point(x1 - k0.Width, 13));
-    }
-}
-
-// Every running program in one call, the way Task Manager reads them. No program is opened for it.
-public static class ProcSense {
-    [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int cls, IntPtr buf, int len, out int ret);
-    static Dictionary<int, long> before = new Dictionary<int, long>(); static long at; static int size = 1 << 19;
-    static readonly int me = System.Diagnostics.Process.GetCurrentProcess().Id;
-    // Rows "name|how many|processor %|memory MB|graphics card %|threads": programs with the same name are added up, the busiest first.
-    // The processor share is of the whole processor, as in Task Manager. gpu: share of the graphics card for each process number, or null.
-    // shortcut: 64-bit Windows only (the offsets below), a 32-bit start gets an empty list; add the 32-bit offsets if that is ever needed.
-    public static string[] Read(System.Collections.IDictionary gpu) {
-        if (IntPtr.Size != 8) return new string[0];
-        IntPtr b = IntPtr.Zero;
-        try {
-            int ret = 0, st = -1;
-            for (int k = 0; k < 4 && st != 0; k++) { b = Marshal.AllocHGlobal(size); st = NtQuerySystemInformation(5, b, size, out ret); if (st != 0) { Marshal.FreeHGlobal(b); b = IntPtr.Zero; size = Math.Max(size * 2, ret + 65536); } }
-            if (st != 0) return new string[0];
-            long now = System.Diagnostics.Stopwatch.GetTimestamp(); double secs = at == 0 ? 0 : (now - at) / (double)System.Diagnostics.Stopwatch.Frequency; at = now;
-            Dictionary<int, long> seen = new Dictionary<int, long>(); Dictionary<string, double[]> sum = new Dictionary<string, double[]>(StringComparer.OrdinalIgnoreCase);
-            int off = 0, cpus = Math.Max(1, Environment.ProcessorCount);
-            while (off + 0x60 < size) {
-                int next = Marshal.ReadInt32(b, off), threads = Marshal.ReadInt32(b, off + 4), pid = (int)Marshal.ReadInt64(b, off + 0x50);
-                if (pid != 0) {
-                    long mem = Marshal.ReadInt64(b, off + 8), used = Marshal.ReadInt64(b, off + 0x28) + Marshal.ReadInt64(b, off + 0x30);
-                    int len = (ushort)Marshal.ReadInt16(b, off + 0x38); IntPtr p = Marshal.ReadIntPtr(b, off + 0x40);
-                    string name = len > 0 && p != IntPtr.Zero ? Marshal.PtrToStringUni(p, len / 2) : "System";
-                    if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name.Substring(0, name.Length - 4);
-                    if (pid == me) name = "Shadow Tweaks";
-                    long old; double cpu = 0; if (secs > 0 && before.TryGetValue(pid, out old) && used >= old) cpu = (used - old) / 1e7 / secs / cpus * 100;
-                    seen[pid] = used;
-                    double g = 0; if (gpu != null && gpu.Contains(pid)) g = Convert.ToDouble(gpu[pid], CultureInfo.InvariantCulture);
-                    double[] r; if (!sum.TryGetValue(name, out r)) { r = new double[5]; sum[name] = r; }
-                    r[0]++; r[1] += cpu; r[2] += mem / 1048576.0; r[3] += g; r[4] += threads;
-                }
-                if (next <= 0) break; off += next;
-            }
-            before = seen;
-            List<KeyValuePair<string, double[]>> l = new List<KeyValuePair<string, double[]>>(sum);
-            l.Sort(delegate(KeyValuePair<string, double[]> x, KeyValuePair<string, double[]> y) { int c = y.Value[1].CompareTo(x.Value[1]); return c != 0 ? c : y.Value[2].CompareTo(x.Value[2]); });
-            string[] rows = new string[l.Count];
-            for (int i = 0; i < l.Count; i++) { double[] r = l[i].Value; rows[i] = String.Format(CultureInfo.InvariantCulture, "{0}|{1:0}|{2:0.0}|{3:0}|{4:0.0}|{5:0}", l[i].Key.Replace('|', ' '), r[0], Math.Min(100, r[1]), r[2], Math.Min(100, r[3]), r[4]); }
-            return rows;
-        } catch { return new string[0]; } finally { if (b != IntPtr.Zero) Marshal.FreeHGlobal(b); }
-    }
-}
-
-// The big moving graph of the Live monitor. It shows one line at a time and glides sideways between two readings.
-public class LiveGraph : Scene {
-    public class Line { public string Name, Unit; public Color Col; public double Max, Top = 1; public readonly List<double> V = new List<double>(); public string Now = "\u2013", Note = ""; }
-    public readonly List<Line> Lines = new List<Line>();
-    readonly Layer back = new Layer(), front = new Layer(); int pick, pushes; double since = 9, mx = -1; public int Keep = 90; public double Every = 1.0;
-    static readonly Brush label = Fx.B("#8A80A0"), tipBack = Fx.B("#F0140C20"), white = Fx.B("#F6F1FA"); static readonly Pen rule = Pn(Fx.C("#2A1F3C"), 1), faint = Pn(Fx.C("#1B1428"), 1);
-    Pen glow1, glow2, pen, cross; Brush fill, dot;
-    static Pen Pn(Color c, double w) { Pen p = new Pen(new SolidColorBrush(c), w); p.LineJoin = PenLineJoin.Round; p.StartLineCap = p.EndLineCap = PenLineCap.Round; p.Freeze(); return p; }
-    public LiveGraph() {
-        Background = Brushes.Transparent; MinHeight = 240; Children.Add(back); Children.Add(front);
-        MouseMove += delegate(object s, MouseEventArgs e) { mx = e.GetPosition(this).X; if (!IsRunning) Tick(0); };
-        MouseLeave += delegate { mx = -1; if (!IsRunning) Tick(0); };
-        SizeChanged += delegate { Back(); };
-    }
-    // max 0: the scale follows the highest reading
-    public int Add(string name, string unit, string hex, double max) { Line l = new Line(); l.Name = name; l.Unit = unit; l.Col = Fx.C(hex); l.Max = max; if (max > 0) l.Top = max; Lines.Add(l); if (Lines.Count == 1) Back(); return Lines.Count - 1; }
-    public int Picked { get { return pick; } }
-    public Line Now { get { return Lines.Count > 0 ? Lines[pick] : null; } }
-    public void Pick(int i) { if (i < 0 || i >= Lines.Count) return; pick = i; Back(); if (!IsRunning) Tick(0); }
-    // One reading for every line at once. NaN: no reading, because the driver does not report it.
-    public void Push(double[] v, string[] now, string[] note) {
-        for (int i = 0; i < Lines.Count && i < v.Length; i++) {
-            Line l = Lines[i]; l.V.Add(v[i]); while (l.V.Count > Keep + 2) l.V.RemoveAt(0); l.Now = now[i] ?? "\u2013"; l.Note = note[i] ?? "";
-            if (l.Max <= 0) { double m = 0; foreach (double x in l.V) if (x > m) m = x; l.Top = Nice(m * 1.15); }
-        }
-        pushes++; since = 0; Back(); if (!IsRunning) Tick(0);
-    }
-    static double Nice(double x) { if (!(x > 0)) return 1; double p = Math.Pow(10, Math.Floor(Math.Log10(x))), f = x / p; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p; }
-    public static string Show(double v, string unit) { if (double.IsNaN(v)) return "\u2013"; if (unit == "%") return Math.Round(v).ToString(CultureInfo.InvariantCulture) + "%"; return v.ToString(v < 10 ? "0.0" : "0", CultureInfo.InvariantCulture) + " " + unit; }
-    // "average|highest" of the readings on screen
-    public string Stats() {
-        Line l = Now; if (l == null) return "|"; double s = 0, m = 0; int n = 0; foreach (double x in l.V) if (!double.IsNaN(x)) { s += x; n++; if (x > m) m = x; }
-        return n == 0 ? "|" : Show(s / n, l.Unit) + "|" + Show(m, l.Unit);
-    }
-    Rect Plot() { return new Rect(6, 10, Math.Max(10, ActualWidth - 6 - 58), Math.Max(10, ActualHeight - 10 - 24)); }
-    // The grid and its numbers: drawn again only for a new reading, another line or another size.
-    void Back() {
-        using (DrawingContext dc = back.Open()) {
-            Line l = Now; if (l == null || ActualWidth < 80 || ActualHeight < 60) return; Rect r = Plot(); Color c = l.Col;
-            glow1 = Pn(Color.FromArgb(0x24, c.R, c.G, c.B), 9); glow2 = Pn(Color.FromArgb(0x4A, c.R, c.G, c.B), 4.5); pen = Pn(c, 2); cross = Pn(Color.FromArgb(0x90, c.R, c.G, c.B), 1);
-            LinearGradientBrush g = new LinearGradientBrush(Color.FromArgb(0x5C, c.R, c.G, c.B), Color.FromArgb(0, c.R, c.G, c.B), 90); g.MappingMode = BrushMappingMode.Absolute; g.StartPoint = new Point(0, r.Top); g.EndPoint = new Point(0, r.Bottom); g.Freeze(); fill = g;
-            SolidColorBrush d = new SolidColorBrush(c); d.Freeze(); dot = d;
-            for (int i = 0; i <= 4; i++) {
-                double y = Math.Round(r.Bottom - r.Height * i / 4) + 0.5; dc.DrawLine(i == 0 ? rule : faint, new Point(r.Left, y), new Point(r.Right, y));
-                FormattedText t = Fx.Ft(Show(l.Top * i / 4, l.Unit), 10, label, false, Fx.Mono); dc.DrawText(t, new Point(r.Right + 8, y - t.Height / 2));
-            }
-            string[] ago = { Keep + " s ago", (Keep * 2 / 3) + " s", (Keep / 3) + " s", "now" };
-            for (int i = 0; i < 4; i++) { FormattedText t = Fx.Ft(ago[i], 10, label, false, Fx.Mono); double x = r.Left + r.Width * i / 3; dc.DrawText(t, new Point(i == 0 ? x : i == 3 ? x - t.Width : x - t.Width / 2, r.Bottom + 6)); }
-        }
-    }
-    protected override void Tick(double dt) {
-        since += dt; double p = IsRunning ? Fx.Clamp(since / Every, 0, 1) : 1;
-        using (DrawingContext dc = front.Open()) {
-            Line l = Now; if (l == null || pen == null || ActualWidth < 80 || ActualHeight < 60) return; Rect r = Plot(); int n = l.V.Count; double step = r.Width / (Keep - 1.0);
-            dc.PushClip(new RectangleGeometry(r));
-            // upright lines that move along, so the eye sees the time pass
-            for (double x = r.Right - ((pushes % 15) + p) * step; x > r.Left; x -= 15 * step) dc.DrawLine(faint, new Point(Math.Round(x) + 0.5, r.Top), new Point(Math.Round(x) + 0.5, r.Bottom));
-            if (n == 0) { dc.Pop(); return; }
-            Point[] pt = new Point[n]; bool[] ok = new bool[n];
-            for (int i = 0; i < n; i++) {
-                double v = l.V[i]; ok[i] = !double.IsNaN(v); double y = r.Bottom - 1 - Fx.Clamp(v / l.Top, 0, 1) * (r.Height - 3);
-                pt[i] = new Point(r.Right - ((n - 1 - i) - (1 - p)) * step, y);
-            }
-            // the newest reading grows out of the one before it
-            if (n > 1 && ok[n - 1] && ok[n - 2]) pt[n - 1] = new Point(r.Right, pt[n - 2].Y + (pt[n - 1].Y - pt[n - 2].Y) * p); else pt[n - 1] = new Point(r.Right, pt[n - 1].Y);
-            int a = 0;
-            while (a < n) {
-                while (a < n && !ok[a]) a++; int z = a; while (z < n && ok[z]) z++;
-                if (z - a >= 2) {
-                    StreamGeometry line = new StreamGeometry(), area = new StreamGeometry();
-                    using (StreamGeometryContext k = line.Open()) using (StreamGeometryContext q = area.Open()) {
-                        k.BeginFigure(pt[a], false, false); q.BeginFigure(new Point(pt[a].X, r.Bottom), true, true); q.LineTo(pt[a], false, false);
-                        // rounded corners: the line runs from middle to middle and bends at each reading
-                        for (int i = a + 1; i < z - 1; i++) { Point m = new Point((pt[i].X + pt[i + 1].X) / 2, (pt[i].Y + pt[i + 1].Y) / 2); k.QuadraticBezierTo(pt[i], m, true, true); q.QuadraticBezierTo(pt[i], m, false, true); }
-                        k.LineTo(pt[z - 1], true, true); q.LineTo(pt[z - 1], false, true); q.LineTo(new Point(pt[z - 1].X, r.Bottom), false, false);
-                    }
-                    dc.DrawGeometry(fill, null, area); dc.DrawGeometry(null, glow1, line); dc.DrawGeometry(null, glow2, line); dc.DrawGeometry(null, pen, line);
-                }
-                a = z;
-            }
-            dc.Pop();
-            if (ok[n - 1]) {
-                Point e = pt[n - 1]; double pulse = IsRunning ? 0.5 + 0.5 * Math.Sin(T * 4) : 0.5; Color c = l.Col;
-                SolidColorBrush halo = new SolidColorBrush(Color.FromArgb((byte)(0x30 + 0x30 * pulse), c.R, c.G, c.B)); dc.DrawEllipse(halo, null, e, 7 + 3 * pulse, 7 + 3 * pulse); dc.DrawEllipse(white, pen, e, 3.5, 3.5);
-            }
-            // the reading under the mouse pointer
-            if (mx >= r.Left && mx <= r.Right) {
-                int best = -1; double far = 1e9; for (int i = 0; i < n; i++) if (ok[i] && Math.Abs(pt[i].X - mx) < far) { far = Math.Abs(pt[i].X - mx); best = i; }
-                if (best >= 0 && far < step * 2) {
-                    Point h = pt[best]; dc.DrawLine(cross, new Point(h.X, r.Top), new Point(h.X, r.Bottom)); dc.DrawEllipse(dot, null, h, 4, 4);
-                    int secs = (int)Math.Round((n - 1 - best) * Every); FormattedText t = Fx.Ft(Show(l.V[best], l.Unit) + (secs == 0 ? "  now" : "  " + secs + " s ago"), 11.5, white, true, Fx.Mono);
-                    double bw = t.Width + 20, bx = h.X + 12 + bw > r.Right ? h.X - 12 - bw : h.X + 12, by = Fx.Clamp(h.Y - 34, r.Top, r.Bottom - 26);
-                    dc.DrawRoundedRectangle(tipBack, cross, new Rect(bx, by, bw, 26), 7, 7); dc.DrawText(t, new Point(bx + 10, by + 13 - t.Height / 2));
-                }
-            }
-        }
-    }
-}
-
-// The graph with its name, the reading in big numbers and room for the buttons that pick a line.
-public class LiveChart : ArcCard {
-    public readonly LiveGraph Graph = new LiveGraph(); public readonly StackPanel Tabs = new StackPanel();
-    readonly TrackText name = new TrackText("", 10, Fx.B("#B3A9C4"), false, Fx.Mono, 1.2); readonly TextBlock big = Fx.T("\u2013", 34, Fx.B("#F6F1FA"), true, Fx.Head), stat = Fx.T("", 12, Fx.B("#B3A9C4"), false, Fx.Mono), note = Fx.T("", 12, Fx.B("#8A80A0"), false, Fx.Ui);
-    public LiveChart() {
-        CornerRadius = new CornerRadius(14); BorderThickness = new Thickness(1); BorderBrush = CardLook.Edge; Background = CardLook.Face; Margin = new Thickness(6); Padding = new Thickness(20, 16, 14, 12); Arcs = 2;
-        DockPanel d = new DockPanel(); Grid head = new Grid(); DockPanel.SetDock(head, Dock.Top); StackPanel left = new StackPanel();
-        StackPanel t = new StackPanel(); t.Orientation = Orientation.Horizontal; Border live = new Border(); live.CornerRadius = new CornerRadius(5); live.Padding = new Thickness(7, 2, 7, 2); live.Margin = new Thickness(0, 0, 10, 0); live.Background = Fx.B("#0B2219"); live.BorderBrush = Fx.B("#1C5A40"); live.BorderThickness = new Thickness(1);
-        live.Child = new TrackText("LIVE", 9, Fx.B("#3DDC97"), true, Fx.Mono, 1); t.Children.Add(live); name.VerticalAlignment = VerticalAlignment.Center; t.Children.Add(name); left.Children.Add(t);
-        StackPanel n = new StackPanel(); n.Orientation = Orientation.Horizontal; n.Margin = new Thickness(0, 4, 0, 0); stat.VerticalAlignment = VerticalAlignment.Bottom; stat.Margin = new Thickness(14, 0, 0, 8); n.Children.Add(big); n.Children.Add(stat); left.Children.Add(n);
-        note.TextTrimming = TextTrimming.CharacterEllipsis; left.Children.Add(note); head.Children.Add(left);
-        Tabs.Orientation = Orientation.Horizontal; Tabs.HorizontalAlignment = HorizontalAlignment.Right; Tabs.VerticalAlignment = VerticalAlignment.Top; head.Children.Add(Tabs);
-        d.Children.Add(head); Graph.Margin = new Thickness(0, 10, 0, 0); d.Children.Add(Graph); Child = d;
-    }
-    public int Add(string nm, string unit, string hex, double max) { return Graph.Add(nm, unit, hex, max); }
-    public void Pick(int i) { Graph.Pick(i); Head(); }
-    public void Push(double[] v, string[] now, string[] nt) { Graph.Push(v, now, nt); Head(); }
-    void Head() {
-        LiveGraph.Line l = Graph.Now; if (l == null) return; string[] s = Graph.Stats().Split('|');
-        name.Text = l.Name.ToUpperInvariant(); big.Text = l.Now; note.Text = l.Note; stat.Text = s[0].Length == 0 ? "" : "average " + s[0] + "   highest " + s[1];
-    }
-}
-
-// One bar for each processor core, with the real load of that core. Performance cores come first; efficiency cores are dimmer.
-public class CoreBars : Scene {
-    readonly Layer l = new Layer(); double[] shown = new double[0]; static readonly FormattedText[] pct = new FormattedText[101];
-    static readonly Brush track = Fx.B("#171022"), fast = Fx.Grad("#F012D8", "#8B2BFF", 0, 1), slow = Fx.Grad("#8B5CFF", "#4B2A9A", 0, 1), num = Fx.B("#B3A9C4"), low = Fx.B("#6C637E");
-    public CoreBars() { MinHeight = 170; Children.Add(l); }
-    protected override double StillTime { get { return 0; } }
-    protected override void Tick(double dt) {
-        double[] load = Live.Load; int n = load.Length; if (shown.Length != n) shown = new double[n];
-        double w = ActualWidth, h = ActualHeight;
-        using (DrawingContext dc = l.Open()) {
-            if (n == 0 || w < 40 || h < 60) return;
-            double k = dt <= 0 ? 1 : Math.Min(1, dt * 7), gap = n > 20 ? 3 : n > 12 ? 5 : 8, bw = Math.Floor(Math.Min(44, (w - gap * (n - 1)) / n)), x = Math.Round((w - (bw * n + gap * (n - 1))) / 2), top = 20, bot = h - 20, bh = bot - top, r = Math.Min(5, bw / 2);
-            if (bw < 2) return;
-            for (int i = 0; i < n; i++) {
-                shown[i] += (load[i] - shown[i]) * k; double v = Fx.Clamp(shown[i], 0, 1); bool eff = Live.Slow > 0 && i >= Live.Fast;
-                dc.DrawRoundedRectangle(track, null, new Rect(x, top, bw, bh), r, r);
-                double fh = Math.Max(r * 2, bh * v); dc.DrawRoundedRectangle(eff ? slow : fast, null, new Rect(x, bot - fh, bw, fh), r, r);
-                if (bw >= 20) { int q = (int)Math.Round(v * 100); if (pct[q] == null) pct[q] = Fx.Ft(q.ToString(CultureInfo.InvariantCulture), 10, num, true, Fx.Mono); dc.DrawText(pct[q], new Point(x + (bw - pct[q].Width) / 2, top - 16)); }
-                if (bw >= 12) { FormattedText t = Fx.Ft((i + 1).ToString(CultureInfo.InvariantCulture), 9, low, false, Fx.Mono); dc.DrawText(t, new Point(x + (bw - t.Width) / 2, bot + 4)); }
-                x += bw + gap;
-            }
-        }
-    }
-}
-
-// The busiest programs in rows. SortBy: 1 processor, 2 memory, 3 graphics card.
-public class ProcList : Grid {
-    const int Rows = 10; readonly TextBlock[,] cell = new TextBlock[Rows, 5]; readonly Border[] bar = new Border[Rows]; readonly TrackText[] head = new TrackText[5]; string[] last = new string[0]; int sort = 1;
-    static readonly double[] wide = { 0, 170, 110, 110, 90 };
-    public ProcList() {
-        string[] hn = { "PROGRAM", "PROCESSOR", "MEMORY", "GRAPHICS CARD", "THREADS" };
-        for (int c = 0; c < 5; c++) { ColumnDefinition cd = new ColumnDefinition(); cd.Width = c == 0 ? new GridLength(1, GridUnitType.Star) : new GridLength(wide[c]); ColumnDefinitions.Add(cd); }
-        for (int r = 0; r <= Rows; r++) { RowDefinition rd = new RowDefinition(); rd.Height = new GridLength(r == 0 ? 26 : 30); RowDefinitions.Add(rd); }
-        for (int c = 0; c < 5; c++) { head[c] = new TrackText(hn[c], 9.5, Fx.B("#8A80A0"), false, Fx.Mono, 1.1); head[c].HorizontalAlignment = c == 0 ? HorizontalAlignment.Left : HorizontalAlignment.Right; head[c].Margin = new Thickness(c == 0 ? 12 : 0, 4, c == 0 ? 0 : 14, 0); SetColumn(head[c], c); Children.Add(head[c]); }
-        for (int r = 0; r < Rows; r++) {
-            Border b = new Border(); b.CornerRadius = new CornerRadius(8); b.Background = r % 2 == 0 ? Fx.B("#14FFFFFF") : Brushes.Transparent; b.Margin = new Thickness(0, 1, 0, 1); SetRow(b, r + 1); SetColumnSpan(b, 5); Children.Add(b);
-            Border f = new Border(); f.Height = 3; f.CornerRadius = new CornerRadius(1.5); f.Background = Fx.AccentH; f.HorizontalAlignment = HorizontalAlignment.Right; f.VerticalAlignment = VerticalAlignment.Bottom; f.Margin = new Thickness(0, 0, 14, 4); f.Width = 0; SetRow(f, r + 1); SetColumn(f, 1); Children.Add(f); bar[r] = f;
-            for (int c = 0; c < 5; c++) {
-                TextBlock t = Fx.T("", 12.5, Fx.B(c == 0 ? "#F2EDF7" : "#CBC0D6"), c == 0, c == 0 ? Fx.Ui : Fx.Mono); t.VerticalAlignment = VerticalAlignment.Center; t.TextTrimming = TextTrimming.CharacterEllipsis;
-                t.HorizontalAlignment = c == 0 ? HorizontalAlignment.Left : HorizontalAlignment.Right; t.Margin = new Thickness(c == 0 ? 12 : 0, 0, c == 0 ? 8 : 14, c == 1 ? 3 : 0); SetRow(t, r + 1); SetColumn(t, c); Children.Add(t); cell[r, c] = t;
-            }
-        }
-        SortBy(1);
-    }
-    public void Set(string[] rows) { last = rows ?? new string[0]; Fill(); }
-    public void SortBy(int s) { sort = s < 1 || s > 3 ? 1 : s; for (int c = 0; c < 5; c++) head[c].Foreground = Fx.B(c == sort ? "#F36BE6" : "#8A80A0"); Fill(); }
-    static double Num(string s) { double v; return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : 0; }
-    void Fill() {
-        List<string[]> l = new List<string[]>(); foreach (string s in last) { string[] p = (s ?? "").Split('|'); if (p.Length >= 6) l.Add(p); }
-        // processor 2, memory 3, graphics card 4 in a row; equal values keep the order they came in (the busiest first)
-        int key = sort == 2 ? 3 : sort == 3 ? 4 : 2; List<string[]> o = new List<string[]>(l); o.Sort(delegate(string[] x, string[] y) { int c = Num(y[key]).CompareTo(Num(x[key])); return c != 0 ? c : l.IndexOf(x).CompareTo(l.IndexOf(y)); });
-        double max = 10; for (int r = 0; r < Rows && r < o.Count; r++) max = Math.Max(max, Num(o[r][2]));
-        for (int r = 0; r < Rows; r++) {
-            if (r >= o.Count) { for (int c = 0; c < 5; c++) cell[r, c].Text = ""; bar[r].Width = 0; continue; }
-            string[] p = o[r]; double cpu = Num(p[2]), mem = Num(p[3]), gpu = Num(p[4]);
-            cell[r, 0].Text = p[0] + (Num(p[1]) > 1 ? "  (" + p[1] + ")" : ""); cell[r, 1].Text = cpu.ToString("0.0", CultureInfo.InvariantCulture) + "%";
-            cell[r, 2].Text = mem >= 1024 ? (mem / 1024).ToString("0.0", CultureInfo.InvariantCulture) + " GB" : mem.ToString("0", CultureInfo.InvariantCulture) + " MB";
-            cell[r, 3].Text = gpu > 0 ? gpu.ToString("0.0", CultureInfo.InvariantCulture) + "%" : "\u2013"; cell[r, 4].Text = p[5]; bar[r].Width = Math.Round((wide[1] - 28) * Fx.Clamp(cpu / max, 0, 1));
-        }
-    }
-}
-
 // The surface of every card: a little lighter at the top, so cards stand out from the page.
 public static class CardLook {
     static Brush Down(string a, string b) { LinearGradientBrush g = new LinearGradientBrush(Fx.C(a), Fx.C(b), 90); g.Freeze(); return g; }
@@ -12241,23 +11908,16 @@ public class HeroCard : ArcCard {
 }
 
 // The small live block at the bottom of the menu.
-public class MiniLive : Grid {
-    readonly TextBlock[] v = new TextBlock[4]; readonly Border[] bar = new Border[3]; readonly StackPanel[] cell = new StackPanel[4]; readonly System.Windows.Threading.DispatcherTimer t = new System.Windows.Threading.DispatcherTimer(); Window win;
+public class MiniLive : StackPanel {
+    readonly TextBlock[] v = new TextBlock[3]; readonly Border[] bar = new Border[2]; readonly System.Windows.Threading.DispatcherTimer t = new System.Windows.Threading.DispatcherTimer(); Window win; public int Baseline;
     public MiniLive() {
-        string[] n = { "CPU", "GPU", "MEMORY", "PROCESSES" };
-        for (int c = 0; c < 3; c++) { ColumnDefinition cd = new ColumnDefinition(); cd.Width = c == 1 ? new GridLength(14) : new GridLength(1, GridUnitType.Star); ColumnDefinitions.Add(cd); }
-        RowDefinitions.Add(new RowDefinition()); RowDefinitions.Add(new RowDefinition());
-        for (int i = 0; i < 4; i++) {
-            StackPanel sp = new StackPanel(); sp.Margin = new Thickness(0, i < 2 ? 0 : 9, 0, 0); SetRow(sp, i / 2); SetColumn(sp, i % 2 * 2); cell[i] = sp; Children.Add(sp);
-            Grid g = new Grid(); g.Children.Add(new TrackText(n[i], 9, Fx.B("#6C637E"), false, Fx.Mono, 0.9)); v[i] = Fx.T("\u2013", 11.5, Fx.B("#F2EDF7"), true, Fx.Mono); v[i].HorizontalAlignment = HorizontalAlignment.Right; v[i].Margin = new Thickness(0, -2, 0, 0); g.Children.Add(v[i]); sp.Children.Add(g);
-            if (i < 3) { Border b = new Border(); b.Height = 3; b.CornerRadius = new CornerRadius(1.5); b.Background = Fx.B("#1C1426"); b.Margin = new Thickness(0, 4, 0, 0); Border f = new Border(); f.CornerRadius = new CornerRadius(1.5); f.Background = Fx.AccentH; f.HorizontalAlignment = HorizontalAlignment.Left; f.Width = 0; b.Child = f; bar[i] = f; sp.Children.Add(b); }
+        string[] n = { "PROCESSOR", "MEMORY", "PROCESSES" }; for (int i = 0; i < 3; i++) {
+            Grid g = new Grid(); g.Margin = new Thickness(0, i == 0 ? 0 : 7, 0, 0); g.Children.Add(new TrackText(n[i], 9, Fx.B("#6C637E"), false, Fx.Mono, 0.9)); v[i] = Fx.T("\u2013", 11.5, Fx.B("#F2EDF7"), true, Fx.Mono); v[i].HorizontalAlignment = HorizontalAlignment.Right; v[i].Margin = new Thickness(0, -2, 0, 0); g.Children.Add(v[i]); Children.Add(g);
+            if (i < 2) { Border b = new Border(); b.Height = 3; b.CornerRadius = new CornerRadius(1.5); b.Background = Fx.B("#1C1426"); b.Margin = new Thickness(0, 4, 0, 0); Border f = new Border(); f.CornerRadius = new CornerRadius(1.5); f.Background = Fx.AccentH; f.HorizontalAlignment = HorizontalAlignment.Left; f.Width = 0; b.Child = f; bar[i] = f; Children.Add(b); }
         }
         t.Interval = TimeSpan.FromSeconds(1); t.Tick += delegate { Read(); }; Loaded += delegate { if (win != null) return; win = Window.GetWindow(this); if (win == null) return; win.Activated += delegate { t.Start(); }; win.Deactivated += delegate { t.Stop(); }; Live.Sample(); if (win.IsActive) t.Start(); };
     }
-    public void Read() {
-        Live.Sample(); v[0].Text = Math.Round(Live.Total * 100) + "%"; v[1].Text = Live.Gpu >= 0 ? Math.Round(Live.Gpu * 100) + "%" : "\u2013"; v[2].Text = Math.Round(Live.Ram * 100) + "%"; v[3].Text = Live.Procs > 0 ? Live.Procs.ToString() : "\u2013";
-        double[] x = { Live.Total, Live.Gpu, Live.Ram }; for (int i = 0; i < 3; i++) bar[i].Width = Math.Max(0, cell[i].ActualWidth) * Fx.Clamp(x[i], 0, 1);
-    }
+    public void Read() { Live.Sample(); v[0].Text = Math.Round(Live.Total * 100) + "%"; v[1].Text = Math.Round(Live.Ram * 100) + "%"; v[2].Text = Live.Procs > 0 ? Live.Procs.ToString() : "\u2013"; double w = Math.Max(0, ActualWidth); bar[0].Width = w * Live.Total; bar[1].Width = w * Live.Ram; }
 }
 
 // Real sensors of the graphics cards, as Windows itself reads them for Task Manager. Works for every brand; a value the driver does not give stays empty.
@@ -13485,22 +13145,17 @@ function Import-STFx {
     # Compiling takes a second or two. The installed copy keeps the result next to the script, in a folder only administrators can change.
     $dir = [string]$Global:STScriptDir
     if ($dir -and $env:ProgramFiles -and $dir.StartsWith($env:ProgramFiles + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        $dll = ''
         try {
             $sha = [System.Security.Cryptography.SHA256]::Create()
             $id = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Global:STFxSource))) -replace '-', '').Substring(0, 16).ToLower()
             $dll = Join-Path $dir "ShadowFx-$id.dll"
             if (-not (Test-Path -LiteralPath $dll)) {
-                Get-ChildItem -LiteralPath $dir -Filter 'ShadowFx-*.dll' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^ShadowFx-[0-9a-f]+\.dll$' } | Remove-Item -Force -ErrorAction SilentlyContinue
+                Get-ChildItem -LiteralPath $dir -Filter 'ShadowFx-*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
                 Add-Type -TypeDefinition $Global:STFxSource -OutputAssembly $dll @o
             }
             Add-Type -LiteralPath $dll -ErrorAction Stop
             if ('ShadowFx.Fx' -as [type]) { return }
-        } catch {
-            Write-STLog "drawing code: $($_.Exception.Message)"
-            # A file that does not load is of no use the next time either.
-            if ($dll) { Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue }
-        }
+        } catch { Write-STLog "drawing code: $($_.Exception.Message)" }
     }
     Add-Type -TypeDefinition $Global:STFxSource @o
 }
@@ -13633,7 +13288,6 @@ function Set-STSpin($Rot, [bool]$On) {
 }
 function Set-STBusy([bool]$On, [string]$Text = '') {
     $UI.Busy = $On
-    if (-not $UI.Win) { return }   # the worker starts before the window is there
     $UI.BtnRestore.IsEnabled = (-not $On) -and $UI.Ready -and $ST.Hw.IsAdmin
     $UI.BtnUndoAll.IsEnabled = (-not $On) -and $UI.Ready -and $ST.Hw.IsAdmin
     if ($On) { $UI.Spinner.Visibility = 'Visible' } else { $UI.Spinner.Visibility = 'Collapsed' }
@@ -13754,8 +13408,7 @@ function Initialize-STWorker {
     $rs.Open()
     $rs.SessionStateProxy.SetVariable('Sync', $Global:Sync)
     $UI.Worker = $rs
-    # Reading the hardware changes nothing, so it can run before the key is checked.
-    Start-STJob -Script ($UI.CoreText + "`ntry { `$Global:STHwEarly = Get-STHardware } catch { `$Global:STHwEarly = `$null }") -Busy 'Loading...'
+    Start-STJob -Script $UI.CoreText -Busy 'Loading...'
 }
 function Start-STJob {
     param([hashtable]$Job = $null, [string]$Busy = 'Working...', [scriptblock]$Done = $null, $Ctx = $null, [string]$Script = '')
@@ -13881,8 +13534,6 @@ function New-STPage([string]$Name, [string]$Title, [string]$Sub) {
     $empty.HorizontalAlignment = 'Center'; $empty.Visibility = 'Collapsed'
     foreach ($x in $top, $body, $empty, $bottom) { [void]$root.Children.Add($x) }
     $sv.Content = $root
-    # A page that is built while another one shows stays hidden until it is opened.
-    if ($UI.Current) { $sv.Visibility = 'Collapsed' }
     [void]$UI.Pages.Children.Add($sv)
     $pg = @{ Name = $Name; Root = $sv; Top = $top; Body = $body; Bottom = $bottom; Actions = $act; Bar = $bar; Empty = $empty
              Wraps = (New-Object System.Collections.ArrayList); Cards = (New-Object System.Collections.ArrayList); Groups = (New-Object System.Collections.ArrayList)
@@ -14223,7 +13874,6 @@ $Global:STEffects = @{
     wifiuapsd = 'wifi|Packets no longer wait at the router until your adapter wakes up.'
     wifiband = 'wifi|Less fighting with the neighbors'' Wi-Fi for the same air.'
     dolimit = 'band|You can keep playing while Windows downloads an update.'
-    bitslimit = 'band|A browser update in the background can no longer fill your connection.'
     gameqos = 'ping|Your game gets right of way, and cloud backups can no longer fill your upload.'
     wifiscan = 'wifi|A flat ping line instead of a spike that keeps coming back.'
     ndu = 'mem|Stops memory use from creeping up on the PCs that have this problem.'
@@ -14443,11 +14093,8 @@ function Update-STFilter($pg) {
 #  Turning tweaks on and off
 # ---------------------------------------------------------------------------
 function Test-STCanApply([string]$Id) {
-    $s = $UI.State[$Id]
-    if (-not $s -or $s.On -or $s.Avail -or $ST.ById[$Id].Confirm) { return $false }
-    # The list of waiting changes is only made when there is one.
-    if (-not $UI.Running -and -not $UI.Queue.Count) { return $true }
-    return -not (Get-STPending)[$Id]
+    $s = $UI.State[$Id]; $t = $ST.ById[$Id]
+    return [bool]($s -and -not $s.On -and -not $s.Avail -and -not $t.Confirm -and -not (Get-STPending)[$Id])
 }
 # The tweaks that are being changed right now or wait for their turn.
 function Get-STPending { $r = @{}; foreach ($q in @($UI.Queue) + @($UI.Running)) { if ($q -and $q.Job -and $q.Job.Kind -eq 'apply') { foreach ($o in $q.Job.Ops) { $r[[string]$o.Id] = 1 } } }; return $r }
@@ -14496,7 +14143,6 @@ function Complete-STApply($r, $err, $ops) {
     if ($r -and $r.State) { Set-STState $r.State } else { Update-STCards }
     if ($UI.Loaded.Games -and @($ops | Where-Object { $_.Id -eq 'gamesgpu' }).Count) { Update-STGames }
     if ($UI.Loaded.MonOc -and @($ops | Where-Object { $_.Id -eq 'monitoroc' }).Count) { Update-STMonOc }
-    if (@($ops | Where-Object { $_.Id -eq 'kbfilter' }).Count) { Update-STFilterNow }
     if (-not $UI.Snapshot -and @($ops | Where-Object { $_.Id -eq 'lowres' -and $_.On }).Count) { $UI.Win.MinHeight = [Math]::Min($UI.Win.MinHeight, [System.Windows.SystemParameters]::WorkArea.Height); $UI.Win.WindowState = 'Maximized' }
     if ($r -and $r.Health) { Set-STHealth $r.Health }
     $errs = New-Object System.Collections.ArrayList
@@ -14794,24 +14440,9 @@ function Update-STPageDone($pg) {
     $pg.DoneText.Text = "$on of $all recommended on"; $pg.DoneText.Foreground = Get-STColor $(if ($full) { 'Good' } else { 'Muted' })
     $pg.DoneBar.Width = 160 * $on / $all; $pg.DoneBar.Background = $(if ($full) { Get-STBrush '#3DDC97' } else { Get-STRes 'AccentGrad' })
 }
-# The cards of one page, for a page that was built after the first look at Windows.
-function Update-STPageCards($pg) {
-    if (-not $pg) { return }
-    if ($pg.Name -eq 'GPU') { Update-STOcBest }
-    $admin = [bool]$ST.Hw.IsAdmin -or [bool]$UI.Snapshot; $busy = Get-STPending
-    foreach ($c in $pg.Cards) {
-        if ($busy[$c.Id]) { continue }
-        $s = $UI.State[$c.Id]
-        if (-not $s) { $c.Switch.IsEnabled = $false; continue }
-        $c.Card.SetState([bool]$s.On, [string]$s.Avail, [string]$s.Part, [bool]$s.Applied, [bool]$s.Failed, $admin)
-    }
-    if ($pg.Filter) { Update-STPageDone $pg; Update-STFilter $pg }
-}
-# -Light: only what belongs to no single card.
-function Update-STCards([switch]$Light) {
+function Update-STCards {
     Update-STOcBest
     if ($UI.CheckGrid) { $n = @(Get-STPingTweaks).Count; if ($n -ne $UI.TweakLeft) { $UI.TweakLeft = $n; Show-STChecks } }
-    if ($Light) { return }
     $admin = [bool]$ST.Hw.IsAdmin -or [bool]$UI.Snapshot
     # A switch that was clicked and still waits for its turn, or is being changed right now, keeps the look it has.
     $busy = Get-STPending
@@ -14866,7 +14497,6 @@ function Update-STCounts {
 # ---------------------------------------------------------------------------
 $Global:STNav = @(
     @{ Name = 'Home'; Icon = 0xE80F; Label = 'Home'; Group = 'Overview' },
-    @{ Name = 'Live'; Icon = 0xE9D2; Label = 'Live monitor'; Group = 'Overview' },
     @{ Name = 'Profiles'; Icon = 0xE81E; Label = 'Profiles'; Group = 'Overview' },
     @{ Name = 'AI'; Icon = 0xE99A; Label = 'Ask AI'; Group = 'Overview' },
     @{ Name = 'CPU'; Icon = 0xE950; Label = 'CPU and power'; Group = 'Optimize' },
@@ -14891,7 +14521,7 @@ function Initialize-STNav {
     $UI.NavCount = @{}
     foreach ($n in $Global:STNav) {
         if ($n.Group -ne $last) {
-            [void]$UI.Nav.Children.Add((New-STTrack ([string]$n.Group).ToUpper() 9 'Faint' $false '12,9,0,3'))
+            [void]$UI.Nav.Children.Add((New-STTrack ([string]$n.Group).ToUpper() 9 'Faint' $false '12,11,0,4'))
             $last = $n.Group
         }
         $rb = New-Object System.Windows.Controls.RadioButton
@@ -14929,7 +14559,6 @@ function Update-STNavCounts {
     }
 }
 function Show-STPage([string]$Name) {
-    if ($UI.Build -and $UI.Build -contains $Name) { Build-STNextPage $Name }
     if (-not $UI.PageMap.Contains($Name)) { return }
     $fresh = ($UI.Current -ne $Name)
     if ($fresh) { Stop-STPoll }
@@ -14946,7 +14575,6 @@ function Show-STPage([string]$Name) {
 # Jumps to a tweak's card and makes it glow for a moment.
 function Show-STTweak([string]$Id) {
     $t = $ST.ById[$Id]
-    if ($t -and $UI.Build) { foreach ($p in @($t.Pages)) { Build-STNextPage ([string]$p) } }
     if (-not $t -or -not $UI.Cards.ContainsKey($Id)) { return }
     $entry = @($UI.Cards[$Id] | Where-Object { $_.Page -eq $t.Page }) + @($UI.Cards[$Id]) | Select-Object -First 1
     $pg = $UI.PageMap[$entry.Page]
@@ -15027,7 +14655,7 @@ function Build-STHome {
     foreach ($h in @(
         @(0xE74E, 'Backed up first', 'Before anything changes, the old value is saved. Turn a switch off and the old value is put back. If the tweak was already on before Shadow Tweaks, off means the Windows default.'),
         @(0xE946, 'Honest labels', 'Documented means Microsoft explains the setting. Community means popular but not proven. You see the full list before you apply, and can untick any of them.'),
-        @(0xE7F8, 'Fits your PC', 'Recommendations follow your hardware tier: low, mid or high-end, laptop or desktop. Tweaks that do not fit are hidden or grayed out.'))) {
+        @(0xE7F8, 'Fits your PC', 'Recommendations follow your hardware tier: low, mid or high-end, laptop or desktop. Tweaks that do not fit are hidden or greyed out.'))) {
         $c = New-STCard $h[1] $h[2] ([string][char]$h[0])
         [void]$sec2.Wrap.Children.Add($c)
     }
@@ -15186,7 +14814,7 @@ $Global:STLaptopInfo = @{
 function Build-STLaptop {
     $hw = $ST.Hw
     $sub = 'The settings that matter most on laptops, grouped by how strong the laptop is.'
-    if (-not $hw.IsLaptop) { $sub += ' This PC is a desktop, so laptop-only tweaks are grayed out.' }
+    if (-not $hw.IsLaptop) { $sub += ' This PC is a desktop, so laptop-only tweaks are greyed out.' }
     $pg = New-STPage 'Laptop' 'Laptop |tweaks' $sub
     Add-STPageTools $pg
     $sec = New-STSection $pg 'Before you tweak' '' $pg.Top
@@ -16146,19 +15774,11 @@ function Invoke-STCodeGenerator([string]$For = '') {
 #  Update log: every update with its day, the newest first
 # ---------------------------------------------------------------------------
 $Global:STNews = @(
-    @('5.1', 'Dec 29, 2026', @(
-        'New page: Live monitor. Processor, graphics card, memory and processes as live graphs, with every processor core and the programs that use the most right now.'
-        'Filter Keys on the Keyboard and mouse page: choose how fast a held key repeats, faster than Windows allows. A test box shows what Windows really sends.'
-        'The app opens faster: Home is there first, and the other pages are built behind it.'
-        'Updates come in faster: the download is less than a third of the size.'
-        'The small live meter at the bottom of the menu shows again when the window is tall enough.'
-        'Cleaner look: a tighter menu and tiles where the text no longer touches the graph.'
-        '"Color" is spelled the American way everywhere.')),
     @('5.0', 'Dec 29, 2026', @(
         'Five themes: Galaxy, Stars, Astronaut, Ocean and Aurora. Click the small round button at the bottom left and pick one. It changes at once.'
         'Stars: the Milky Way with real constellations that draw themselves. Astronaut: floats in front of a planet with rings.'
         'Ocean: light from the surface, jellyfish, a school of fish and bubbles, also behind your mouse pointer. Aurora: northern lights over snowy mountains and a lake.'
-        'Every theme works in all four colors: purple, blue, red and green.'
+        'Every theme works in all four colours: purple, blue, red and green.'
         'The switch at the bottom left is called "Moving theme" now. Off is still the lightest choice for weak PCs.')),
     @('4.9', 'Dec 29, 2026', @(
         'Shadow Booster finds the server of your match: press "Find the server of my match" while you play. After the match, press Boost: every route is measured to that server.'
@@ -16175,7 +15795,7 @@ $Global:STNews = @(
         'PCs without a graphics card, and laptops: milder processor and graphics settings, because the parts there share power or cooling.'
         'Under 90 processes: the Processes page shows how many run now, what keeps the number up, and one list that turns off what your PC can do without. More of those tweaks are in every profile.'
         'Shadow Booster connects every time: it tries several servers and ways for every place, starts Cloudflare WARP when it is stopped, and takes the nearest place when one is down. If nothing works it says why.'
-        'Four colors: purple, blue, red and green. Click the small round button at the bottom left.')),
+        'Four colours: purple, blue, red and green. Click the small round button at the bottom left.')),
     @('4.6', 'Dec 28, 2026', @(
         'Shadow Booster shows the way your game takes on a live map: you, the cities your provider sends you through, and the server. The route in use is bright, the others are dashed.'
         'It takes the fastest of three routes now: your normal one, Cloudflare, and your own server in Dallas. The Network page helps you set that server up in three steps. You rent it yourself, for about $5 a month.'
@@ -16293,7 +15913,7 @@ $Global:STNews = @(
         'The processor, graphics card, keyboard, mouse, controller and ping map are redrawn with much more detail.'
         'Ask AI works with free AI models: Groq, OpenRouter, or a program on your own PC.')),
     @('2.3', 'Dec 25, 2026', @(
-        'Every tweak now says what it does for you, with a small picture: gray is before, lit is after.'
+        'Every tweak now says what it does for you, with a small picture: grey is before, lit is after.'
         'Turning a tweak on lights up its card once Windows has really kept the change. One that did not go through shakes and turns red.'
         'While several tweaks are applied, you see each one being worked on, and the ring on Home fills up.'
         'Cards light up under your mouse and glide in when you open a page.'
@@ -16321,7 +15941,6 @@ $Global:STSince = @{
     '3.3' = 'nvdlssperf nvcapoff'
     '3.5' = 'wifiapps wifiqt'
     '4.7' = 'svcnahimic svchphelpers svcapple svcnvapp'
-    '5.1' = 'bitslimit'
 }
 function Get-STSince([string]$Id) { foreach ($v in $Global:STSince.Keys) { if ($Global:STSince[$v].Split(' ') -contains $Id) { return $v } } }
 # "Came with update 2.4. Improved in update 4.7."
@@ -16416,16 +16035,14 @@ while (-not $S.Stop) {
     if (-not $S.On) { Start-Sleep -Milliseconds 300; continue }
     $want = [string]$S.Want
     $r = @{ Time = [DateTime]::Now; For = $want }
-    if ($want -in 'GPU', 'Live') { try { $r.Sense = [ShadowFx.GpuSense]::Read([string]$S.Gpu) } catch { } }
+    if ($want -eq 'GPU') { try { $r.Sense = [ShadowFx.GpuSense]::Read([string]$S.Gpu) } catch { } }
     if ($cpu) { $r.Cpu = [double]$cpu.NextValue() }
     if ($cpuTime) { $r.CpuTime = [double]$cpuTime.NextValue() }
     if ($perf) { $r.Perf = [double]$perf.NextValue() }
     if ($mem) { $r.AvailMB = [double]$mem.NextValue() }
-    if ($disk -and $want -in 'Home', 'Live') { $r.Disk = 100 - [double]$disk.NextValue() }
+    if ($disk -and $want -eq 'Home') { $r.Disk = 100 - [double]$disk.NextValue() }
     $next = @{}
-    # On every page, because the small meter in the menu shows the graphics card too.
-    $gp = @{}
-    if ($cats['GPU Engine']) {
+    if ($cats['GPU Engine'] -and $want -in 'Home', 'GPU') {
         try {
             $u = $cats['GPU Engine'].ReadCategory()['utilization percentage']
             $sum = @{}
@@ -16433,19 +16050,15 @@ while (-not $S.Stop) {
                 $n = [string]$i.InstanceName
                 $next[$n] = $i.Sample
                 if (-not $prev.ContainsKey($n)) { continue }
-                if ($n -match 'pid_(\d+)_(luid_0x[0-9a-fA-F]+_0x[0-9a-fA-F]+).*engtype_(.+)$') {
-                    $val = [System.Diagnostics.CounterSample]::Calculate($prev[$n], $i.Sample)
-                    $k = $Matches[2] + '|' + $Matches[3]
-                    $sum[$k] = [double]$sum[$k] + $val
-                    # the share of each program, for the list on the Live monitor
-                    if ($want -eq 'Live' -and $val -gt 0) { $id = [int]$Matches[1]; $gp[$id] = [double]$gp[$id] + $val }
+                if ($n -match '(luid_0x[0-9a-fA-F]+_0x[0-9a-fA-F]+).*engtype_(.+)$') {
+                    $k = $Matches[1] + '|' + $Matches[2]
+                    $sum[$k] = [double]$sum[$k] + [System.Diagnostics.CounterSample]::Calculate($prev[$n], $i.Sample)
                 }
             }
-            if ($sum.Count) { $r.Gpu = [double](($sum.Values | Measure-Object -Maximum).Maximum); [ShadowFx.Live]::Gpu = [Math]::Min(1.0, [Math]::Max(0.0, $r.Gpu / 100)) }
+            if ($sum.Count) { $r.Gpu = [double](($sum.Values | Measure-Object -Maximum).Maximum) }
         } catch { }
     }
-    if ($want -eq 'Live') { try { $r.Procs = [ShadowFx.ProcSense]::Read($gp) } catch { } }
-    if ($cats['GPU Adapter Memory'] -and $want -in 'Home', 'GPU', 'Live') {
+    if ($cats['GPU Adapter Memory'] -and $want -in 'Home', 'GPU') {
         try {
             $m = $cats['GPU Adapter Memory'].ReadCategory()['dedicated usage']
             $max = 0.0
@@ -16453,7 +16066,7 @@ while (-not $S.Stop) {
             $r.VramBytes = $max
         } catch { }
     }
-    if ($cats['Network Interface'] -and $want -in 'Home', 'Network', 'Live') {
+    if ($cats['Network Interface'] -and $want -in 'Home', 'Network') {
         try {
             $all = $cats['Network Interface'].ReadCategory()
             $down = 0.0; $up = 0.0
@@ -16477,10 +16090,10 @@ while (-not $S.Stop) {
 }
 '@
 
-$Global:STLivePages = 'Home', 'Live', 'CPU', 'GPU', 'Network', 'Processes'
-# Starts reading live numbers for a page. A page without live numbers still gets the graphics card, for the small meter in the menu.
+$Global:STLivePages = 'Home', 'CPU', 'GPU', 'Network', 'Processes'
+# Starts reading live numbers for a page, or pauses when the page has none.
 function Start-STUsage([string]$Page = 'Home') {
-    if ($Global:STLivePages -notcontains $Page) { $Page = 'Mini' }
+    if ($Global:STLivePages -notcontains $Page) { Set-STUsageOn $false; return }
     $active = [bool]$UI.Win.IsActive -or [bool]$UI.Snapshot
     if ($UI.Usage) { $UI.Usage.Data = $null; $UI.Usage.Want = $Page; $UI.Usage.On = $active; return }
     $UI.Usage = [hashtable]::Synchronized(@{ On = $active; Stop = $false; Data = $null; Want = $Page; Gpu = [string]$ST.Hw.Gpu })
@@ -16512,7 +16125,6 @@ function Update-STUsage {
     if ($UI.Current -eq 'CPU') { Update-STCpuTiles $d; return }
     if ($UI.Current -eq 'GPU') { Update-STGpuTiles $d; return }
     if ($UI.Current -eq 'Processes') { Update-STProcTiles $d; return }
-    if ($UI.Current -eq 'Live') { Update-STLiveBoard $d; return }
     if ($UI.Current -ne 'Home' -or -not $UI.Gauges) { return }
     $g = $UI.Gauges
     $p = [ShadowFx.Live]::Procs
@@ -16551,128 +16163,7 @@ function Update-STUsage {
     }
 }
 
-# ---------------------------------------------------------------------------
-#  Live monitor (5.1): processor, graphics card, memory, drive, network and the busiest programs
-# ---------------------------------------------------------------------------
-$Global:STLiveLines = @(@('Cpu', 'Processor', 0xE950, '#F036D8', 100, '%'), @('Gpu', 'Graphics card', 0xE7F4, '#A855FF', 100, '%'), @('Ram', 'Memory', 0xE964, '#3DDC97', 100, '%'),
-    @('Disk', 'Drive', 0xEDA2, '#F5C451', 100, '%'), @('Net', 'Network', 0xE701, '#7DB4FF', 0, 'Mbps'))
-function New-STLiveChip([string]$Text, [string]$Group, [int]$No, [scriptblock]$Click) {
-    $chip = New-Object System.Windows.Controls.RadioButton
-    $chip.Style = Get-STRes 'Chip'; $chip.GroupName = $Group; $chip.Content = $Text; $chip.Tag = $No; $chip.VerticalAlignment = 'Center'
-    if ($No -eq 0) { $chip.IsChecked = $true }
-    $chip.Add_Checked($Click)
-    return $chip
-}
-function Build-STLive {
-    $hw = $ST.Hw
-    $pg = New-STPage 'Live' 'Live |monitor' 'Your processor, graphics card, memory, drive and network, and the programs that use them most. Read once a second, and only while this window is in front, so it costs nothing in a game.'
-    $w = New-STWrap; $w.Tag = 'full'; [void]$pg.Wraps.Add($w); [void]$pg.Top.Children.Add($w)
-    $UI.LiveTiles = New-STTiles $w $Global:STLiveLines
-    $w2 = New-STWrap; $w2.Tag = 'full'; [void]$pg.Wraps.Add($w2); [void]$pg.Top.Children.Add($w2)
-    $ch = New-Object ShadowFx.LiveChart
-    $ch.MinHeight = 380
-    $UI.LiveChart = $ch
-    $i = 0
-    foreach ($x in $Global:STLiveLines) {
-        [void]$ch.Add($x[1], $x[5], $x[3], [double]$x[4])
-        [void]$ch.Tabs.Children.Add((New-STLiveChip $x[1] 'liveline' $i { try { $UI.LiveChart.Pick([int]$this.Tag) } catch { Show-STError $_ } })); $i++
-    }
-    $ch.Pick(0)
-    [void]$w2.Children.Add($ch)
-
-    $sec = New-STSection $pg 'Processor and graphics card' 'One bar for each processor core, and what the graphics driver reports about the card.'
-    $sec.Wrap.Tag = 'half'
-    $kind = "$($hw.Cores) cores, $($hw.Threads) threads"; if ($hw.Hybrid) { $kind += ': performance cores first, efficiency cores dimmer' }
-    $c1 = New-STCard (Get-STShortCpu $hw.Cpu) $kind ([string][char]0xE950)
-    $bars = New-Object ShadowFx.CoreBars; $bars.Height = 196; $bars.Margin = '0,12,0,0'
-    [void]$c1.Child.Children.Add($bars)
-    $UI.LiveCoreText = New-STText '' 12 'Muted' -Wrap -Margin '0,8,0,0'
-    [void]$c1.Child.Children.Add($UI.LiveCoreText)
-    [void]$sec.Wrap.Children.Add($c1)
-    $sub = 'A number the driver does not report is left out.'; if ($hw.Vram -ge 1) { $sub = "$($hw.Vram) GB video memory. $sub" }
-    $c2 = New-STCard (Get-STShortGpu $hw.Gpu) $sub ([string][char]0xE7F4)
-    $grid = New-Object System.Windows.Controls.Primitives.UniformGrid
-    $grid.Rows = 2; $grid.Columns = 2; $grid.Margin = '-6,8,-6,-6'
-    $UI.LiveGpuTiles = @{}
-    foreach ($x in @(@('Temp', 'Temperature', 0xE9CA, '#F5C451', 100), @('Vram', 'Video memory', 0xE964, '#A855FF', 0), @('Clock', 'Core clock', 0xEC4A, '#F36BE6', 0), @('Power', 'Power', 0xE945, '#3DDC97', 100))) {
-        $t = New-Object ShadowFx.StatTile -ArgumentList ([string][char]$x[2]), $x[1], $x[3], ([double]$x[4])
-        $t.Margin = '6'; $UI.LiveGpuTiles[$x[0]] = $t; [void]$grid.Children.Add($t)
-    }
-    [void]$c2.Child.Children.Add($grid)
-    [void]$sec.Wrap.Children.Add($c2)
-
-    $sec2 = New-STSection $pg 'Busiest programs' 'Programs with the same name are added up. The processor share is of the whole processor, as in Task Manager.' -Full
-    $c3 = New-STCard
-    $row = New-STPanel 'Horizontal'
-    $lb = New-STText 'Sort by' 12 'Muted' -Margin '2,0,12,0'; $lb.VerticalAlignment = 'Center'
-    [void]$row.Children.Add($lb)
-    $i = 0
-    foreach ($x in 'Processor', 'Memory', 'Graphics card') { [void]$row.Children.Add((New-STLiveChip $x 'livesort' $i { try { $UI.LiveProcs.SortBy(1 + [int]$this.Tag) } catch { Show-STError $_ } })); $i++ }
-    $UI.LiveProcText = New-STText '' 12 'Faint' -Margin '14,0,0,0'; $UI.LiveProcText.VerticalAlignment = 'Center'
-    [void]$row.Children.Add($UI.LiveProcText)
-    [void]$c3.Child.Children.Add($row)
-    $UI.LiveProcs = New-Object ShadowFx.ProcList
-    $UI.LiveProcs.Margin = '0,10,0,0'
-    [void]$c3.Child.Children.Add($UI.LiveProcs)
-    [void]$sec2.Wrap.Children.Add($c3)
-    return $pg
-}
-# One reading from the reader thread on the Live monitor.
-function Update-STLiveBoard($d) {
-    $t = $UI.LiveTiles
-    if (-not $t -or -not $d) { return }
-    $nan = [double]::NaN; $dash = [string][char]0x2013; $hw = $ST.Hw; $none = 'not reported by the driver'
-    $v = @($nan, $nan, $nan, $nan, $nan); $now = @($dash, $dash, $dash, $dash, $dash); $note = @('', $none, '', '', '')
-    if ($null -ne $d.Cpu) {
-        $val = [double]$d.Cpu; $sub = "$($hw.Threads) threads"
-        $base = 0; if ($UI.Specs) { $base = [double]$UI.Specs.Cpu.BaseMHz }
-        if ($base -gt 0 -and $d.Perf -gt 0) { $sub = '{0:N2} GHz right now' -f ($d.Perf / 100 * $base / 1000) }
-        $idle = $UI.State['idledisable']
-        # Idle states off: show busy time, because utility reads 100% on an idle PC.
-        if ($idle -and $idle.On -and $null -ne $d.CpuTime) { $val = [double]$d.CpuTime; $sub = 'busy time (idle is off)' }
-        $val = [Math]::Min(100.0, [Math]::Max(0.0, $val))
-        $v[0] = $val; $now[0] = '{0:N0}%' -f $val; $note[0] = "$(Get-STShortCpu $hw.Cpu), $sub"
-        Set-STGauge $t.Cpu ('{0:N0}' -f $val) $sub $val '%'
-    }
-    $mem = ''
-    if ($d.VramBytes -gt 0) { $mem = '{0:N1} GB video memory' -f ($d.VramBytes / 1GB); if ($hw.Vram -ge 1) { $mem = '{0:N1} of {1} GB video memory' -f ($d.VramBytes / 1GB), $hw.Vram } }
-    if ($null -ne $d.Gpu) {
-        $val = [Math]::Min(100.0, [Math]::Max(0.0, [double]$d.Gpu)); $sub = 'graphics card busy'; if ($mem) { $sub = $mem }
-        $v[1] = $val; $now[1] = '{0:N0}%' -f $val; $note[1] = "$(Get-STShortGpu $hw.Gpu), $sub"
-        Set-STGauge $t.Gpu ('{0:N0}' -f $val) $sub $val '%'
-    } else { $t.Gpu.Set($dash, '', $none) }
-    if ($null -ne $d.AvailMB -and $hw.RamKB -gt 0) {
-        $total = $hw.RamKB / 1024; $used = [Math]::Max(0.0, $total - $d.AvailMB); $pct = 100 * $used / $total
-        $v[2] = $pct; $now[2] = '{0:N1} GB' -f ($used / 1024); $note[2] = '{0:N0}% of {1} GB in use, {2:N1} GB free' -f $pct, $hw.RamGB, ($d.AvailMB / 1024)
-        Set-STGauge $t.Ram ('{0:N1}' -f ($used / 1024)) "of $($hw.RamGB) GB in use" $pct 'GB'
-    }
-    if ($null -ne $d.Disk) {
-        $val = [Math]::Min(100.0, [Math]::Max(0.0, [double]$d.Disk))
-        $v[3] = $val; $now[3] = '{0:N0}%' -f $val; $note[3] = 'How much of the time your drives are busy'
-        Set-STGauge $t.Disk ('{0:N0}' -f $val) 'drive active time' $val '%'
-    }
-    if ($null -ne $d.Down) {
-        $dn = $d.Down * 8 / 1MB; $upm = $d.Up * 8 / 1MB
-        $v[4] = $dn; $now[4] = '{0:N1} Mbps' -f $dn; $note[4] = 'Coming in. Going out: {0:N1} Mbps' -f $upm
-        Set-STGauge $t.Net ('{0:N1}' -f $dn) ('in, {0:N1} Mbps out' -f $upm) $dn 'Mbps'
-    }
-    $UI.LiveChart.Push([double[]]$v, [string[]]$now, [string[]]$note)
-    $g = $UI.LiveGpuTiles; $deg = [string][char]176
-    if ($d.VramBytes -gt 0) { $gb = $d.VramBytes / 1GB; $of = 'in use'; if ($hw.Vram -ge 1) { $of = "of $($hw.Vram) GB in use"; $g.Vram.Max = [double]$hw.Vram }; Set-STGauge $g.Vram ('{0:N1}' -f $gb) $of $gb 'GB' } else { $g.Vram.Set($dash, '', $none) }
-    $p = ([string]$d.Sense).Split('|'); $mhz = 0.0; $fan = 0.0; $pw = 0.0; $tc = 0.0
-    if ($p.Count -ge 6) { $mhz = [double]$p[1]; $fan = [double]$p[3]; $pw = [double]$p[4]; $tc = [double]$p[5] }
-    $fanText = 'graphics chip'; if ($fan -gt 0) { $fanText = 'fan at {0:N0} RPM' -f $fan }
-    if ($tc -gt 0) { Set-STGauge $g.Temp ('{0:N0}' -f $tc) $fanText $tc "$($deg)C" } else { $g.Temp.Set($dash, '', $none) }
-    if ($mhz -gt 0) { Set-STGauge $g.Clock ('{0:N0}' -f $mhz) 'right now' $mhz 'MHz' } else { $g.Clock.Set($dash, '', $none) }
-    if ($pw -gt 0) { Set-STGauge $g.Power ('{0:N0}' -f $pw) 'of its power limit' $pw '%' } else { $g.Power.Set($dash, '', $none) }
-    $n = [ShadowFx.Live]::Procs
-    if ($n -gt 0) { $UI.LiveCoreText.Text = "$n processes and $([ShadowFx.Live]::ThreadCount) threads are running." }
-    $rows = [string[]]@($d.Procs | Where-Object { $_ })
-    $UI.LiveProcs.Set($rows)
-    $UI.LiveProcText.Text = ''; if ($rows.Count) { $UI.LiveProcText.Text = "$($rows.Count) different programs" }
-}
-
-# A row of number tiles with small graphs. Rows: key, name, icon, color, highest value (0 = scale by itself).
+# A row of number tiles with small graphs. Rows: key, name, icon, colour, highest value (0 = scale by itself).
 function New-STTiles($Wrap, [array]$Rows) {
     $grid = New-Object System.Windows.Controls.Primitives.UniformGrid
     $grid.Rows = 1
@@ -16799,7 +16290,7 @@ function Add-STPadHero($pg) {
     $UI.Poll.C = @{ Tile = $UI.PadTiles.Rate }
     $UI.Poll.Btns += $b
     $UI.PadTiles.Rate.ToolTip = 'A cable is usually the fastest. Bluetooth often reads 125 to 250 Hz.'
-    $tip = 'How far the stick is from its center while you do not touch it. The dead zone in your games has to be larger than this, or the picture drifts.'
+    $tip = 'How far the stick is from its centre while you do not touch it. The dead zone in your games has to be larger than this, or the picture drifts.'
     $UI.PadTiles.L.ToolTip = $tip; $UI.PadTiles.R.ToolTip = $tip
     Set-STPadTiles $sc
     $sc.Add_Changed({
@@ -17418,90 +16909,7 @@ function Add-STInputTools($pg) {
     [void]$card.Child.Children.Add($btns)
     [void]$sec.Wrap.Children.Add($card)
     Add-STCardFirst $pg 'KBM tweaks: best raw performance' (New-STQueueCard)
-    Add-STCardFirst $pg 'KBM tweaks: extra tweaks' (New-STFilterCard)
     Add-STOnShow $pg { param($p) if (-not $UI.Loaded.Usb) { $UI.Loaded.Usb = $true; Update-STUsbInfo } }
-    Add-STOnShow $pg { param($p) Update-STFilterNow }
-}
-# ----- Input: Filter Keys ---------------------------------------------------------------
-# Name, wait before the first repeat, time between two repeats (both in ms).
-$Global:STFilterSets = @(@('Fast', 180, 16), @('Faster', 150, 10), @('Fastest', 120, 5))
-function New-STFilterCard {
-    $card = New-STCard 'Filter Keys' 'The normal keyboard setting stops at 250 ms and about 30 repeats a second. Windows Filter Keys goes past that. Pick the times, press Apply, then hold a key in the test box to see what Windows really sends.' ([string][char]0xE765)
-    # The boxes start with what Windows has now, if Filter Keys repeats keys, and with Fast if not.
-    $f = [ShadowNative]::GetFilter(); $d = 180; $r = 16
-    if (($f[0] -band 1) -and $f[2] -ge 50 -and $f[2] -le 2000 -and $f[3] -ge 1 -and $f[3] -le 500) { $d = [int]$f[2]; $r = [int]$f[3] }
-    [void]$card.Child.Children.Add((New-STText 'KEY REPEAT' 10.5 'Faint' 'SemiBold' -Margin '0,12,0,4'))
-    $wp = New-STWrap; $UI.FkChips = @()
-    foreach ($s in $Global:STFilterSets) {
-        $chip = New-Object System.Windows.Controls.RadioButton
-        $chip.Style = Get-STRes 'Chip'; $chip.GroupName = 'fk'; $chip.Content = "$($s[0]):  $($s[1]) ms, then every $($s[2]) ms"; $chip.Margin = '0,0,6,6'; $chip.Tag = $s
-        $chip.Add_Checked({ $UI.FkDelay.Text = [string]$this.Tag[1]; $UI.FkRepeat.Text = [string]$this.Tag[2] })
-        [void]$wp.Children.Add($chip); $UI.FkChips += $chip
-    }
-    [void]$card.Child.Children.Add($wp)
-    $row = New-STWrap -Margin '0,6,0,0'
-    foreach ($x in @(@('FkDelay', 'Starts repeating after', $d), @('FkRepeat', 'then repeats every', $r))) {
-        $lab = New-STText $x[1] 12.5 'Muted' -Margin '0,0,8,8'; $lab.VerticalAlignment = 'Center'
-        $t = New-Object System.Windows.Controls.TextBox
-        $t.Style = Get-STRes 'Input'; $t.Width = 66; $t.Height = 34; $t.MaxLength = 4; $t.Text = [string]$x[2]; $t.Margin = '0,0,6,8'; $t.TextAlignment = 'Center'
-        [System.Windows.Automation.AutomationProperties]::SetName($t, "$($x[1]), in milliseconds")
-        $t.Add_TextChanged({ try { Update-STFilterText } catch { Show-STError $_ } })
-        $UI[$x[0]] = $t
-        $ms = New-STText 'ms' 12.5 'Muted' -Margin '0,0,16,8'; $ms.VerticalAlignment = 'Center'
-        [void]$row.Children.Add($lab); [void]$row.Children.Add($t); [void]$row.Children.Add($ms)
-    }
-    [void]$card.Child.Children.Add($row)
-    $UI.FkText = New-STText '' 13 'Text' 'SemiBold' -Wrap -Margin '0,2,0,0'
-    [void]$card.Child.Children.Add($UI.FkText)
-    $btns = New-STWrap -Margin '0,12,0,0'
-    $UI.FkApply = New-STButton 'Apply' 'Primary' { try { Set-STFilterFromUi } catch { Show-STError $_ } } $null ([string][char]0xE73E) '0,0,10,8'
-    [void]$btns.Children.Add($UI.FkApply)
-    [void]$btns.Children.Add((New-STButton 'Back to normal' 'Ghost' { try { Start-STApply @(@{ Id = 'kbfilter'; On = $false }) 'Putting the key repeat back...' } catch { Show-STError $_ } } $null ([string][char]0xE7A7) '0,0,10,8'))
-    [void]$card.Child.Children.Add($btns)
-    $UI.FkNow = New-STText '' 12 'Muted' -Wrap -Margin '0,2,0,0'
-    $UI.FkWarn = New-STText '' 12 'Warn' -Wrap -Margin '0,4,0,0'; $UI.FkWarn.Visibility = 'Collapsed'
-    [void]$card.Child.Children.Add($UI.FkNow); [void]$card.Child.Children.Add($UI.FkWarn)
-    [void]$card.Child.Children.Add((New-STText 'TEST' 10.5 'Faint' 'SemiBold' -Margin '0,14,0,6'))
-    $UI.FkTest = New-Object ShadowFx.KeyRepeat
-    [void]$card.Child.Children.Add($UI.FkTest)
-    [void]$card.Child.Children.Add((New-STText 'This changes only the repeats of a key you hold down. The first press comes no sooner, so it does not lower input delay. It helps in games that count repeats, such as block and rhythm games, and in menus and typing. Shooters read the key itself. It is a Windows setting, not a macro, but a tournament can still have a rule about fast repeats.' 11.5 'Faint' -Wrap -Margin '0,10,0,0'))
-    Update-STFilterText; Update-STFilterNow
-    return $card
-}
-# The two times in the boxes, or nothing when they are no usable numbers.
-function Get-STFilterUi {
-    $d = 0; $r = 0
-    if (-not [int]::TryParse(([string]$UI.FkDelay.Text).Trim(), [ref]$d) -or -not [int]::TryParse(([string]$UI.FkRepeat.Text).Trim(), [ref]$r)) { return $null }
-    if ($d -lt 50 -or $d -gt 2000 -or $r -lt 1 -or $r -gt 500) { return $null }
-    return @($d, $r)
-}
-function Update-STFilterText {
-    if (-not $UI.FkText -or -not $UI.FkRepeat) { return }
-    $v = Get-STFilterUi
-    if ($v) {
-        $t = "About $([int][Math]::Round(1000.0 / $v[1])) repeats a second."; if ($v[0] -lt 120) { $t += ' A wait this short can type double letters.' }
-        $UI.FkText.Text = $t; $UI.FkText.Foreground = Get-STRes 'Text'
-    } else { $UI.FkText.Text = 'Use whole numbers: 50 to 2000 ms before the first repeat, 1 to 500 ms between repeats.'; $UI.FkText.Foreground = Get-STRes 'Warn' }
-    foreach ($c in $UI.FkChips) { $c.IsChecked = [bool]($v -and $c.Tag[1] -eq $v[0] -and $c.Tag[2] -eq $v[1]) }
-    if ($UI.FkApply) { $UI.FkApply.IsEnabled = [bool]$v }
-}
-# What Windows has right now. Slow Keys and Bounce Keys hold key presses back or drop them, so they get a warning.
-function Update-STFilterNow {
-    if (-not $UI.FkNow) { return }
-    $f = [ShadowNative]::GetFilter(); $warn = ''
-    if ($f[0] -band 1) {
-        if ($f[2] -gt 0 -and $f[3] -gt 0) { $UI.FkNow.Text = "Windows now: Filter Keys is on. A held key repeats after $($f[2]) ms, then every $($f[3]) ms." }
-        else { $UI.FkNow.Text = 'Windows now: Filter Keys is on, without its own key repeat.' }
-        if ($f[1] -gt 0) { $warn = "Windows holds every key press back for $($f[1]) ms (Slow Keys). That is delay on every press. Apply takes it away." }
-        elseif ($f[4] -gt 0) { $warn = "Windows ignores a second press of the same key within $($f[4]) ms (Bounce Keys), so fast double taps get lost. Apply takes it away." }
-    } else { $UI.FkNow.Text = 'Windows now: Filter Keys is off. Held keys use the normal keyboard setting.' }
-    $UI.FkWarn.Text = $warn; $UI.FkWarn.Visibility = $(if ($warn) { 'Visible' } else { 'Collapsed' })
-}
-function Set-STFilterFromUi {
-    $v = Get-STFilterUi; if (-not $v) { return }
-    if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Open Shadow Tweaks as administrator to change Windows settings.'; return }
-    Invoke-STCall 'Set-STFilterPref' @($v[0], $v[1]) 'Saving your key repeat...' { param($r, $err) if ($err) { Show-STError $err } }
-    Start-STApply @(@{ Id = 'kbfilter'; On = $true }) "Setting the key repeat: after $($v[0]) ms, then every $($v[1]) ms..."
 }
 function Show-STUsbAll {
     Show-STApplyList 'Turn off all USB power saving' @('usbsuspend', 'usb3lpm', 'usbglobal', 'usbpower', 'usbdevpower', 'btpower') 'These USB power-saving switches are still on. Untick any you want to keep. Some need a restart.'
@@ -18110,7 +17518,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/5.1";
+    public string Agent = "ShadowTweaks/5.0";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -21045,7 +20453,7 @@ $Global:STBiosGuide = [ordered]@{
     'Laptops' = @(
         @('', 'Most laptop BIOSes have few options. Update the BIOS with the maker''s app: Lenovo Vantage, MyASUS, HP Support Assistant, Dell Command Update or MSI Center.'),
         @('', 'Look for a MUX switch, Discrete or dGPU-only graphics mode (in the BIOS or the maker''s app). It skips the built-in graphics and lowers delay.'),
-        @('Warn', 'Keep Secure Boot and TPM on, and leave settings you do not recognize alone: resetting a laptop BIOS can be hard without the service manual.'))
+        @('Warn', 'Keep Secure Boot and TPM on, and leave settings you do not recognise alone: resetting a laptop BIOS can be hard without the service manual.'))
 }
 function Build-STBiosPage {
     $pg = New-STPage 'BIOS' 'BIOS |guide' 'Settings that live in the BIOS (UEFI), so no app can change them for you. Shadow Tweaks checks what it can see from Windows and shows what to look for on your PC.'
@@ -21092,7 +20500,7 @@ function Get-STBiosChecks($s) {
         if ($bd.BiosDate) {
             try {
                 $d = [datetime]$bd.BiosDate; $txt += " from $($d.ToString('MMMM yyyy', [Globalization.CultureInfo]::InvariantCulture))"
-                if (((Get-Date) - $d).TotalDays -gt 730) { $col = 'Warn'; [void]$find.Add(@('Warn', 'Your BIOS is more than two years old. Updates often fix stutter, memory stability and boost behavior: check the support page for your board or laptop.')) }
+                if (((Get-Date) - $d).TotalDays -gt 730) { $col = 'Warn'; [void]$find.Add(@('Warn', 'Your BIOS is more than two years old. Updates often fix stutter, memory stability and boost behaviour: check the support page for your board or laptop.')) }
             } catch { }
         }
         [void]$rows.Add(@('BIOS', $txt, $col))
@@ -21157,7 +20565,7 @@ function Save-STUiPref([hashtable]$P) {
     if ($old) { foreach ($x in $old.PSObject.Properties) { if (-not $P.ContainsKey($x.Name)) { $P[$x.Name] = $x.Value } } }
     try { if (-not (Test-Path -LiteralPath $ST.Data)) { [void](New-Item -ItemType Directory -Force -Path $ST.Data) }; [IO.File]::WriteAllText((Join-Path $ST.Data 'ui.json'), ($P | ConvertTo-Json)) } catch { }
 }
-# The colors of the app, in the order of Palette.Theme in the drawing code.
+# The colours of the app, in the order of Palette.Theme in the drawing code.
 $Global:STColors = [ordered]@{ Purple = '#C43CF0'; Blue = '#3C7BFF'; Red = '#FF3B4E'; Green = '#2FC97E' }
 # The themes, in the order of Cosmos.Look in the drawing code.
 $Global:STThemes = 'Galaxy', 'Stars', 'Astronaut', 'Ocean', 'Aurora'
@@ -21171,13 +20579,13 @@ function Set-STTheme([int]$No) {
 function Show-STThemePick {
     foreach ($b in $UI.ThemePicks.Children) { $on = $b.Tag -eq [ShadowFx.Cosmos]::Look -and $UI.SpaceSwitch.IsChecked; $b.BorderBrush = Get-STBrush $(if ($on) { '#FFFFFF' } else { '#33264A' }) }
 }
-# Pictures, pens and styles get their color when they are made, so the app opens a second time in the new one and this window goes when that one is there.
+# Pictures, pens and styles get their colour when they are made, so the app opens a second time in the new one and this window goes when that one is there.
 function Set-STColorTheme([string]$Name) {
     $UI.ColorPop.IsOpen = $false
     if ($Name -eq @($Global:STColors.Keys)[[ShadowFx.Palette]::Theme]) { return }
-    if ($UI.Boost) { Show-STMessage 'Boost is on' 'Stop Boost first, then change the color. Shadow Tweaks opens again for that, and your boosted route would end.'; return }
+    if ($UI.Boost) { Show-STMessage 'Boost is on' 'Stop Boost first, then change the colour. Shadow Tweaks opens again for that, and your boosted route would end.'; return }
     Save-STUiPref @{ Color = $Name }
-    $UI.Recolor = $true; Set-STStatus "Changing the color to $($Name.ToLower())..."
+    $UI.Recolor = $true; Set-STStatus "Changing the colour to $($Name.ToLower())..."
 }
 # Called by the window's timer, so a change that is still running finishes first.
 function Update-STColorTheme {
@@ -21188,7 +20596,7 @@ function Update-STColorTheme {
     }
     if (-not $UI.Recolor -or $UI.Running -or $UI.Queue.Count) { return }
     $UI.Recolor = $false; $w = $UI.Win
-    $UI.LoadText.Text = 'Changing the color...'; $UI.Loading.Visibility = 'Visible'; $w.IsEnabled = $false
+    $UI.LoadText.Text = 'Changing the colour...'; $UI.Loading.Visibility = 'Visible'; $w.IsEnabled = $false
     $env:SHADOW_AT = @($UI.Current, [int]$w.RestoreBounds.Left, [int]$w.RestoreBounds.Top, [int]$w.RestoreBounds.Width, [int]$w.RestoreBounds.Height, [string]$w.WindowState) -join '|'
     $UI.NextUntil = (Get-Date).AddSeconds(40); $UI.NextApp = Start-STAgain
 }
@@ -21240,7 +20648,7 @@ function Initialize-STWindow {
         $d = New-Object System.Windows.Controls.Button
         $d.Style = Get-STRes 'Dot'; $d.Width = $d.Height = 30; $d.Margin = '3,0,3,0'; $d.Tag = $k; $d.ToolTip = $k
         [System.Windows.Automation.AutomationProperties]::SetName($d, $k)
-        # The real color, also while the app is in another one
+        # The real colour, also while the app is in another one
         $d.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($Global:STColors[$k]))
         $d.BorderBrush = $(if ($k -eq @($Global:STColors.Keys)[[ShadowFx.Palette]::Theme]) { [System.Windows.Media.Brushes]::White } else { [System.Windows.Media.Brushes]::Transparent })
         $d.Add_Click({ try { Set-STColorTheme ([string]$this.Tag) } catch { Show-STError $_ } })
@@ -21256,8 +20664,6 @@ function Initialize-STWindow {
     $UI.BtnColor.Add_Click({ Show-STThemePick; $UI.ColorPop.IsOpen = $true })
     $UI.LiveMini = New-Object ShadowFx.MiniLive
     $UI.LiveCard.Child = $UI.LiveMini
-    $UI.LiveCard.Cursor = 'Hand'; $UI.LiveCard.ToolTip = 'Open the Live monitor'
-    $UI.LiveCard.Add_MouseLeftButtonUp({ try { if ($UI.Nav.IsEnabled) { Show-STPage 'Live' } } catch { Show-STError $_ } })
     $UI.LoadCore = New-Object ShadowFx.CoreScene
     $UI.LoadCore.Set(0.04, '', 'STARTING')
     [void]$UI.LoadHost.Children.Add($UI.LoadCore)
@@ -21311,7 +20717,7 @@ function Initialize-STWindow {
             Set-STStatus 'Finishing the current change first. Shadow Tweaks closes by itself when it is done.'
         }
     })
-    $win.Add_Closed({ Stop-STPoll; Stop-STUsage; Stop-STSpeed; Stop-STChat; if ($UI.Timer) { $UI.Timer.Stop() }; if ($UI.BuildTimer) { $UI.BuildTimer.Stop() } })
+    $win.Add_Closed({ Stop-STPoll; Stop-STUsage; Stop-STSpeed; Stop-STChat; if ($UI.Timer) { $UI.Timer.Stop() } })
     Initialize-STNav
     Set-STSpace ([bool]$UI.SpaceSwitch.IsChecked)
     $UI.Nav.IsEnabled = $false
@@ -21324,12 +20730,12 @@ function Initialize-STWindow {
 
 function Update-STNavFit {
     $col = $UI.SideFoot.Parent
-    $need = $UI.Nav.DesiredSize.Height + 14
+    $need = $UI.Nav.ActualHeight + 14
     if (-not $col -or $col.ActualHeight -le 0 -or $need -le 14) { return }
     if ($UI.HwCard.ActualHeight -gt 0) { $UI.HwCardH = $UI.HwCard.ActualHeight + 8 }
     if ($UI.LiveCard.ActualHeight -gt 0) { $UI.LiveCardH = $UI.LiveCard.ActualHeight }
     $hw = 70; if ($UI.HwCardH) { $hw = $UI.HwCardH }
-    $lv = 72; if ($UI.LiveCardH) { $lv = $UI.LiveCardH }
+    $lv = 96; if ($UI.LiveCardH) { $lv = $UI.LiveCardH }
     $room = $col.ActualHeight - $need - 102
     $a = 'Collapsed'; if ($room -ge $lv) { $a = 'Visible' }
     $b = 'Collapsed'; if ($room -ge $lv + $hw) { $b = 'Visible' }
@@ -21362,25 +20768,38 @@ function Complete-STInit($r, $err) {
     $UI.QueueNow = $r.Queue
     $UI.Run = $r.Run
     [void](Build-STHome)
+    foreach ($n in $Global:STPageInfo.Keys) { [void](Build-STTweakPage $n) }
     if ([string]$hw.Code -like '*1') { [ShadowFx.Scene]::MaxFps = [Math]::Min(60, [ShadowFx.Scene]::MaxFps) }
-    $UI.Build = New-Object System.Collections.ArrayList
-    foreach ($n in @($Global:STPageInfo.Keys) + @($Global:STPageBuild.Keys)) { [void]$UI.Build.Add([string]$n) }
-    # Pictures and tests wait for every page, as every start did before 5.1.
-    if ($UI.Snapshot -and -not $env:SHADOW_STAGED) { while ($UI.Build.Count) { Build-STNextPage }; $UI.Build = $null; Open-STHome $r; Start-STSnapshots; return }
-    # Home shows now. The other pages are built one by one in the gaps after it, or at once when you open one.
-    Open-STHome $r
-    $UI.BuildTimer = New-Object System.Windows.Threading.DispatcherTimer ([System.Windows.Threading.DispatcherPriority]::Background)
-    $UI.BuildTimer.Interval = [TimeSpan]::FromMilliseconds(15)
-    $UI.BuildTimer.Add_Tick({ try { if ($UI.Build -and $UI.Build.Count) { Build-STNextPage } else { $this.Stop(); Complete-STBuild } } catch { Show-STError $_ } })
-    $UI.BuildTimer.Start()
-    if ($UI.Snapshot) { return }
-    if ($r.Run -and $r.Run.Log) { Show-STUpdateLog }
-    if ($r.Run -and $r.Run.New -and @(Get-STFixIds | Where-Object { $Global:STFixAsk -notcontains $_ }).Count) { Show-STFix -Update }
-    if ($r.Run -and $r.Run.From -and @(Get-STAgainIds).Count) { Show-STAgain ([string]$r.Run.From) }
-}
-# The loading screen goes away and Home shows.
-function Open-STHome($r) {
-    $hw = $ST.Hw
+    Add-STCardFirst $UI.PageMap['CPU'] 'CPU overclock' (New-STCpuOcCard)
+    Add-STCpuHero $UI.PageMap['CPU']
+    Add-STMousePollCard $UI.PageMap['Input']
+    Add-STInputTools $UI.PageMap['Input']
+    Add-STInputOc $UI.PageMap['Input']
+    Add-STInputHero $UI.PageMap['Input']
+    $sec = New-STSection $UI.PageMap['Controller'] 'Higher update rate' 'More reports per second mean fresher stick and button input. Measure first with Start test at the top.'
+    $sec.Wrap.Tag = 'half'
+    [void]$sec.Wrap.Children.Add((New-STControllerCard)); [void]$sec.Wrap.Children.Add((New-STPadOcCard))
+    Add-STPadHero $UI.PageMap['Controller']
+    Add-STUsbTools $UI.PageMap['USB']
+    Add-STGpuGuide $UI.PageMap['GPU']
+    Add-STGpuHero $UI.PageMap['GPU']
+    Add-STDisplayTools $UI.PageMap['Display']
+    Add-STMonOcCard $UI.PageMap['Display']
+    Add-STBooster $UI.PageMap['Network']
+    Add-STNetTools $UI.PageMap['Network']
+    Add-STNetScan $UI.PageMap['Network']
+    Add-STNetHero $UI.PageMap['Network']
+    Set-STRouteMap
+    Add-STProcTools $UI.PageMap['Processes']
+    Add-STDeviceTools $UI.PageMap['Devices']
+    Add-STAdvancedTools $UI.PageMap['Advanced']
+    [void](Build-STLaptop)
+    [void](Build-STCleanup)
+    [void](Build-STGames)
+    [void](Build-STBiosPage)
+    [void](Build-STProfiles)
+    [void](Build-STAI)
+    [void](Build-STTools)
     Set-STState $r.State
     Set-STHealth $r.Health
     if ($r.Specs) { Show-STSpecs $r.Specs }
@@ -21394,50 +20813,10 @@ function Open-STHome($r) {
     if ($c.RecLeft) { $msg += ", and $($c.RecLeft) more are recommended for this PC." } else { $msg += '.' }
     Set-STStatus $msg
     Write-STLog "START $($hw.Label) $($hw.Code) admin=$($hw.IsAdmin) on=$($c.On)"
-}
-# What a tweak page gets on top of its tweak cards.
-$Global:STPageExtras = @{
-    CPU        = { param($pg) Add-STCardFirst $pg 'CPU overclock' (New-STCpuOcCard); Add-STCpuHero $pg }
-    GPU        = { param($pg) Add-STGpuGuide $pg; Add-STGpuHero $pg }
-    Input      = { param($pg) Add-STMousePollCard $pg; Add-STInputTools $pg; Add-STInputOc $pg; Add-STInputHero $pg }
-    Controller = {
-        param($pg)
-        $sec = New-STSection $pg 'Higher update rate' 'More reports per second mean fresher stick and button input. Measure first with Start test at the top.'
-        $sec.Wrap.Tag = 'half'
-        [void]$sec.Wrap.Children.Add((New-STControllerCard)); [void]$sec.Wrap.Children.Add((New-STPadOcCard))
-        Add-STPadHero $pg
-    }
-    USB        = { param($pg) Add-STUsbTools $pg }
-    Display    = { param($pg) Add-STDisplayTools $pg; Add-STMonOcCard $pg }
-    Network    = { param($pg) Add-STBooster $pg; Add-STNetTools $pg; Add-STNetScan $pg; Add-STNetHero $pg; Set-STRouteMap }
-    Processes  = { param($pg) Add-STProcTools $pg }
-    Devices    = { param($pg) Add-STDeviceTools $pg }
-    Advanced   = { param($pg) Add-STAdvancedTools $pg }
-}
-# The pages that are not lists of tweaks, in the order they are built.
-$Global:STPageBuild = [ordered]@{
-    Live = { Build-STLive }; Laptop = { Build-STLaptop }; Cleanup = { Build-STCleanup }; Games = { Build-STGames }; BIOS = { Build-STBiosPage }
-    Profiles = { Build-STProfiles }; AI = { Build-STAI }; Tools = { Build-STTools }
-}
-# Builds one page: the next one in line, or the one that was asked for.
-function Build-STNextPage([string]$Name = '') {
-    if (-not $UI.Build -or -not $UI.Build.Count) { return }
-    if (-not $Name) { $Name = [string]$UI.Build[0] }
-    if ($UI.Build -notcontains $Name) { return }
-    $UI.Build.Remove($Name)
-    if ($Global:STPageInfo.Contains($Name)) {
-        [void](Build-STTweakPage $Name)
-        $x = $Global:STPageExtras[$Name]; if ($x) { [void](& $x $UI.PageMap[$Name]) }
-    } else { [void](& $Global:STPageBuild[$Name]) }
-    # Built after the first look at Windows: the page gets its state now.
-    if ($UI.Ready) { Update-STPageCards $UI.PageMap[$Name]; if ($Name -eq 'Profiles') { Update-STProfileCards } }
-}
-# Every page is there: the numbers that count over all of them.
-function Complete-STBuild {
-    $UI.Build = $null
-    Update-STCards -Light
-    Update-STCounts
-    if ($UI.Snapshot) { Start-STSnapshots }
+    if ($UI.Snapshot) { Start-STSnapshots; return }
+    if ($r.Run -and $r.Run.Log) { Show-STUpdateLog }
+    if ($r.Run -and $r.Run.New -and @(Get-STFixIds | Where-Object { $Global:STFixAsk -notcontains $_ }).Count) { Show-STFix -Update }
+    if ($r.Run -and $r.Run.From -and @(Get-STAgainIds).Count) { Show-STAgain ([string]$r.Run.From) }
 }
 
 # ---------------------------------------------------------------------------
@@ -21666,7 +21045,6 @@ $Global:STUpdateCode = {
     function Read-STWeb([string]$From, [int]$Max, [bool]$Again) {
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
         $q = [Net.HttpWebRequest]([Net.WebRequest]::Create($From)); $q.UserAgent = 'ShadowTweaks'; $q.Timeout = 10000; $q.ReadWriteTimeout = 10000
-        $q.AutomaticDecompression = [Net.DecompressionMethods]'GZip, Deflate'
         # A busy server says no now and then, so there is one more try.
         try { $resp = $q.GetResponse() } catch { if ($Again) { throw }; Start-Sleep -Seconds 2; return , (Read-STWeb $From $Max $true) }
         try {
@@ -21753,8 +21131,6 @@ function Start-ShadowTweaks {
         if (-not $created) { [void][System.Windows.MessageBox]::Show('Shadow Tweaks is already open.', 'Shadow Tweaks'); exit }
         Start-STUpdate
     }
-    # First, so the worker loads its code and reads the hardware while the window is built.
-    Initialize-STWorker
     Initialize-STWindow
     if (-not (Open-STLock)) { return }
     if ($UI.Snapshot) {
@@ -21764,8 +21140,8 @@ function Start-ShadowTweaks {
         $UI.Win.ShowInTaskbar = $false
         $UI.Win.ShowActivated = $false
     }
+    Initialize-STWorker
     Start-STJob -Job @{ Kind = 'init' } -Busy 'Looking at your PC...' -Done { param($r, $err) Complete-STInit $r $err }
-    Update-STJobs   # the worker has usually loaded its code by now, so the look at the PC starts at once
     $UI.Timer.Start()
     [void]$UI.Win.ShowDialog()
     if ($UI.Running) { try { [void]$UI.Running.PS.BeginStop($null, $null) } catch { } }
