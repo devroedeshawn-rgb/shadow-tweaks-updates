@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 4.8
+    Shadow Tweaks 4.9
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -278,6 +278,12 @@ public class ShadowRoute {
         ShadowRoute r = new ShadowRoute(h, p); List<double> ok = new List<double>(); int no = 0;
         for (int i = 0; i < n; i++) { double ms = r.Once(); if (ms < 0) { no++; if (no > 3 && ok.Count == 0) { no = n; break; } } else ok.Add(ms); System.Threading.Thread.Sleep(gap); }
         r.Drop(); double low = -1; foreach (double v in ok) if (low < 0 || v < low) low = v; return new double[] { Middle(ok), Shake(ok), 100.0 * no / n, low };
+    }
+    // The shortest of a few answers from every server (host|port), all asked at the same time. -1: no answer.
+    public static double[] Times(string[] servers, int tries, int ms) {
+        double[] o = new double[servers.Length]; List<System.Threading.Thread> all = new List<System.Threading.Thread>(); Stopwatch w = Stopwatch.StartNew();
+        for (int i = 0; i < o.Length; i++) { int me = i; o[i] = -1; System.Threading.Thread t = new System.Threading.Thread(delegate() { string[] q = servers[me].Split('|'); ShadowRoute r = new ShadowRoute(q[0], int.Parse(q[1])); for (int k = 0; k < tries; k++) { double v = r.Once(); lock (o) if (v >= 0 && (o[me] < 0 || v < o[me])) o[me] = v; if (v < 0) break; } r.Drop(); }); t.IsBackground = true; all.Add(t); t.Start(); }
+        foreach (System.Threading.Thread t in all) t.Join((int)Math.Max(0, ms - w.ElapsedMilliseconds)); lock (o) return (double[])o.Clone();
     }
     // The first server (host|port) that answers is the nearest one. -1 when none does.
     public static int Nearest(string[] servers) {
@@ -877,7 +883,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.8'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.9'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -7672,6 +7678,7 @@ $Global:STSame = @{ 'F:nae' = 'us-east-1'; 'F:nac' = 'dallas'; 'F:naw' = 'us-wes
 # Every place has test servers of several kinds as host|port, the best one first, because a network can close one kind: port 0 is a normal ping, 7770 the UDP ping
 # beacon Amazon runs for game servers, 443 and 80 a small web request.
 function Get-STServers([string]$Code) {
+    if ($Code -like 'G:*') { return @($Code.Substring(2).Split(';')[0, 1] | Where-Object { $_ } | ForEach-Object { "$_|0" }) }
     if ($Code -like 'F:*') { return @("ping-$($Code.Substring(2)).ds.on.epicgames.com|0") + @(Get-STServers $Global:STSame[$Code] | Where-Object { $_ -notlike '*|0' }) }
     if ($Code -eq 'dallas') { return 'speedtest.dallas.linode.com|0', 'gamelift-ping-dfw.us-east-1.api.aws|7770', 'speedtest.dallas.linode.com|443', 'storage.us-south1.rep.googleapis.com|443', 'speedtest.dallas.linode.com|80' }
     return "dynamodb.$Code.amazonaws.com|443", "gamelift-ping.$Code.api.aws|7770", "ec2.$Code.amazonaws.com|443", "s3.$Code.amazonaws.com|443", "dynamodb.$Code.amazonaws.com|80"
@@ -7686,11 +7693,12 @@ function Find-STServer([string]$Code, [int]$Tries = 1) {
     }
 }
 function Get-STPlace([string]$Code) {
+    if ($Code -like 'G:*') { return "$($Code.Split(';')[4]): the server of your match" }
     if ($Code -like 'F:?*') { return 'Fortnite ' + @($Global:STFortnite.Keys | Where-Object { "F:$($Global:STFortnite[$_])" -eq $Code })[0] }
     return [string]@($Global:STRegions.Keys | Where-Object { $Global:STRegions[$_] -eq $Code })[0]
 }
 # The other places, the nearest one first.
-function Get-STNear([string]$Code) { $a = Get-STSpot $Code; return @($Global:STRegions.Values | Where-Object { $_ -ne $Code -and $_ -ne $Global:STSame[$Code] } | Sort-Object { Get-STKm $a (Get-STSpot $_) } | Select-Object -First 4) }
+function Get-STNear([string]$Code) { $a = Get-STSpot $Code; if ($Code -like 'G:*') { return }; return @($Global:STRegions.Values | Where-Object { $_ -ne $Code -and $_ -ne $Global:STSame[$Code] } | Sort-Object { Get-STKm $a (Get-STSpot $_) } | Select-Object -First 4) }
 # Why nothing answers at all. Nothing comes back when the internet works.
 function Get-STNetTrouble {
     if (-not [Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) { return 'This PC is not connected to a network. Check the cable or the Wi-Fi.' }
@@ -7724,7 +7732,7 @@ function Get-STKm($A, $B) {
 # Where the servers are. Epic Games only names the city for NA-Central; the other Fortnite places are the nearest big one of that region.
 $Global:STWhere = @{ 'dallas' = '32.8|-96.8'; 'us-east-1' = '38.9|-77.4'; 'us-east-2' = '40.0|-83.0'; 'us-west-1' = '37.4|-121.9'; 'us-west-2' = '45.8|-119.7'; 'ca-central-1' = '45.5|-73.6'; 'sa-east-1' = '-23.5|-46.6'; 'eu-west-1' = '53.3|-6.3'; 'eu-west-2' = '51.5|-0.1'; 'eu-central-1' = '50.1|8.7'; 'eu-north-1' = '59.3|18.1'; 'me-central-1' = '25.2|55.3'; 'ap-south-1' = '19.1|72.9'; 'ap-southeast-1' = '1.4|103.8'; 'ap-northeast-1' = '35.7|139.7'; 'ap-southeast-2' = '-33.9|151.2'
     'F:nae' = '38.9|-77.4'; 'F:nac' = '32.8|-96.8'; 'F:naw' = '37.4|-121.9'; 'F:eu' = '50.1|8.7'; 'F:br' = '-23.5|-46.6'; 'F:oce' = '-33.9|151.2'; 'F:asia' = '35.7|139.7'; 'F:me' = '26.0|50.5' }
-function Get-STSpot([string]$Code) { $la, $lo = ([string]$Global:STWhere[$Code]).Split('|'); if ($la) { return @{ Lat = [double]::Parse($la, [Globalization.CultureInfo]::InvariantCulture); Lon = [double]::Parse($lo, [Globalization.CultureInfo]::InvariantCulture) } } }
+function Get-STSpot([string]$Code) { $la, $lo = ([string]$Global:STWhere[$Code]).Split('|'); if ($Code -like 'G:*') { $la, $lo = $Code.Split(';')[2, 3] }; if ($la) { return @{ Lat = [double]::Parse($la, [Globalization.CultureInfo]::InvariantCulture); Lon = [double]::Parse($lo, [Globalization.CultureInfo]::InvariantCulture) } } }
 # The cities on the way, in order. Light needs 1 ms there and back for 100 km, so a stop that answers faster than that cannot be where its name says.
 function Get-STWay([array]$Stops, [array]$Names) {
     $way = @(); $from = $null
@@ -7795,6 +7803,9 @@ function Invoke-STTool([string]$Exe, [string]$What, [string]$In = '', [string]$L
 $Global:STWarpTerms = $false
 function Invoke-STWarp([string]$What) { return (Invoke-STTool (Get-STWarpExe) "$(if ($Global:STWarpTerms) { '--accept-tos ' })$What" '' 'Cloudflare WARP does not answer. Restart your PC and boost again.') }
 function Test-STWarpOn { return ((Invoke-STWarp 'status') -match ':\s*Connected\b') }
+# Cloudflare has two kinds of tunnel, WireGuard and MASQUE. The names are case-sensitive.
+function Get-STWarpKind { $s = Invoke-STWarp 'settings'; $m = [regex]::Match($s, '(?i)tunnel protocol:\s*(\w+)'); if ($(if ($m.Success) { $m.Groups[1].Value } else { $s }) -match 'WireGuard') { return 'WireGuard' }; return 'MASQUE' }
+function Set-STWarpKind([string]$Kind) { Set-STWarp $false; [void](Invoke-STWarp "tunnel protocol set $Kind"); Set-STWarp $true }
 function Set-STWarp([bool]$On) {
     if ($On) {
         # Its service can be stopped, by hand or by a program that lowers the process count.
@@ -7808,7 +7819,7 @@ function Set-STWarp([bool]$On) {
         for ($i = 0; $i -lt 30; $i++) { if ((Test-STWarpOn) -eq $On) { Start-Sleep -Milliseconds 1500; return }; Start-Sleep -Milliseconds 500 }
         if (-not $On) { break }
         # WireGuard needs UDP ports that some networks close. MASQUE, the default of Cloudflare, also gets through on TCP 443. It stays on, so the next time is quick.
-        if (-not $go -and (Invoke-STWarp 'settings') -match 'WireGuard') { [void](Invoke-STWarp 'tunnel protocol set MASQUE'); Write-STLog 'boost: Cloudflare did not connect with WireGuard, now it uses MASQUE' }
+        if (-not $go -and (Invoke-STWarp 'settings') -match 'WireGuard') { [void](Invoke-STWarp 'tunnel protocol set MASQUE'); Write-STLog 'boost: Cloudflare did not connect with WireGuard, now it uses MASQUE'; $ST.Cache.OneKind = $true }
         # Not left half connected: then this PC could be without internet.
         [void](Invoke-STWarp 'disconnect')
     }
@@ -7964,13 +7975,75 @@ function Get-STPingChecks($F, $R, [bool]$Cable) {
     return $o.ToArray()
 }
 function Measure-STRoute([string]$To, [int]$Port) { $m = [ShadowRoute]::Measure($To, $Port, 20, 120); return @{ Ping = $m[0]; Jitter = $m[1]; Loss = $m[2]; Low = $m[3]; Cost = $m[0] + 2 * $m[1] + 10 * $m[2] } }
+# Which kind of tunnel is quicker differs from line to line, so both are measured and the quicker one stays on. Comes back with its numbers.
+function Select-STWarpKind([string]$To, [int]$Port, $M) {
+    $now = Get-STWarpKind; $ST.Store.boost.kind = $now; Save-STStore; $M.Kind = $now
+    if ($ST.Cache.OneKind) { return $M }
+    $other = @{ WireGuard = 'MASQUE'; MASQUE = 'WireGuard' }[$now]; $got = $null
+    Set-STProgress "Cloudflare route: measuring its $other tunnel too..."
+    try { Set-STWarpKind $other; if ((Get-STWarpKind) -eq $other) { $got = Measure-STRoute $To $Port; $got.Kind = $other } } catch { Write-STLog "boost: $other`: $(Get-STWhy $_)" }
+    # A network that blocks one of them costs 15 seconds of waiting, so that is tried once per start of the app.
+    if (-not $got) { $ST.Cache.OneKind = $true }
+    elseif ($got.Ping -ge 0 -and ($M.Ping -lt 0 -or $got.Cost -lt $M.Cost - 1)) { return $got }
+    if ((Get-STWarpKind) -ne $now -or -not (Test-STWarpOn)) { Set-STWarpKind $now }
+    return $M
+}
+# ----- The server the running game really talks to. For 3 seconds Windows writes down which program sends to which address, the list Resource Monitor shows too.
+# No packet is opened, and the game itself is not touched.
+function Get-STGameTalk {
+    $f = Join-Path $ST.Data 'game.etl'; $n = @{}
+    $stop = { try { [void](Invoke-STTool 'logman.exe' 'stop ShadowGame -ets') } catch { } }
+    & $stop; Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    try {
+        $say = Invoke-STTool 'logman.exe' "start ShadowGame -p Microsoft-Windows-Kernel-Network 0x10 0xff -o `"$f`" -ets"
+        Start-Sleep -Seconds 3; & $stop
+        if (-not (Test-Path -LiteralPath $f)) { throw "Windows could not look which server your game uses. It said: $say" }
+        # 42: a program sent a UDP packet, 10: the same with TCP. Values: number of the program, size, to, from.
+        foreach ($x in @(Get-WinEvent -FilterHashtable @{ Path = $f; Id = 10, 42 } -Oldest -ErrorAction SilentlyContinue)) {
+            $k = "$($x.Properties[0].Value)|$((New-Object Net.IPAddress ([long]$x.Properties[2].Value)).ToString())|$($x.Id)"; $n[$k] = 1 + $n[$k]
+        }
+    } finally { & $stop; Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    return $n
+}
+# Programs that send a lot and are no game
+$Global:STNoGame = '^(idle|system|svchost|lsass|chrome|msedge\w*|firefox|brave|opera\w*|vivaldi|discord\w*|ms-teams|teams|zoom|skype|slack|whatsapp.*|telegram|spotify|steam|steamwebhelper|epic\w*|battle\.net|agent|ea\w*|upc|ubisoft\w*|obs\w*|medal\w*|onedrive|dropbox|googledrivefs|\w*torrent|warp-svc|cloudflare.*|wireguard|tailscaled?|vgc|beservice|nv\w*|parsecd?|sunshine|powershell|shadow.*)$'
+# shortcut: the address that gets the most packets counts as the match, and voice chat sends as many while somebody talks. When that goes wrong: leave out the ports of voice services
+function Find-STGameServer {
+    if (-not $ST.Hw.IsAdmin) { throw 'Start Shadow Tweaks as administrator for this.' }
+    Set-STProgress 'Looking at which server your game talks to...'
+    $talk = Get-STGameTalk; $best = $null
+    $known = @($Global:STQosGames + @($ST.Store.games.Keys | ForEach-Object { [IO.Path]::GetFileName($_) }) | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) })
+    foreach ($k in $talk.Keys) {
+        # Less than 5 packets a second is a login or a shop, no match.
+        $id, $ip, $kind = $k.Split('|'); if ($talk[$k] -lt 15 -or -not (Test-STDallasIp $ip)) { continue }
+        $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if (-not $p) { continue }
+        $game = $known -contains $p.Name; if (-not $game -and ($kind -ne '42' -or $p.Name -match $Global:STNoGame)) { continue }
+        $n = $talk[$k] + $(if ($game) { 1e6 } else { 0 }) + $(if ($kind -eq '42') { 1e5 } else { 0 })
+        if (-not $best -or $n -gt $best.N) { $best = @{ N = $n; Ip = $ip; Name = $(if ("$($p.MainWindowTitle)".Trim()) { $p.MainWindowTitle } else { $p.Name }) } }
+    }
+    if (-not $best) { throw 'No match is running right now. Start one, and while it runs switch back here with Alt+Tab and try again.' }
+    $name = ($best.Name -replace '[^\w .:''-]', '').Trim(); if ($name.Length -gt 30) { $name = $name.Substring(0, 30).Trim() }
+    Set-STProgress "Following the way to the server of $name..."
+    $stops = @(Get-STStops $best.Ip); $way = @(Get-STWay $stops @(Get-STStopNames ([string[]]@($stops | ForEach-Object { $_.Split('|')[0] }))))
+    # Many game servers do not answer a ping. Then the last station before them that does is measured: it is on the same way.
+    $far = @($stops | ForEach-Object { $_.Split('|')[0] } | Where-Object { Test-STDallasIp $_ }); $hop = ''
+    if ($far.Count -ge 3 -and $far[-1] -ne $best.Ip) { $hop = $far[-1] }
+    $c = $null; if ($way.Count) { $c = $way[-1] }
+    $at = ';'; if ($c) { $at = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0};{1}', $c.Lat, $c.Lon) }
+    $code = "G:$($best.Ip);$hop;$at;$name"
+    if (-not (Find-STServer $code)) { throw "$name plays on $($best.Ip)$(if ($c) { " near $($c.Name)" }), but nothing there answers a test. Pick the region by hand." }
+    Write-STLog "BOOST game: $code"
+    return @{ Code = $code; Name = $name; Ip = $best.Ip; City = $(if ($c) { $c.Name } else { '' }) }
+}
+# Two companies with servers for rent in Dallas, and an address of each that answers a ping
+$Global:STRent = [ordered]@{ 'Vultr' = 'tx-us-ping.vultr.com|0'; 'Akamai (Linode)' = 'speedtest.dallas.linode.com|0' }
 function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $false) {
     Stop-STBoost; $Global:STWarpTerms = $Terms
     $warp = [bool](Get-STWarpExe); $was = $false; $own = $null
     if ($Code -and (Get-STWgExe)) { $own = ConvertFrom-STDallasCode $Code }
     if ($warp) { try { $was = Test-STWarpOn } catch { } }
     # Written down first, so a crash or a power cut in between is put right at the next start.
-    $ST.Store.boost = @{ was = $was; warp = $warp; dallas = [bool]$own; bits = @(); terms = $Terms }; Save-STStore
+    $ST.Store.boost = @{ was = $was; warp = $warp; dallas = [bool]$own; bits = @(); terms = $Terms; kind = '' }; Save-STStore
     try {
         if ($was) { Set-STWarp $false }
         $fort = $Region -like 'F:*'
@@ -8000,11 +8073,11 @@ function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $fals
             # The place itself is down. The nearest one that answers is on almost the same way.
             foreach ($c in Get-STNear $Region) { Set-STProgress "No answer. Trying $(Get-STPlace $c)..."; $s = Find-STServer $c; if ($s) { $asked = Get-STPlace $Region; $Region = $c; break } }
         }
-        if (-not $s) { throw 'No server answered. Check that no firewall blocks Shadow Tweaks.' }
+        if (-not $s) { throw $(if ($Region -like 'G:*') { 'The server of your last match does not answer any more. Find it again in your next match, or pick a region.' } else { 'No server answered. Check that no firewall blocks Shadow Tweaks.' }) }
         $to = $s.Host; $port = $s.Port
         Set-STProgress 'Measuring your normal route...'
         $place = Get-STPlace $Region
-        $r = @{ Region = $Region; Place = $place; Fortnite = $fort; To = $to; Port = $port; Normal = $null; Warp = $null; Dallas = $null; Use = 'Normal'; Why = @{}; Paused = 0; Parts = $null; Advice = @(); Way = @(); Stops = 0; Detour = $null; Entry = $null; Hop = -1.0; Checks = @(); Asked = $asked; Terms = $false }
+        $r = @{ Region = $Region; Place = $place; Fortnite = $fort; To = $to; Port = $port; Normal = $null; Warp = $null; Dallas = $null; Use = 'Normal'; Why = @{}; Paused = 0; Parts = $null; Advice = @(); Way = @(); Stops = 0; Detour = $null; Entry = $null; Hop = -1.0; Checks = @(); Asked = $asked; Terms = $false; Better = $null; Rent = $null }
         $stops = @()
         for ($i = 0; $i -lt 3; $i++) { $r.Normal = Measure-STRoute $to $port; if ($r.Normal.Ping -ge 0) { break }; Start-Sleep -Seconds 1 }
         if ($r.Normal.Ping -ge 0) {
@@ -8013,6 +8086,24 @@ function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $fals
                 $stops = @(Get-STStops $to); $r.Stops = $stops.Count
                 $r.Way = @(Get-STWay $stops @(Get-STStopNames ([string[]]@($stops | ForEach-Object { $_.Split('|')[0] })))); $r.Detour = Get-STDetour $r.Way (Get-STSpot $Region)
             } catch { Write-STLog "boost: stops on the way: $(Get-STWhy $_)" }
+        }
+        if ($r.Normal.Ping -ge 0) {
+            try {
+                # Another region in the game can save more than any route.
+                if ($Region -notlike 'G:*') {
+                    Set-STProgress 'Comparing with the other regions...'
+                    $all = @($Global:STRegions.Values); if ($fort) { $all = @($Global:STFortnite.Values | ForEach-Object { "F:$_" }) }
+                    $ms = [ShadowRoute]::Times([string[]]@($all | ForEach-Object { @(Get-STServers $_)[0] }), 3, 4000); $me = [Array]::IndexOf($all, $Region); $mine = -1.0; if ($me -ge 0) { $mine = $ms[$me] }; $n = -1
+                    for ($i = 0; $i -lt $all.Count; $i++) { if ($ms[$i] -ge 0 -and ($n -lt 0 -or $ms[$i] -lt $ms[$n])) { $n = $i } }
+                    if ($n -ge 0 -and $mine -ge 0 -and $ms[$n] -lt $mine - 5) { $r.Better = @{ Place = Get-STPlace $all[$n]; Ms = $ms[$n]; Mine = $mine } }
+                }
+                # Inside Dallas it takes about 2 ms more to a game server there and back.
+                $spot = Get-STSpot $Region
+                if (-not $own -and $spot -and (Get-STKm $spot (Get-STSpot 'dallas')) -lt 150) {
+                    $who = @($Global:STRent.Keys); $ms = [ShadowRoute]::Times([string[]]@($Global:STRent.Values), 6, 4000)
+                    for ($i = 0; $i -lt $who.Count; $i++) { if ($ms[$i] -ge 0 -and (-not $r.Rent -or $ms[$i] + 2 -lt $r.Rent.Ms)) { $r.Rent = @{ Name = $who[$i]; Ms = $ms[$i] + 2 } } }
+                }
+            } catch { Write-STLog "boost: other regions: $(Get-STWhy $_)" }
         }
         # Every other route is switched on, measured and switched off again; the best one comes back at the end.
         $on = ''; $best = $r.Normal
@@ -8024,7 +8115,7 @@ function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $fals
                 Set-STRouteOn $k[0] $true $own; $on = $k[0]
                 Set-STProgress "Measuring the $($k[1]) route..."
                 $r[$k[0]] = Measure-STRoute $to $port
-                if ($on -eq 'Warp') { $r.Entry = Get-STWarpCity } else { $r.Hop = (Get-STDallasHop) }
+                if ($on -eq 'Warp') { $r.Warp = Select-STWarpKind $to $port $r.Warp; $r.Entry = Get-STWarpCity } else { $r.Hop = (Get-STDallasHop) }
                 # Less than 2 ms is inside the noise, and then the simpler route is the better one.
                 $m = $r[$k[0]]; if ($m.Ping -ge 0 -and ($best.Ping -lt 0 -or $m.Cost -lt $best.Cost - 2)) { $r.Use = $k[0]; $best = $m }
             } catch { $r.Why[$k[0]] = Get-STWhy $_; if ($r.Why[$k[0]] -match 'accept its terms') { $r.Terms = $true } }
@@ -8035,13 +8126,14 @@ function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $fals
         }
         if ($r[$r.Use].Ping -lt 0) { throw "$(if ($x = Get-STNetTrouble) { $x } else { "The connection to $place breaks off all the time. Boost again, or pick another place." }) $($r.Why.Values -join ' ')" }
         # Home and line are the same on every route. Only the way behind them differs.
-        if ($stops.Count) { $r.Parts = Get-STPingParts $stops $r[$r.Use].Low; $km = -1.0; if ($r.Way.Count) { $km = Get-STKm $r.Way[0] (Get-STSpot $Region) }; $r.Advice = @(Get-STPingAdvice $r.Parts $r[$r.Use].Ping ([bool]$ST.Hw.Cable) $fort $km) }
+        if ($stops.Count) { $r.Parts = Get-STPingParts $stops $r[$r.Use].Low; $km = -1.0; if ($r.Way.Count -and (Get-STSpot $Region)) { $km = Get-STKm $r.Way[0] (Get-STSpot $Region) }; $r.Advice = @(Get-STPingAdvice $r.Parts $r[$r.Use].Ping ([bool]$ST.Hw.Cable) $fort $km) }
         try {
             $jobs = @(Get-BitsTransfer -AllUsers -ErrorAction Stop | Where-Object { [string]$_.JobState -in 'Transferring', 'Connecting', 'Queued' })
             foreach ($j in $jobs) { [void](Suspend-BitsTransfer -BitsJob $j -ErrorAction Stop); $ST.Store.boost.bits += [string]$j.JobId; Save-STStore; $r.Paused++ }
         } catch { Write-STLog "boost: background downloads: $(Get-STWhy $_)" }
+        if ($r.Rent) { $r.Rent.Now = $r[$r.Use].Low }
         $r.Checks = @(Get-STPingChecks $facts $r ([bool]$ST.Hw.Cable))
-        Write-STLog "BOOST $Region normal $([int]$r.Normal.Ping) ms, Cloudflare $(if ($r.Warp) { [int]$r.Warp.Ping } else { '-' }) ms, Dallas server $(if ($r.Dallas) { [int]$r.Dallas.Ping } else { '-' }) ms, uses $($r.Use), paused $($r.Paused), home/line/way $(if ($r.Parts) { ($r.Parts.Home, $r.Parts.Line, $r.Parts.Way | ForEach-Object { [int]$_ }) -join '/' }), through $(@($r.Way | ForEach-Object { $_.Name }) -join ' > ') $($r.Why.Values -join ' ')"
+        Write-STLog "BOOST $Region normal $([int]$r.Normal.Ping) ms, Cloudflare $(if ($r.Warp) { "$([int]$r.Warp.Ping) ms with $($r.Warp.Kind)" } else { '-' }), Dallas server $(if ($r.Dallas) { [int]$r.Dallas.Ping } else { '-' }) ms, uses $($r.Use), paused $($r.Paused), home/line/way $(if ($r.Parts) { ($r.Parts.Home, $r.Parts.Line, $r.Parts.Way | ForEach-Object { [int]$_ }) -join '/' }), through $(@($r.Way | ForEach-Object { $_.Name }) -join ' > ') $($r.Why.Values -join ' ')"
         return $r
     } catch { $x = $_; Stop-STBoost; throw $x }
 }
@@ -8062,6 +8154,7 @@ function Stop-STBoost {
     if (-not $b.Count) { return }
     if ($b.terms) { $Global:STWarpTerms = $true }
     if ($b.dallas) { try { Set-STDallas $false } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
+    if ($b.kind -and (Get-STWarpExe)) { try { if ((Get-STWarpKind) -ne $b.kind) { Set-STWarp $false; [void](Invoke-STWarp "tunnel protocol set $($b.kind)") } } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
     if ($b.warp -and (Get-STWarpExe)) { try { if ((Test-STWarpOn) -ne [bool]$b.was) { Set-STWarp ([bool]$b.was) } } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
     $ids = @($b.bits | Where-Object { $_ })
     if ($ids.Count) { try { foreach ($j in @(Get-BitsTransfer -AllUsers -ErrorAction Stop | Where-Object { $ids -contains [string]$_.JobId -and [string]$_.JobState -eq 'Suspended' })) { [void](Resume-BitsTransfer -BitsJob $j -Asynchronous -ErrorAction Stop) } } catch { Write-STLog "boost: background downloads: $(Get-STWhy $_)" } }
@@ -15340,6 +15433,12 @@ function Invoke-STCodeGenerator([string]$For = '') {
 #  Update log: every update with its day, the newest first
 # ---------------------------------------------------------------------------
 $Global:STNews = @(
+    @('4.9', 'Dec 29, 2026', @(
+        'Shadow Booster finds the server of your match: press "Find the server of my match" while you play. After the match, press Boost: every route is measured to that server.'
+        'Shadow Booster tries both Cloudflare tunnels, WireGuard and MASQUE, and keeps the faster one. When you stop, your own setting comes back.'
+        'It compares all regions at the same time and tells you when another region in the game has a lower ping.'
+        'Playing in Dallas? It measures if a rented server there would lower your ping, before you pay for one.'
+        'When your ping goes up while the boost is on, it says so and offers "Find a faster route".')),
     @('4.8', 'Dec 29, 2026', @(
         'Update log: one list with everything that every update changed. It opens once after each update. Click "Update log" at the top to open it again.'
         'Every tweak says which update it came with: click Details on its card.')),
@@ -15957,13 +16056,13 @@ function Submit-STBoostKey {
 }
 function New-STBoostCard {
     $all = New-STPanel; $all.Tag = 'full'
-    $c = New-STCard 'Where does your game run?' 'Pick the server region you choose in the game. Boost before you start the game: a new route in the middle of a match disconnects you.' ([string][char]0xE945)
+    $c = New-STCard 'Where does your game run?' 'Pick the server region you choose in the game, or let Shadow Booster find the server of your match. Boost before you start the game: a new route in the middle of a match disconnects you.' ([string][char]0xE945)
     $mb = New-Object System.Windows.Controls.Border; $mb.Height = 420; $mb.Margin = '0,14,0,4'; $mb.CornerRadius = '14'; $mb.BorderThickness = '1'; $mb.BorderBrush = Get-STBrush '#4A2B62'; $mb.Background = Get-STBrush '#C0050309'; $mb.Padding = '1'; $mb.ClipToBounds = $true
     $UI.RouteMap = New-Object ShadowFx.RouteScene; $mb.Child = $UI.RouteMap; [void]$c.Child.Children.Add($mb)
     $w = New-STWrap -Margin '0,10,0,4'
     $dal = 'US South (Dallas, Texas)'; $nac = 'NA-Central (Texas)'
     $list = @(, @('Nearest to me', '')) + @(, @($dal, 'dallas')) + @(, @("Fortnite $nac", 'F:nac')) + @(, @('Fortnite: nearest', 'F:')) + @($Global:STFortnite.Keys | Where-Object { $_ -ne $nac } | ForEach-Object { , @("Fortnite $_", "F:$($Global:STFortnite[$_])") }) + @($Global:STRegions.Keys | Where-Object { $_ -ne $dal } | ForEach-Object { , @($_, $Global:STRegions[$_]) })
-    $old = Get-STUiPref; $UI.BoostRegion = ''; if ($old -and @($list | ForEach-Object { $_[1] }) -contains $old.Region) { $UI.BoostRegion = [string]$old.Region }
+    $old = Get-STUiPref; $UI.BoostRegion = ''; if ($old -and "$($old.Game)" -like 'G:*;*;*;*;?*') { $list = @(, @((Get-STPlace $old.Game), [string]$old.Game)) + $list } if ($old -and @($list | ForEach-Object { $_[1] }) -contains $old.Region) { $UI.BoostRegion = [string]$old.Region }
     foreach ($x in $list) {
         $b = New-Object System.Windows.Controls.RadioButton
         $b.Style = Get-STRes 'Chip'; $b.GroupName = 'boost'; $b.Content = $x[0]; $b.Tag = $x[1]; $b.Margin = '0,0,8,8'; $b.IsChecked = ($x[1] -eq $UI.BoostRegion)
@@ -15976,7 +16075,11 @@ function New-STBoostCard {
     $UI.BoostGet = New-STButton 'Add the Cloudflare route (free)' 'Ghost' {
         Show-STModal -Title 'Add Cloudflare WARP?' -Text "This route goes through the network of Cloudflare, with their free program WARP.`n`nThis opens the download from Cloudflare. Install it, then come back and press Boost. While this route is on, all internet traffic of this PC goes through Cloudflare." -Ok 'Open the download' -OnOk { Open-STUrl 'https://downloads.cloudflareclient.com/v1/download/windows/ga' }
     } $null '' '0,0,0,8'
-    [void]$g.Children.Add($UI.BoostGo); [void]$g.Children.Add($UI.BoostGet); [void]$c.Child.Children.Add($g)
+    $UI.BoostFind = New-STButton 'Find the server of my match' 'Ghost' {
+        Show-STModal -Title 'Find the server of your match' -Text "Start a match first. While it runs, switch here with Alt+Tab and press the button below.`n`nFor 3 seconds Shadow Tweaks looks at which address your game sends to, like Resource Monitor in Windows. It does not touch the game. Stay quiet in voice chat for that moment.`n`nAfter the match press Boost: every route is then measured to this server." -Ok 'My match is running' -OnOk { Find-STGameUi }
+    } $null '' '0,0,10,8'
+    $UI.BoostAgain = New-STButton 'Find a faster route' 'Ghost' { try { if ($UI.Boost) { $UI.Boost.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop(); Start-STBoostUi } } catch { Show-STError $_ } } $null '' '0,0,10,8'; $UI.BoostAgain.Visibility = 'Collapsed'
+    [void]$g.Children.Add($UI.BoostGo); [void]$g.Children.Add($UI.BoostAgain); [void]$g.Children.Add($UI.BoostFind); [void]$g.Children.Add($UI.BoostGet); [void]$c.Child.Children.Add($g)
     $UI.BoostSay = New-STText '' 13 'Text' -Wrap -Margin '0,4,0,4'; [void]$c.Child.Children.Add($UI.BoostSay)
     $UI.BoostBar = New-Object System.Windows.Controls.Grid; $UI.BoostBar.Height = 46; $UI.BoostBar.Margin = '0,6,0,8'; $UI.BoostBar.Visibility = 'Collapsed'; [void]$c.Child.Children.Add($UI.BoostBar)
     $UI.BoostTiles = New-STTiles $c.Child @(@('Now', 'Ping to the server', 0xE9D9, '#3DDC97', 0), @('Avg', 'Average', 0xE9D9, '#7FDBFF', 0), @('Jit', 'Jitter', 0xE9E9, '#F36BE6', 0), @('Spk', 'Spikes', 0xE7BA, '#FF6B7D', 0), @('Los', 'No answer', 0xE7BA, '#FFB774', 0))
@@ -16003,7 +16106,8 @@ function Set-STRouteMap([switch]$Busy) {
     # The first city on the way is where you are, or close to it. Without one it is a guess from the time zone of Windows.
     $me = @{ Lat = $UI.NetScene.Lat; Lon = $UI.NetScene.Lon }; if ($b -and $b.Way.Count) { $me = $b.Way[0] }; $you = 'You (approx.)'
     $lines = New-Object System.Collections.ArrayList; $m.Ping = -1; $m.Busy = [bool]$Busy; $m.Say = ''
-    if (-not $to) { $m.Say = 'Press Boost to find the nearest server'; $l = New-Object ShadowFx.RouteLine; $l.Add($you, $me.Lat, $me.Lon, -1); [void]$lines.Add($l) }
+    if (-not $to -and $b) { $to = $me; if ($b.Way.Count) { $to = $b.Way[-1] } }
+    if (-not $to) { $m.Say = $(if ($code) { "Press Boost to see the way to $name" } else { 'Press Boost to find the nearest server' }); $l = New-Object ShadowFx.RouteLine; $l.Add($you, $me.Lat, $me.Lon, -1); [void]$lines.Add($l) }
     elseif (-not $b) { $m.Say = "Press Boost to see the way to $name"; $l = New-Object ShadowFx.RouteLine; $l.Add($you, $me.Lat, $me.Lon, -1); $l.Add($name, $to.Lat, $to.Lon, -1); [void]$lines.Add($l) }
     else {
         foreach ($k in @(@('Normal', 'Normal route'), @('Warp', 'Cloudflare route'), @('Dallas', 'Your Dallas server'))) {
@@ -16056,6 +16160,11 @@ function Show-STDallas {
     $row = { param([array]$Buttons) $w = New-STWrap -Margin '0,10,0,0'; foreach ($b in $Buttons) { $b.Margin = '0,0,10,8'; [void]$w.Children.Add($b) }; [void]$p.Children.Add($w) }
     $say = { param([string]$t, [string]$col = 'Muted') [void]$p.Children.Add((New-STText $t 13 $col -Wrap -Margin '0,0,0,4')) }
     $UI.DalNote = New-STText '' 13 '#FFB774' -Wrap -Margin '0,6,0,0'
+    $q = $null; if ($UI.BoostInfo) { $q = $UI.BoostInfo.Rent }
+    if ($q -and -not ($d -and $d.Code)) {
+        if ($q.Ms -lt $q.Now - 3) { & $say ('Worth it for you: with a server at {0} in Dallas you would get about {1:N0} ms. The best route you have now takes {2:N0} ms.' -f $q.Name, $q.Ms, $q.Now) '#3DDC97' }
+        else { & $say ('Not worth the money for you: with a rented server in Dallas you would get about {0:N0} ms, and you already have {1:N0} ms.' -f $q.Ms, $q.Now) '#FFB774' }
+    }
     if (-not (Get-STWgExe)) {
         & $say 'First install WireGuard. It is free, and it is the program that makes the connection to your server. Then come back to this page.'
         & $row @((New-STButton 'Get WireGuard (free)' 'Primary' { Open-STUrl 'https://www.wireguard.com/install/' }), (New-STButton 'I installed it' 'Ghost' { Show-STDallas; if (-not (Get-STWgExe)) { $UI.DalNote.Text = 'WireGuard is not there yet.' } }))
@@ -16111,7 +16220,7 @@ function Copy-STDallasCode {
 function Set-STBoostLook([bool]$Busy = $false) {
     if (-not $UI.BoostGo) { return }
     $UI.BoostGo.Content = $(if ($Busy) { 'Working...' } elseif ($UI.Boost) { 'Stop boost' } else { 'Boost' })
-    $UI.BoostGo.IsEnabled = -not $Busy; $UI.BoostChips.IsEnabled = -not ($Busy -or $UI.Boost)
+    $UI.BoostGo.IsEnabled = -not $Busy; $UI.BoostChips.IsEnabled = $UI.BoostFind.IsEnabled = -not ($Busy -or $UI.Boost); $UI.BoostAgain.Visibility = 'Collapsed'
     $UI.BoostGet.Visibility = $(if (Get-STWarpExe) { 'Collapsed' } else { 'Visible' })
     if (-not $UI.Boost) { foreach ($t in $UI.BoostTiles.Values) { $t.Set([string][char]0x2013, '', 'starts with Boost'); $t.Fill([double[]]@()) } }
 }
@@ -16140,6 +16249,16 @@ function Switch-STBoost {
     }
     Start-STBoostUi
 }
+function Find-STGameUi {
+    Set-STBoostLook $true; $UI.BoostSay.Text = 'Looking for the server of your match...'
+    Invoke-STCall 'Find-STGameServer' @() 'Looking for the server of your match...' {
+        param($r, $err)
+        if ($err) { Set-STBoostLook; $UI.BoostSay.Text = "$err"; return }
+        $x = $r.Result; Save-STUiPref @{ Game = $x.Code; Region = $x.Code }; $UI.BoostInfo = $null
+        $UI.BoostWrap.Children.Clear(); [void]$UI.BoostWrap.Children.Add((New-STBoostCard))
+        $UI.BoostSay.Text = "Found: $($x.Name) plays on $($x.Ip)$(if ($x.City) { " near $($x.City)" }). Play your match to the end, then press Boost: every route is measured to this server."
+    }
+}
 function Start-STBoostUi {
     $UI.BoostInfo = $null; Set-STBoostLook $true; Show-STBoostParts $null @(); Set-STRouteMap -Busy
     $UI.BoostSay.Text = 'Measuring. Your connection can stop for a few seconds.'
@@ -16148,12 +16267,13 @@ function Start-STBoostUi {
         if ($err) { Set-STBoostLook; Set-STRouteMap; $UI.BoostSay.Text = "Not boosted. $err"; return }
         $b = $r.Result; $place = $b.Place; $UI.BoostInfo = $b
         $UI.Boost = New-Object ShadowRoute $b.To, $b.Port
-        $UI.Boost.Start(); $UI.BoostAt = $UI.BoostFixAt = Get-Date; $UI.BoostDown = $false; $UI.BoostTimer.Start()
+        $UI.Boost.Start(); $UI.BoostWorse = $false; $UI.BoostAt = $UI.BoostFixAt = Get-Date; $UI.BoostDown = $false; $UI.BoostTimer.Start()
         $names = [ordered]@{ Normal = 'Your normal route'; Warp = 'Cloudflare route'; Dallas = 'Your Dallas server' }
         $say = @("Boost is on for $place. Keep Shadow Tweaks open while you play; you can minimize it.")
         if ($b.Asked) { $say += "$($b.Asked) does not answer right now, so this is the nearest place that does." }
+        if ($b.Better) { $say += 'Lower ping: {0} answers in {1:N0} ms, {2} in {3:N0} ms. If your game lets you choose, pick that region in the game and here.' -f $b.Better.Place, $b.Better.Ms, $place, $b.Better.Mine }
         foreach ($k in $names.Keys) {
-            if ($b[$k]) { $say += "$($names[$k]): $(Format-STRoute $b[$k])$(if ($b.Use -eq $k) { '   IN USE' })" }
+            if ($b[$k]) { $say += "$($names[$k]): $(Format-STRoute $b[$k])$(if ($b[$k].Kind) { ", $($b[$k].Kind) tunnel" })$(if ($b.Use -eq $k) { '   IN USE' })" }
             if ($b.Why[$k]) { $say += "$($names[$k]) could not be used: $($b.Why[$k])" }
         }
         if ($b.Use -ne 'Normal') { $say += 'If a game does not let you in, press Stop boost: a few games do not allow such a route.' }
@@ -16161,7 +16281,7 @@ function Start-STBoostUi {
         elseif (-not $b.Why.Count) { $say += 'Only one route could be measured. Add another route to compare: Cloudflare, or your own Dallas server below.' }
         if ($b.Advice.Count) { $say += [string]$b.Advice[0] }
         $UI.BoostSay.Text = $say -join "`n"
-        Show-STBoostParts $b.Parts $b.Advice; Set-STRouteMap; Show-STChecks
+        Show-STBoostParts $b.Parts $b.Advice; Set-STRouteMap; Show-STChecks; Show-STDallas
         Set-STBoostLook; Set-STStatus "Shadow Booster is on: $place."
         if ($b.Terms -and -not $UI.TermsAsked) {
             $UI.TermsAsked = $true
@@ -16198,6 +16318,11 @@ function Update-STBoost {
     # No answer for a while: is it the server, the route or the internet? The boost goes on with what works.
     if ($UI.BoostDown -and $l[$l.Count - 1] -ge 0) { $UI.BoostDown = $false; $UI.BoostSay.Text = "Boost is on for $($UI.BoostInfo.Place). Your internet is back." }
     if ($l.Count -ge 8 -and (Get-Date) -gt $UI.BoostFixAt -and -not @($l | Select-Object -Last 8 | Where-Object { $_ -ge 0 }).Count) { Repair-STBoostUi }
+    # Providers change their routes, mostly in the evening. The app does not switch by itself, because that ends a running match.
+    $v = @($l | Select-Object -Last 40 | Where-Object { $_ -ge 0 } | Sort-Object); $was = $UI.BoostInfo[$UI.BoostInfo.Use].Ping
+    if (-not $UI.BoostWorse -and $v.Count -ge 36 -and $was -ge 0 -and $v[18] -gt $was + [Math]::Max(5.0, $was * 0.25)) {
+        $UI.BoostWorse = $true; $UI.BoostAgain.Visibility = 'Visible'; $UI.BoostSay.Text += "`n" + ('Your ping went up from {0:N0} to {1:N0} ms since you pressed Boost. After your match, press Find a faster route.' -f $was, $v[18])
+    }
     if ($UI.Current -ne 'Network') { return }
     $t = $UI.BoostTiles; $now = $l[$l.Count - 1]; $good = [double[]]@($l | ForEach-Object { [Math]::Max(0.0, $_) })
     if ($UI.RouteMap) { $UI.RouteMap.Ping = $now }
@@ -17046,7 +17171,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/4.8";
+    public string Agent = "ShadowTweaks/4.9";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
