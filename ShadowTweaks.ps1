@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 4.7
+    Shadow Tweaks 4.8
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -877,7 +877,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.7'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.8'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -8251,11 +8251,12 @@ function Get-STProcGroups {
 # Runs once each time Shadow Tweaks opens. Remembers the first count to compare with, and which version was here before.
 function Update-STFirstRun {
     $n = Get-STProcCount
-    $from = ''; $new = $false
+    $from = ''; $new = $false; $log = $false
     if ($ST.Hw.IsAdmin) {
         $save = $false
         if ($ST.Store['procs'] -isnot [hashtable] -or -not $ST.Store.procs.Procs) { $ST.Store['procs'] = @{ Procs = $n.Procs; Services = $n.Services; Date = (Get-Date).ToString('yyyy-MM-dd') }; $save = $true }
         if ([string]$ST.Store['app'] -ne $ST.Version) {
+            $log = $true
             if ($ST.Store.applied.Count) {
                 $new = $true; $from = [string]$ST.Store['app']
                 if (-not $from) { $from = '2.1 or older' }
@@ -8266,7 +8267,7 @@ function Update-STFirstRun {
         }
         if ($save) { Save-STStore }
     }
-    return @{ Now = $n; First = $ST.Store['procs']; From = $from; New = $new }
+    return @{ Now = $n; First = $ST.Store['procs']; From = $from; New = $new; Log = $log }
 }
 
 # ---------------------------------------------------------------------------
@@ -10241,9 +10242,12 @@ $Global:STXaml = @'
           </Grid>
           <TextBlock Text="SHADOW" FontSize="16" FontWeight="Bold" Foreground="{StaticResource Text}" Margin="14,0,0,0" VerticalAlignment="Center"/>
           <TextBlock Text="TWEAKS" FontSize="16" FontWeight="Bold" Foreground="{StaticResource TitleGrad}" Margin="6,0,0,0" VerticalAlignment="Center"/>
-          <Border CornerRadius="6" Background="#1A0E1E" BorderBrush="#4A1C4C" BorderThickness="1" Padding="7,1" Margin="12,1,0,0" VerticalAlignment="Center">
-            <TextBlock x:Name="VersionText" FontSize="10.5" FontFamily="Cascadia Mono, Consolas" Foreground="#F9A8EE"/>
-          </Border>
+          <Button x:Name="BtnLog" Style="{StaticResource Ghost}" WindowChrome.IsHitTestVisibleInChrome="True" Margin="12,1,0,0" Padding="9,3" VerticalAlignment="Center" ToolTip="What every update changed">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock x:Name="VersionText" FontSize="10.5" FontFamily="Cascadia Mono, Consolas" Foreground="#F9A8EE" VerticalAlignment="Center"/>
+              <TextBlock Text="Update log" FontSize="11.5" Margin="7,0,0,0" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
           <Border x:Name="TierChip" CornerRadius="11" Background="#160F1F" BorderBrush="#3A2850" BorderThickness="1" Padding="11,3" Margin="12,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
             <StackPanel Orientation="Horizontal">
               <Ellipse Width="7" Height="7" Fill="{StaticResource Good}" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -12859,7 +12863,7 @@ function Set-STBusy([bool]$On, [string]$Text = '') {
 
 function Show-STModal {
     param([string]$Title, [string]$Text = '', [string]$Ok = 'OK', [string]$Cancel = 'Cancel', [scriptblock]$OnOk = $null,
-          [scriptblock]$OnCancel = $null, $Data = $null, [array]$Items = @(), [switch]$NoCancel)
+          [scriptblock]$OnCancel = $null, $Data = $null, [array]$Items = @(), $Body = $null, [switch]$NoCancel)
     # One dialog at a time: what finished work has to say waits until the open one is answered.
     if ($UI.Modal.Visibility -eq 'Visible') { if (-not $UI.ModalWait) { $UI.ModalWait = New-Object System.Collections.Queue }; $UI.ModalWait.Enqueue($PSBoundParameters); return }
     $UI.ModalTitle.Text = $Title
@@ -12882,6 +12886,7 @@ function Show-STModal {
         [void]$UI.ModalList.Children.Add($cb)
         [void]$UI.ModalChecks.Add($cb)
     }
+    if ($Body) { [void]$UI.ModalList.Children.Add($Body) }
     $UI.ModalOk.Content = $Ok; $UI.ModalOk.IsEnabled = $true
     if ($UI.ModalChecks.Count -gt 1) {
         $UI.ModalOkText = $Ok
@@ -13562,6 +13567,7 @@ function Switch-STDetails($e) {
     if ($e.Det.Children.Count -eq 0) {
         $t = $ST.ById[$e.Id]
         if ($t.Info) { [void]$e.Det.Children.Add((New-STText $t.Info 12.5 '#CBC0D6' -Wrap)) }
+        $since = Get-STUpdateText $t; if ($since) { [void]$e.Det.Children.Add((New-STText $since 11.5 'Accent2' -Wrap -Margin '0,8,0,0')) }
         $ch = ''
         try { $ch = Get-STChanges $t } catch { $ch = '' }
         if ($ch) {
@@ -15329,6 +15335,196 @@ function Invoke-STCodeGenerator([string]$For = '') {
     try { $say += " Saved as notes: $(Save-STKeyNotes $c.List $app)" } catch { $say += " Could not save the notes: $($_.Exception.Message)" }
     $UI.MadeNote.Text = (@($say) + $no) -join "`n"
 }
+
+# ---------------------------------------------------------------------------
+#  Update log: every update with its day, the newest first
+# ---------------------------------------------------------------------------
+$Global:STNews = @(
+    @('4.8', 'Dec 29, 2026', @(
+        'Update log: one list with everything that every update changed. It opens once after each update. Click "Update log" at the top to open it again.'
+        'Every tweak says which update it came with: click Details on its card.')),
+    @('4.7', 'Dec 29, 2026', @(
+        'Less FPS, FPS drops or ping spikes after a profile? The tweaks that can do that are out of the profiles. The app offers once to undo the ones you still have on. Later you find it on the Home page: "Less FPS or spikes?".'
+        'The biggest one was "AMD Fluid Motion Frames: Off". It takes away the extra frames that HYPR-RX adds, so 200 on the counter can turn into 120.'
+        'PCs without a graphics card, and laptops: milder processor and graphics settings, because the parts there share power or cooling.'
+        'Under 90 processes: the Processes page shows how many run now, what keeps the number up, and one list that turns off what your PC can do without. More of those tweaks are in every profile.'
+        'Shadow Booster connects every time: it tries several servers and ways for every place, starts Cloudflare WARP when it is stopped, and takes the nearest place when one is down. If nothing works it says why.'
+        'Four colours: purple, blue, red and green. Click the small round button at the bottom left.')),
+    @('4.6', 'Dec 28, 2026', @(
+        'Shadow Booster shows the way your game takes on a live map: you, the cities your provider sends you through, and the server. The route in use is bright, the others are dashed.'
+        'It takes the fastest of three routes now: your normal one, Cloudflare, and your own server in Dallas. The Network page helps you set that server up in three steps. You rent it yourself, for about $5 a month.'
+        'New: 10 things that raise your ping. Boost measures them, fixes what a program can fix and tells you the rest.'
+        'If a boosted route stops answering while you play, your normal route comes back by itself.')),
+    @('4.5', 'Dec 28, 2026', @(
+        'A tweak you turn off is really off now. Before, a setting that was already on before you got the app stayed on.'
+        'A tweak you click really turns on, also while the app is still busy. Before, those clicks got lost. A click anywhere on a recommended card turns it on, and the list has "Untick all" for when you want only one.'
+        'New on the Network page: Shadow Booster, with a key of its own. It turns on the ping tweaks that are still off, compares two routes to the game servers and keeps the faster one, and watches your ping while you play.'
+        'It also shows what your ping is made of: your home, your line and the way to the server. So you see if 10 ms is possible for you, and what is in the way.'
+        'New server for Dallas, Texas: in Shadow Booster, on the world map and in the ping test. Fortnite''s own servers are in Shadow Booster too.'
+        'The bar on the left has the deep purple of the galaxy.')),
+    @('4.4', 'Dec 28, 2026', @(
+        'New look: a purple galaxy that turns, with shooting stars, behind every page. Your mouse pointer pulls a tail of stars.'
+        'Everything moves as smoothly as your screen can show it: 120 pictures a second on a 120 Hz screen, no longer 60.'
+        'The Galaxy theme switch at the bottom left turns all of it off, for weak PCs. "Lite visuals" keeps the picture and stops only the movement.')),
+    @('4.3', 'Dec 28, 2026', @(
+        'Shadow Tweaks updates itself now. It looks for a new version when you open it and again when you close it.',
+        'If there is one, it downloads it, checks that it is genuine and starts it. Your key, your tweaks and your backups stay as they are.',
+        'For this it asks a page on the internet for the newest version number. Nothing about your PC is sent. The page sees your internet address, like every website does.')),
+    @('4.2', 'Dec 28, 2026', @(
+        'Nothing changes for you. Your key from version 4.0 or 4.1 keeps working.')),
+    @('4.1', 'Dec 28, 2026', @(
+        'Nothing changes for you. Your key from version 4.0 keeps working.')),
+    @('4.0', 'Dec 28, 2026', @(
+        'Every key is now tied to the hardware of one PC: its mainboard and the drive Windows is on. It does not work on another PC, and a clean install of Windows no longer needs a new key.'
+        'Keys from before version 4.0 no longer work. Send your new PC code, which starts with HW, to the person you got Shadow Tweaks from.')),
+    @('3.9', 'Dec 28, 2026', @(
+        'The Graphics page now shows which overclock tweaks are best for your desktop or laptop. The line above the cards names them and says why, and their cards are marked.')),
+    @('3.8', 'Dec 28, 2026', @(
+        'Overclocks no longer say "Not recommended". Their red box now looks at your own PC, such as your graphics card, your processor and whether it is a laptop, and says why an overclock is not recommended for it.')),
+    @('3.7', 'Dec 28, 2026', @(
+        'Tweaks that can make games stutter now say "Not recommended" on their card, and the red box says why. Ping tweaks that can cause ping spikes still say "Can give you spikes".')),
+    @('3.6', 'Dec 28, 2026', @(
+        'Every tweak that can cause FPS, ping or input spikes now says "Can give you spikes" on its card, and the box below says which spikes and when. The overclocks have the label now too.'
+        'A few Wi-Fi tweaks have an orange label: they stay in the profiles, because they stop spikes for most people. The label says when they do the opposite.')),
+    @('3.5', 'Dec 28, 2026', @(
+        'Steadier ping: apps can no longer search for Wi-Fi networks while you play, cloud backups can no longer fill your upload, and Intel''s traffic shaper is turned off like the Killer one.'
+        'Every laptop profile now turns off the power saving of the network adapter.'
+        '"Find my ping spikes" names the app that searched for networks, tells you when your Wi-Fi driver is old, and turns on what helps with one button.'
+        'Open Profiles and apply yours again, then restart. Your key keeps working.')),
+    @('3.4', 'Dec 28, 2026', @(
+        'Every key now belongs to one PC. The key window shows a PC code. The person who gave you Shadow Tweaks makes a key for that code, and it does not work on any other PC.'
+        'Keys from before version 3.4 no longer work.')),
+    @('3.3', 'Dec 28, 2026', @(
+        'Tweaks that can cost FPS are out of every profile: the low latency modes of NVIDIA, AMD and Intel, AMD Smart Access Memory, Game Mode, Power Throttling off, and three network adapter settings that give the processor more work.'
+        'Every tweak that can lower FPS, add delay, or cause stutter or ping spikes now has a red label at the top of its card, and a red box that says why. Three Wi-Fi tweaks have an orange one: they stay in the profiles, because they help most people.'
+        'If an older version turned one of them on, "Apply recommended" offers to undo it.'
+        'New for more FPS: DLSS Performance mode in every game, no FPS cap from the NVIDIA driver, faster texture filtering for mid-range PCs too, and the Games page removes a 60 FPS cap inside games when your screen can show more.'
+        'The PC check now also tells you when Resizable BAR is off, when your Windows misses the speed-up for Ryzen, and when Intel''s own game app fits your processor.')),
+    @('3.2', 'Dec 28, 2026', @(
+        'Profiles no longer turn on any tweak that can add delay on some PCs. Out: GPU scheduling (HAGS), the 30 FPS limit for background games on laptops, and the 1000 Hz Bluetooth rate for the DualShock 4. They are still there as single switches.'
+        'If an older version turned one of them on, "Apply recommended" offers to turn it off again.'
+        'The safe process tweaks are in every profile now, on weak PCs and laptops too.'
+        '"Apply recommended" and the profiles also clean up leftovers: temp files, browser and Discord caches, crash reports and old logs. Untick it if you want to keep them.')),
+    @('3.1', 'Dec 28, 2026', @(
+        'Wi-Fi spikes: the tweaks now also know the options of Realtek, MediaTek and Qualcomm adapters, and weaker laptops get them too. New: stay on one channel, 5 GHz only, full power on battery.'
+        '"Find my ping spikes" now says why: 2.4 GHz, weak signal, scans, a change of access point or your own downloads. The PC check warns about 2.4 GHz.'
+        'Games page: "Lowest delay settings" turns off V-Sync and generated frames inside your games and turns on NVIDIA Reflex or the game''s low latency mode. Your picture quality stays the same.'
+        'Roblox is on the Games page now: up to 240 FPS instead of 60 on faster screens.'
+        'New on the FPS page: a smaller sound buffer, so you hear steps and shots sooner, and sound enhancements off.'
+        'New repair: takes out values of other tweak packs that add delay, such as GPU preemption off. The PC check also warns when another tool turned the multiplane overlay off.'
+        'New and optional: image sharpening for NVIDIA and AMD, a limit for hanging overlays and macro tools, the full right-click menu on Windows 11, Game Mode off for games that stutter with it, and a System Restore shortcut.'
+        'Open Profiles and apply yours again, then set your games to the lowest delay. Your key keeps working.')),
+    @('3.0', 'Dec 27, 2026', @(
+        'Win32PrioritySeparation is two tweaks now, 36 and 38, next to each other on the CPU page. The profiles use 38, because 36 takes away the head start of the game in front.'
+        'NVIDIA: Shadow Tweaks now asks the driver whether G-SYNC is on. Without it, V-Sync goes off in the profiles, the G-SYNC setup is locked, and the PC check warns when V-Sync is forced on.'
+        'AMD: the profiles turn V-Sync and Fluid Motion Frames off, two settings that add delay. HYPR-RX can turn on the second one without telling you. New and optional: an FPS cap for FreeSync.'
+        'Counter-Strike 2: the Games page also turns on the game''s low latency mode (NVIDIA Reflex or AMD Anti-Lag 2).'
+        'Weak graphics: after a profile, Shadow Tweaks offers to lower the settings inside your games. New on the FPS page: Lower screen resolution. Those two add far more FPS there than Windows tweaks.'
+        'The PC check tells people with built-in graphics what one memory stick costs them, and opens the Games page from there.'
+        'Open Profiles and apply yours again to get the changes. Your key keeps working.')),
+    @('2.9', 'Dec 27, 2026', @(
+        'Space theme: stars, a nebula and planets behind every page. The Space theme switch at the bottom left turns it off.'
+        'Laptops: one switch for the maker''s own performance mode on Lenovo Legion, LOQ and IdeaPad Gaming, ASUS, Dell G Series and Alienware. Windows power plans cannot reach that mode.'
+        'Intel graphics: seven new tweaks change the real settings in Intel''s driver. No FPS caps, Low Latency Mode, faster texture filtering, no forced effects, ready-made shaders, V-Sync off and no Panel Self Refresh.'
+        'Laptops without a graphics card: the Shadow laptop plan now leaves more of the shared power to the graphics.'
+        'Graphics inside your games: on weak graphics, Unreal games now draw at 75% of your resolution and Minecraft looks 8 chunks far. That is the most FPS you can get there.'
+        'Open Profiles and apply yours again to get the new tweaks. Your key keeps working.')),
+    @('2.8', 'Dec 27, 2026', @(
+        'New look on every page: clearer cards that say first what you get, straight rows without holes, and easier to read text.'
+        'Every page shows how many of its recommended tweaks are on, and so does every group.'
+        'The profile that fits your PC is now the big one at the top of the Profiles page.'
+        'The tweaks are the same as in 2.7, and your key keeps working.')),
+    @('2.7', 'Dec 27, 2026', @(
+        'Games page: Shadow Tweaks can now set the graphics inside your games to the lowest, in Fortnite, PUBG, CS2, Apex, GTA V, Minecraft and nearly every Unreal Engine game. This is the biggest FPS gain in the app.'
+        'About 200 more single settings: lighter Edge, Chrome, Firefox and Brave, no AI extras in the browsers, Office and Windows, fewer tasks and downloads.'
+        'Fifty background programs run at low priority instead of thirteen.'
+        'Home shows how many single settings are changed on this PC.'
+        'Your key keeps working.')),
+    @('2.6', 'Dec 27, 2026', @(
+        'Monitor overclock on the Monitor page: higher refresh rates for your main screen. You test each one, and it goes back by itself after 15 seconds.'
+        'BIOS page: a Basic and an Advanced setup list, step by step.'
+        'Mouse and keyboard overclock on the Keyboard and mouse page: polling rate, debounce and DPI.'
+        'Fifteen new tweaks, among them the newest DLSS in every game, Xbox mode, SSD, memory and boot repair, and faster key repeat.'
+        'Network page: shows how old your network driver is and where the newest one is.'
+        'Your key keeps working.')),
+    @('2.5.1', 'Dec 27, 2026', @(
+        'Fixed: versions 2.4 and 2.5 did not open on Windows. If a start ever fails again, a window now tells you why.')),
+    @('2.5', 'Dec 27, 2026', @(
+        'Home shows your PC in 3D. Processor, graphics card, memory, drive and network light up with their real load.'
+        'Home also shows how far each part of your PC is tuned, and the PC check puts what needs a look first.'
+        'The Controller page has a new layout, with battery, connection, update rate and stick drift in one row.'
+        'Fewest processes: one list on the Processes page with every tweak and startup app that can still go. Nothing is deleted.'
+        'Eight new process tweaks, and the startup list also shows apps from the Microsoft Store.'
+        'Your key from 2.4 keeps working.')),
+    @('2.4', 'Dec 27, 2026', @(
+        'The Shadow power plans set every group in Windows'' advanced power settings, not only the best known ones.'
+        'GPU overclock for NVIDIA and AMD in three steps, and the power limit. After a crash it stays off until you turn it on again.'
+        'More for AMD Radeon: undervolt in two steps, no low clocks in games, Smart Access Memory, Fluid Motion Frames, and AMD Software without ads or overlay.'
+        'Overclock guides for your own processor and for controllers on a cable, and new controller and network tweaks.'
+        'Ping spikes: Windows no longer scans for Wi-Fi while you are connected, all your games go first, and a new test shows where the spikes start.'
+        'Low-end, mid-range and high-end desktops each have their own profile, with every Windows effect at best performance.'
+        'SystemResponsiveness is 10 now. The 0 from before could end up as 20 again.'
+        'The processor, graphics card, keyboard, mouse, controller and ping map are redrawn with much more detail.'
+        'Ask AI works with free AI models: Groq, OpenRouter, or a program on your own PC.')),
+    @('2.3', 'Dec 25, 2026', @(
+        'Every tweak now says what it does for you, with a small picture: grey is before, lit is after.'
+        'Turning a tweak on lights up its card once Windows has really kept the change. One that did not go through shakes and turns red.'
+        'While several tweaks are applied, you see each one being worked on, and the ring on Home fills up.'
+        'Cards light up under your mouse and glide in when you open a page.'
+        '"Lite visuals" at the bottom of the menu turns all movement off. While you play, nothing here moves anyway.')),
+    @('2.2', 'Dec 25, 2026', @(
+        'AMD, NVIDIA and Intel driver settings for the lowest delay and the most FPS, set in the driver itself.'
+        'Rebuilt desktop and laptop power plans. The old ones could cost FPS on some processors and laptops.'
+        'One button puts every game on High performance in the Windows graphics settings.'
+        'More network, Wi-Fi, registry and Windows tweaks, and fewer background processes.'
+        'Live pictures of your processor, graphics card, keyboard, mouse, controller and connection.'
+        'Tweaks that did not go through before now work, or say exactly what stopped them.')),
+    @('2.1', '', @(
+        'The oldest version in this log. It had 133 tweaks, profiles for each kind of PC, a restore point, and Undo for everything.')))
+# The update every tweak came with.
+$Global:STSince = @{
+    '2.1' = 'mouseaccel kbrepeat stickykeys xboxbtn usbsuspend usbpower inputqueue inputprio shadowplan shadowlaptop powerunlock powermode boostaggr epp minstate coreparking cooling powerthrottle foreground mmcssgames sysresp mmcssalways timerres hpet dyntick memintegrity hags winopt vrrwin refresh fso mpo throttle nagle dosharing nicpower eee intmod wifipower wifiroam gamemode gamedvr animations transparency visualfx menudelay startdelay bgapps edgebg chromebg edgesleep widgets copilot searchhl webstart tips fastboot hiberfile telemetry adid tailored activity feedback inking svctelemetry svcmaps svcretail svcfax svcremotereg svctrkwks svcupdaters svcspooler svcsysmain svchostsplit telemetrytasks batteryindex quietbattery mousesens langhotkey typinginsights touchpaddelay btpower usb3lpm usbglobal usbdevpower usbioc devpower wifioff msimode amdantilag amdvsyncoff amdboost amdfreesync amdulps amdaspm amddeepsleep amdstutter nvlowlat nvpstate nvtexfilter nvrefresh nvvsyncoff nvgsyncwin rsson nicsaving pktcoalesce flowctl rscoff lsooff wifimimo wifiuapsd wifiband dolimit gameqos wifiscan ndu fth pagingexec pagecombine svcwmp svcsensors svcpca pcieaspm diskawake audioduck vbsoff kstack hvoff mitigations idledisable batteryperf memcompress searchindex'
+    '2.2' = 'pwrramp pwrlatency pwrpcores pwrgfx pwrnvme pwrbright mmcssfull mmcsswindow amdchilloff amdesync amdclean amdtess amdrsr amdfrtcoff amdtelemetry amdcrashdef nvultra nvgsyncset nvshader nvclean nvbgfps nvansel nvdxgi nvtelemetry nvlockp0 gamesgpu netbios wificable location hotspots udpfast rsscore nicpnp llmnr wifitx wifibgscan svcinventory svcai svcrare svcsync svcvendor svcappupdaters moretasks bgprio autoinstallers defenderlight chromememory edgesidebar pagefileauto explorerhome folderviews gamedvrpolicy crossdevice newsfeeds aiapps startads errorreports lastaccess maintwake perftrack fastshutdown dynlight wudrivers storeupdates names83 maintoff tdrdelay gpuirq autologgers'
+    '2.4' = 'fxdrag fxpeek fxscroll fxlogon fxthumbs fxsnap fxtoasts amdsam amdafmf amdtfq amdquiet amdoverlay wifisteady wifiburst wifi24width killeroff onedriveup nvpowermax amdminclock amdpowermax amdvramfast cpumaxfreq gamesprio padpower padservices padprio ds4rate urooff nicbuf nicproto tcprepair wpadoff ipv4first amduv1 amduv2 nvoc1 nvoc2 nvoc3 amdoc1 amdoc2 amdoc3'
+    '2.5' = 'svcdatausage svcvpn svcautoplay svcclip svcsharing svcdiag phonelink lockscreen'
+    '2.6' = 'monitoroc kbfilter rawmouse autohdr nvdlss steamgpu prelaunch ntfsmem trim memrepair bcdrepair tscsync usbirq xboxmode jumbooff'
+    '2.7' = 'edgelight edgeai chromelight chromeai firefoxlight bravelight officequiet officeai winagents promoapps searchlocal voicelisten compatdata autodownloads explorerpreload settingsync alttab hovertime lasttasks'
+    '2.9' = 'intelcap intellowlat inteltex intelclean intelshaders intelvsyncoff intelpsr makermode'
+    '3.0' = 'foreground36 amdafmfoff amdfpscap lowres'
+    '3.1' = 'hooktimeout gamemodeoff classicmenu amdsharp nvsharp soundbuf soundfx wifimcc wifi5only wifipowerdc smartbyteoff gfxrepair'
+    '3.3' = 'nvdlssperf nvcapoff'
+    '3.5' = 'wifiapps wifiqt'
+    '4.7' = 'svcnahimic svchphelpers svcapple svcnvapp'
+}
+function Get-STSince([string]$Id) { foreach ($v in $Global:STSince.Keys) { if ($Global:STSince[$v].Split(' ') -contains $Id) { return $v } } }
+# "Came with update 2.4. Improved in update 4.7."
+function Get-STUpdateText($t) {
+    $v = Get-STSince $t.Id; if (-not $v) { return '' }
+    $s = $(if ($v -eq '2.1') { 'Here since version 2.1 or before.' } else { "Came with update $v." })
+    if ($t.Ver) { $b = ([string]$t.Ver).Insert(1, '.'); if ([version]$b -gt [version]$v) { $s += " Improved in update $b." } }
+    return $s
+}
+function New-STLogList {
+    $p = New-STPanel
+    foreach ($n in $Global:STNews) {
+        $have = $n[0] -eq $ST.Version
+        [void]$p.Children.Add((New-STText "Update $($n[0])$(if ($have) { ' - the one you have' })" 14.5 $(if ($have) { 'Accent2' } else { 'Text' }) 'SemiBold' -Margin '0,18,0,0'))
+        if ($n[1]) { [void]$p.Children.Add((New-STText $n[1] 11 'Faint' -Margin '0,1,0,0')) }
+        $lines = @($n[2]); $new = @(if ($n[0] -ne '2.1' -and $Global:STSince[$n[0]]) { $Global:STSince[$n[0]].Split(' ') | ForEach-Object { $ST.ById[$_].Name } })
+        if ($new.Count) { $lines += "New tweaks ($($new.Count)): $($new -join '; ')." }
+        foreach ($l in $lines) {
+            $li = New-Object System.Windows.Controls.Grid
+            $li.Margin = '0,8,8,0'
+            [void]$li.Children.Add((New-STIcon ([string][char]0xE73E) 11 'Accent2' '1,3,0,0'))
+            [void]$li.Children.Add((New-STText $l 12.5 'Muted' -Wrap -Margin '24,0,0,0'))
+            $li.Children[0].HorizontalAlignment = 'Left'; $li.Children[0].VerticalAlignment = 'Top'
+            [void]$p.Children.Add($li)
+        }
+    }
+    return $p
+}
+function Show-STUpdateLog { Show-STModal -Title 'Update log' -Text "You have update $($ST.Version) of Shadow Tweaks. This is everything that every update changed, the newest first." -Body (New-STLogList) -Ok 'Close' -NoCancel }
+
 function Build-STTools {
     $pg = New-STPage 'Tools' 'Repair and |tools' 'Trusted downloads and shortcuts to the Windows settings that matter for games. BIOS settings have their own page.'
     $sec = New-STSection $pg 'Drivers and trusted tools' 'These open the official website in your browser.'
@@ -15353,157 +15549,14 @@ function Build-STTools {
     [void]$sec3.Wrap.Children.Add($sc)
 
     $sec4 = New-STSection $pg 'About' '' -Full
-    $ab = New-STCard "Shadow Tweaks $($ST.Version)" "Backups and the log are kept in $($ST.Data). Only administrators can change them. Unlocked with $(if ($UI.KeyNo) { 'a key for this PC' } else { 'the admin key' }). Only the connection tests and Ask AI use the internet." ([string][char]0xE946)
+    $ab = New-STCard "Shadow Tweaks $($ST.Version)" "Backups and the log are kept in $($ST.Data). Only administrators can change them. Unlocked with $(if ($UI.KeyNo) { 'a key for this PC' } else { 'the admin key' }). Only updates, the connection tests, Shadow Booster and Ask AI use the internet." ([string][char]0xE946)
     $aw = New-STWrap -Margin '0,12,0,0'
+    [void]$aw.Children.Add((New-STButton 'Update log' 'Ghost' { Show-STUpdateLog } $null ([string][char]0xE81C) '0,0,8,0'))
     [void]$aw.Children.Add((New-STButton 'Open data folder' 'Ghost' { Open-STUrl $ST.Data } $null ([string][char]0xE838) '0,0,8,0'))
     [void]$aw.Children.Add((New-STButton 'Open log' 'Ghost' { $f = Join-Path $ST.Data 'shadow.log'; if (Test-Path -LiteralPath $f) { Start-STTool 'notepad.exe' ('"' + $f + '"') } else { Set-STStatus 'The log is empty so far.' } } $null ([string][char]0xE8A5) '0,0,8,0'))
     [void]$aw.Children.Add((New-STButton 'Check everything again' 'Ghost' { Start-STRescan -Full } $null ([string][char]0xE72C)))
     [void]$ab.Child.Children.Add($aw)
     [void]$sec4.Wrap.Children.Add($ab)
-    foreach ($news in @(@('4.7', @(
-        'Less FPS, FPS drops or ping spikes after a profile? The tweaks that can do that are out of the profiles. The app offers once to undo the ones you still have on. Later you find it on the Home page: "Less FPS or spikes?".'
-        'The biggest one was "AMD Fluid Motion Frames: Off". It takes away the extra frames that HYPR-RX adds, so 200 on the counter can turn into 120.'
-        'PCs without a graphics card, and laptops: milder processor and graphics settings, because the parts there share power or cooling.'
-        'Under 90 processes: the Processes page shows how many run now, what keeps the number up, and one list that turns off what your PC can do without. More of those tweaks are in every profile.'
-        'Shadow Booster connects every time: it tries several servers and ways for every place, starts Cloudflare WARP when it is stopped, and takes the nearest place when one is down. If nothing works it says why.'
-        'Four colours: purple, blue, red and green. Click the small round button at the bottom left.')),
-        @('4.6', @(
-        'Shadow Booster shows the way your game takes on a live map: you, the cities your provider sends you through, and the server. The route in use is bright, the others are dashed.'
-        'It takes the fastest of three routes now: your normal one, Cloudflare, and your own server in Dallas. The Network page helps you set that server up in three steps. You rent it yourself, for about $5 a month.'
-        'New: 10 things that raise your ping. Boost measures them, fixes what a program can fix and tells you the rest.'
-        'If a boosted route stops answering while you play, your normal route comes back by itself.')),
-        @('4.5', @(
-        'A tweak you turn off is really off now. Before, a setting that was already on before you got the app stayed on.'
-        'A tweak you click really turns on, also while the app is still busy. Before, those clicks got lost. A click anywhere on a recommended card turns it on, and the list has "Untick all" for when you want only one.'
-        'New on the Network page: Shadow Booster, with a key of its own. It turns on the ping tweaks that are still off, compares two routes to the game servers and keeps the faster one, and watches your ping while you play.'
-        'It also shows what your ping is made of: your home, your line and the way to the server. So you see if 10 ms is possible for you, and what is in the way.'
-        'New server for Dallas, Texas: in Shadow Booster, on the world map and in the ping test. Fortnite''s own servers are in Shadow Booster too.'
-        'The bar on the left has the deep purple of the galaxy.')),
-        @('4.4', @(
-        'New look: a purple galaxy that turns, with shooting stars, behind every page. Your mouse pointer pulls a tail of stars.'
-        'Everything moves as smoothly as your screen can show it: 120 pictures a second on a 120 Hz screen, no longer 60.'
-        'The Galaxy theme switch at the bottom left turns all of it off, for weak PCs. "Lite visuals" keeps the picture and stops only the movement.')),
-        @('4.3', @(
-        'Shadow Tweaks updates itself now. It looks for a new version when you open it and again when you close it.',
-        'If there is one, it downloads it, checks that it is genuine and starts it. Your key, your tweaks and your backups stay as they are.',
-        'For this it asks a page on the internet for the newest version number. Nothing about your PC is sent. The page sees your internet address, like every website does.')),
-        @('4.2', @(
-        'Nothing changes for you. Your key from version 4.0 or 4.1 keeps working.')),
-        @('4.0', @(
-        'Every key is now tied to the hardware of one PC: its mainboard and the drive Windows is on. It does not work on another PC, and a clean install of Windows no longer needs a new key.'
-        'Keys from before version 4.0 no longer work. Send your new PC code, which starts with HW, to the person you got Shadow Tweaks from.')),
-        @('3.9', @(
-        'The Graphics page now shows which overclock tweaks are best for your desktop or laptop. The line above the cards names them and says why, and their cards are marked.')),
-        @('3.8', @(
-        'Overclocks no longer say "Not recommended". Their red box now looks at your own PC, such as your graphics card, your processor and whether it is a laptop, and says why an overclock is not recommended for it.')),
-        @('3.7', @(
-        'Tweaks that can make games stutter now say "Not recommended" on their card, and the red box says why. Ping tweaks that can cause ping spikes still say "Can give you spikes".')),
-        @('3.6', @(
-        'Every tweak that can cause FPS, ping or input spikes now says "Can give you spikes" on its card, and the box below says which spikes and when. The overclocks have the label now too.'
-        'A few Wi-Fi tweaks have an orange label: they stay in the profiles, because they stop spikes for most people. The label says when they do the opposite.')),
-        @('3.5', @(
-        'Steadier ping: apps can no longer search for Wi-Fi networks while you play, cloud backups can no longer fill your upload, and Intel''s traffic shaper is turned off like the Killer one.'
-        'Every laptop profile now turns off the power saving of the network adapter.'
-        '"Find my ping spikes" names the app that searched for networks, tells you when your Wi-Fi driver is old, and turns on what helps with one button.'
-        'Open Profiles and apply yours again, then restart. Your key keeps working.')),
-        @('3.4', @(
-        'Every key now belongs to one PC. The key window shows a PC code. The person who gave you Shadow Tweaks makes a key for that code, and it does not work on any other PC.'
-        'Keys from before version 3.4 no longer work.')),
-        @('3.3', @(
-        'Tweaks that can cost FPS are out of every profile: the low latency modes of NVIDIA, AMD and Intel, AMD Smart Access Memory, Game Mode, Power Throttling off, and three network adapter settings that give the processor more work.'
-        'Every tweak that can lower FPS, add delay, or cause stutter or ping spikes now has a red label at the top of its card, and a red box that says why. Three Wi-Fi tweaks have an orange one: they stay in the profiles, because they help most people.'
-        'If an older version turned one of them on, "Apply recommended" offers to undo it.'
-        'New for more FPS: DLSS Performance mode in every game, no FPS cap from the NVIDIA driver, faster texture filtering for mid-range PCs too, and the Games page removes a 60 FPS cap inside games when your screen can show more.'
-        'The PC check now also tells you when Resizable BAR is off, when your Windows misses the speed-up for Ryzen, and when Intel''s own game app fits your processor.')),
-        @('3.2', @(
-        'Profiles no longer turn on any tweak that can add delay on some PCs. Out: GPU scheduling (HAGS), the 30 FPS limit for background games on laptops, and the 1000 Hz Bluetooth rate for the DualShock 4. They are still there as single switches.'
-        'If an older version turned one of them on, "Apply recommended" offers to turn it off again.'
-        'The safe process tweaks are in every profile now, on weak PCs and laptops too.'
-        '"Apply recommended" and the profiles also clean up leftovers: temp files, browser and Discord caches, crash reports and old logs. Untick it if you want to keep them.')),
-        @('3.1', @(
-        'Wi-Fi spikes: the tweaks now also know the options of Realtek, MediaTek and Qualcomm adapters, and weaker laptops get them too. New: stay on one channel, 5 GHz only, full power on battery.'
-        '"Find my ping spikes" now says why: 2.4 GHz, weak signal, scans, a change of access point or your own downloads. The PC check warns about 2.4 GHz.'
-        'Games page: "Lowest delay settings" turns off V-Sync and generated frames inside your games and turns on NVIDIA Reflex or the game''s low latency mode. Your picture quality stays the same.'
-        'Roblox is on the Games page now: up to 240 FPS instead of 60 on faster screens.'
-        'New on the FPS page: a smaller sound buffer, so you hear steps and shots sooner, and sound enhancements off.'
-        'New repair: takes out values of other tweak packs that add delay, such as GPU preemption off. The PC check also warns when another tool turned the multiplane overlay off.'
-        'New and optional: image sharpening for NVIDIA and AMD, a limit for hanging overlays and macro tools, the full right-click menu on Windows 11, Game Mode off for games that stutter with it, and a System Restore shortcut.'
-        'Open Profiles and apply yours again, then set your games to the lowest delay. Your key keeps working.')),
-        @('3.0', @(
-        'Win32PrioritySeparation is two tweaks now, 36 and 38, next to each other on the CPU page. The profiles use 38, because 36 takes away the head start of the game in front.'
-        'NVIDIA: Shadow Tweaks now asks the driver whether G-SYNC is on. Without it, V-Sync goes off in the profiles, the G-SYNC setup is locked, and the PC check warns when V-Sync is forced on.'
-        'AMD: the profiles turn V-Sync and Fluid Motion Frames off, two settings that add delay. HYPR-RX can turn on the second one without telling you. New and optional: an FPS cap for FreeSync.'
-        'Counter-Strike 2: the Games page also turns on the game''s low latency mode (NVIDIA Reflex or AMD Anti-Lag 2).'
-        'Weak graphics: after a profile, Shadow Tweaks offers to lower the settings inside your games. New on the FPS page: Lower screen resolution. Those two add far more FPS there than Windows tweaks.'
-        'The PC check tells people with built-in graphics what one memory stick costs them, and opens the Games page from there.'
-        'Open Profiles and apply yours again to get the changes. Your key keeps working.')),
-        @('2.9', @(
-        'Space theme: stars, a nebula and planets behind every page. The Space theme switch at the bottom left turns it off.'
-        'Laptops: one switch for the maker''s own performance mode on Lenovo Legion, LOQ and IdeaPad Gaming, ASUS, Dell G Series and Alienware. Windows power plans cannot reach that mode.'
-        'Intel graphics: seven new tweaks change the real settings in Intel''s driver. No FPS caps, Low Latency Mode, faster texture filtering, no forced effects, ready-made shaders, V-Sync off and no Panel Self Refresh.'
-        'Laptops without a graphics card: the Shadow laptop plan now leaves more of the shared power to the graphics.'
-        'Graphics inside your games: on weak graphics, Unreal games now draw at 75% of your resolution and Minecraft looks 8 chunks far. That is the most FPS you can get there.'
-        'Open Profiles and apply yours again to get the new tweaks. Your key keeps working.')),
-        @('2.8', @(
-        'New look on every page: clearer cards that say first what you get, straight rows without holes, and easier to read text.'
-        'Every page shows how many of its recommended tweaks are on, and so does every group.'
-        'The profile that fits your PC is now the big one at the top of the Profiles page.'
-        'The tweaks are the same as in 2.7, and your key keeps working.')),
-        @('2.7', @(
-        'Games page: Shadow Tweaks can now set the graphics inside your games to the lowest, in Fortnite, PUBG, CS2, Apex, GTA V, Minecraft and nearly every Unreal Engine game. This is the biggest FPS gain in the app.'
-        'About 200 more single settings: lighter Edge, Chrome, Firefox and Brave, no AI extras in the browsers, Office and Windows, fewer tasks and downloads.'
-        'Fifty background programs run at low priority instead of thirteen.'
-        'Home shows how many single settings are changed on this PC.'
-        'Your key keeps working.')),
-        @('2.6', @(
-        'Monitor overclock on the Monitor page: higher refresh rates for your main screen. You test each one, and it goes back by itself after 15 seconds.'
-        'BIOS page: a Basic and an Advanced setup list, step by step.'
-        'Mouse and keyboard overclock on the Keyboard and mouse page: polling rate, debounce and DPI.'
-        'Fifteen new tweaks, among them the newest DLSS in every game, Xbox mode, SSD, memory and boot repair, and faster key repeat.'
-        'Network page: shows how old your network driver is and where the newest one is.'
-        'Your key keeps working.')),
-        @('2.5.1', @(
-        'Fixed: versions 2.4 and 2.5 did not open on Windows. If a start ever fails again, a window now tells you why.'
-        'Home shows your PC in 3D. Processor, graphics card, memory, drive and network light up with their real load.'
-        'Home also shows how far each part of your PC is tuned, and the PC check puts what needs a look first.'
-        'The Controller page has a new layout, with battery, connection, update rate and stick drift in one row.'
-        'Fewest processes: one list on the Processes page with every tweak and startup app that can still go. Nothing is deleted.'
-        'Eight new process tweaks, and the startup list also shows apps from the Microsoft Store.'
-        'Your key from 2.4 keeps working.')),
-        @('2.4', @(
-        'The Shadow power plans set every group in Windows'' advanced power settings, not only the best known ones.'
-        'GPU overclock for NVIDIA and AMD in three steps, and the power limit. After a crash it stays off until you turn it on again.'
-        'More for AMD Radeon: undervolt in two steps, no low clocks in games, Smart Access Memory, Fluid Motion Frames, and AMD Software without ads or overlay.'
-        'Overclock guides for your own processor and for controllers on a cable, and new controller and network tweaks.'
-        'Ping spikes: Windows no longer scans for Wi-Fi while you are connected, all your games go first, and a new test shows where the spikes start.'
-        'Low-end, mid-range and high-end desktops each have their own profile, with every Windows effect at best performance.'
-        'SystemResponsiveness is 10 now. The 0 from before could end up as 20 again.'
-        'The processor, graphics card, keyboard, mouse, controller and ping map are redrawn with much more detail.'
-        'Ask AI works with free AI models: Groq, OpenRouter, or a program on your own PC.')),
-        @('2.3', @(
-        'Every tweak now says what it does for you, with a small picture: grey is before, lit is after.'
-        'Turning a tweak on lights up its card once Windows has really kept the change. One that did not go through shakes and turns red.'
-        'While several tweaks are applied, you see each one being worked on, and the ring on Home fills up.'
-        'Cards light up under your mouse and glide in when you open a page.'
-        '"Lite visuals" at the bottom of the menu turns all movement off. While you play, nothing here moves anyway.')),
-        @('2.2', @(
-        'AMD, NVIDIA and Intel driver settings for the lowest delay and the most FPS, set in the driver itself.'
-        'Rebuilt desktop and laptop power plans. The old ones could cost FPS on some processors and laptops.'
-        'One button puts every game on High performance in the Windows graphics settings.'
-        'More network, Wi-Fi, registry and Windows tweaks, and fewer background processes.'
-        'Live pictures of your processor, graphics card, keyboard, mouse, controller and connection.'
-        'Tweaks that did not go through before now work, or say exactly what stopped them.')))) {
-        $nw = New-STCard "New in $($news[0])" '' ([string][char]0xE735)
-        foreach ($l in $news[1]) {
-            $li = New-Object System.Windows.Controls.Grid
-            $li.Margin = '0,8,0,0'
-            [void]$li.Children.Add((New-STIcon ([string][char]0xE73E) 11 'Accent2' '1,3,0,0'))
-            [void]$li.Children.Add((New-STText $l 12.5 'Muted' -Wrap -Margin '24,0,0,0'))
-            $li.Children[0].HorizontalAlignment = 'Left'; $li.Children[0].VerticalAlignment = 'Top'
-            [void]$nw.Child.Children.Add($li)
-        }
-        [void]$sec4.Wrap.Children.Add($nw)
-    }
     return $pg
 }
 function Start-STRescan([switch]$Full) {
@@ -16993,7 +17046,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/4.7";
+    public string Agent = "ShadowTweaks/4.8";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -20083,7 +20136,7 @@ function Initialize-STWindow {
     $x = $Global:STXaml; if ([ShadowFx.Palette]::Theme) { $x = [regex]::Replace($x, '#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6})\b', { param($m) [string][ShadowFx.Fx]::C($m.Value) }) }
     $win = [Windows.Markup.XamlReader]::Parse($x)
     $UI.Win = $win
-    foreach ($n in 'Root', 'Nav', 'Pages', 'Side', 'SideSky', 'SideFoot', 'LiveCard', 'LiteSwitch', 'SpaceSwitch', 'Sky', 'HwCard', 'HwTier', 'HwLine', 'TierChip', 'TierText', 'BtnRestore', 'BtnUndoAll', 'BtnMin', 'BtnMax', 'BtnClose',
+    foreach ($n in 'Root', 'Nav', 'Pages', 'Side', 'SideSky', 'SideFoot', 'LiveCard', 'LiteSwitch', 'SpaceSwitch', 'Sky', 'HwCard', 'HwTier', 'HwLine', 'TierChip', 'TierText', 'BtnLog', 'BtnRestore', 'BtnUndoAll', 'BtnMin', 'BtnMax', 'BtnClose',
                    'Spinner', 'SpinRot', 'BtnColor', 'ColorPop', 'ColorDots', 'StatusText', 'AdminText', 'VersionText', 'Loading', 'LoadHost', 'LoadText',
                    'Modal', 'ModalBox', 'ModalTitle', 'ModalText', 'ModalList', 'ModalScroll', 'ModalOk', 'ModalCancel') { $UI[$n] = $win.FindName($n) }
     $ico = Join-Path $Global:STScriptDir 'shadow.ico'
@@ -20153,6 +20206,7 @@ function Initialize-STWindow {
     $win.Add_PreviewKeyDown({ if ($UI.Modal.Visibility -eq 'Visible' -and $_.Key -eq 'Escape') { Close-STModal $false; $_.Handled = $true } })
     # 6 = Ctrl (2) and Shift (4)
     $win.Add_PreviewKeyDown({ if ($_.Key -eq 'G' -and $UI.Ready -and $UI.Modal.Visibility -ne 'Visible' -and [int][System.Windows.Input.Keyboard]::Modifiers -eq 6) { $_.Handled = $true; try { Open-STGenerator } catch { Show-STError $_ } } })
+    $UI.BtnLog.Add_Click({ try { if ($UI.Ready) { Show-STUpdateLog } } catch { Show-STError $_ } })
     $UI.BtnRestore.Add_Click({ try { Invoke-STRestorePoint } catch { Show-STError $_ } })
     $UI.BtnUndoAll.Add_Click({ try { Invoke-STUndoAll } catch { Show-STError $_ } })
     $win.Dispatcher.Add_UnhandledException({ $_.Handled = $true; Show-STError $_.Exception })
@@ -20268,6 +20322,7 @@ function Complete-STInit($r, $err) {
     Set-STStatus $msg
     Write-STLog "START $($hw.Label) $($hw.Code) admin=$($hw.IsAdmin) on=$($c.On)"
     if ($UI.Snapshot) { Start-STSnapshots; return }
+    if ($r.Run -and $r.Run.Log) { Show-STUpdateLog }
     if ($r.Run -and $r.Run.New -and @(Get-STFixIds | Where-Object { $Global:STFixAsk -notcontains $_ }).Count) { Show-STFix -Update }
     if ($r.Run -and $r.Run.From -and @(Get-STAgainIds).Count) { Show-STAgain ([string]$r.Run.From) }
 }
