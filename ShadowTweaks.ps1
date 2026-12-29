@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 4.6
+    Shadow Tweaks 4.7
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -177,10 +177,12 @@ public static class ShadowPc
 // The way to a server. A sample is one small request on an open connection, timed until the answer starts. So it is always the whole
 // way there and back, also on a route where something in between opens the connection by itself.
 public class ShadowRoute {
-    readonly string host; readonly int port; readonly byte[] ask, buf = new byte[8192]; System.Net.Sockets.Socket s;
+    string host; int port; byte[] ask; readonly byte[] buf = new byte[8192]; System.Net.Sockets.Socket s; System.IO.Stream io; bool single; volatile bool moved;
     System.Net.IPAddress ip; volatile bool run; readonly object gate = new object(); readonly List<double> last = new List<double>(); int count, lost, spikes; double sum;
     public ShadowRoute(string toHost, int toPort) { host = toHost; port = toPort; ask = System.Text.Encoding.ASCII.GetBytes("GET /ping HTTP/1.1\r\nHost: " + host + "\r\nConnection: keep-alive\r\n\r\n"); }
-    void Drop() { if (s != null) { try { s.Close(); } catch { } s = null; } }
+    void Drop() { if (io != null) { try { io.Close(); } catch { } io = null; } if (s != null) { try { s.Close(); } catch { } s = null; } }
+    // Goes on with another server, for example when this one is switched off.
+    public void Move(string toHost, int toPort) { ShadowRoute n = new ShadowRoute(toHost, toPort); lock (gate) { host = n.host; port = n.port; ask = n.ask; last.Clear(); moved = true; } }
     static System.Net.IPAddress Find(string h) { System.Net.IPAddress a = Array.Find(System.Net.Dns.GetHostAddresses(h), delegate(System.Net.IPAddress x) { return x.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork; }); if (a == null) throw new System.IO.IOException("no address"); return a; }
     // Port 0 is a server that answers a normal ping, like the ones Epic Games has for Fortnite.
     static double Pinged(System.Net.IPAddress a, int ms) {
@@ -216,24 +218,58 @@ public class ShadowRoute {
     }
     static System.Net.Sockets.Socket Open(System.Net.IPAddress a, int p, int ms) {
         System.Net.Sockets.Socket c = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
-        try { IAsyncResult r = c.BeginConnect(a, p, null, null); if (!r.AsyncWaitHandle.WaitOne(ms)) throw new TimeoutException(); c.EndConnect(r); c.NoDelay = true; return c; } catch { c.Close(); throw; }
+        // Without BeginConnect: that needs a free thread of the pool, and when the app is busy there can be none for many seconds.
+        try {
+            c.Blocking = false; try { c.Connect(a, p); } catch (System.Net.Sockets.SocketException x) { if (x.SocketErrorCode != System.Net.Sockets.SocketError.WouldBlock && x.SocketErrorCode != System.Net.Sockets.SocketError.InProgress) throw; }
+            List<System.Net.Sockets.Socket> ok = new List<System.Net.Sockets.Socket>(), no = new List<System.Net.Sockets.Socket>(); ok.Add(c); no.Add(c); System.Net.Sockets.Socket.Select(null, ok, no, ms * 1000);
+            if (ok.Count == 0) throw new TimeoutException(); if (!c.Connected) throw new System.IO.IOException("not connected"); c.Blocking = true; c.NoDelay = true; return c;
+        } catch { c.Close(); throw; }
     }
     double Trip() {
-        Stopwatch w = Stopwatch.StartNew(); s.Send(ask); int n = s.Receive(buf); double ms = w.Elapsed.TotalMilliseconds; string t = "";
+        Stopwatch w = Stopwatch.StartNew(); io.Write(ask, 0, ask.Length); int n = io.Read(buf, 0, buf.Length); double ms = w.Elapsed.TotalMilliseconds; string t = "";
         for (;;) {
             if (n <= 0) throw new System.IO.EndOfStreamException(); t += System.Text.Encoding.ASCII.GetString(buf, 0, n); int end = t.IndexOf("\r\n\r\n");
-            if (end >= 0) { System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(t, "Content-Length: *(\\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase); if (t.Length - end - 4 >= (m.Success ? int.Parse(m.Groups[1].Value) : 0)) return ms; }
-            if (t.Length > 65536) throw new System.IO.EndOfStreamException(); n = s.Receive(buf);
+            if (end >= 0 && t.IndexOf("chunked", 0, end, StringComparison.OrdinalIgnoreCase) >= 0) { if (t.EndsWith("\r\n0\r\n\r\n")) return ms; }
+            else if (end >= 0) { System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(t, "Content-Length: *(\\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase); if (t.Length - end - 4 >= (m.Success ? int.Parse(m.Groups[1].Value) : 0)) return ms; }
+            if (t.Length > 65536) throw new System.IO.EndOfStreamException(); n = io.Read(buf, 0, buf.Length);
         }
     }
     // Milliseconds, or -1 when no answer came in time. A server that closed a quiet connection is not a lost sample.
     public double Once() {
+        if (moved) { moved = false; ip = null; single = false; Drop(); }
         if (port == 0) { try { if (ip == null) ip = Find(host); return Pinged(ip, 1500); } catch { return -1; } }
-        for (int go = 0; ; go++) {
-            bool fresh = s == null;
-            try { if (fresh) { s = Open(Find(host), port, 2000); s.ReceiveTimeout = s.SendTimeout = 1500; Trip(); } return Trip(); }
-            catch (Exception x) { Drop(); System.Net.Sockets.SocketException q = x as System.Net.Sockets.SocketException; if (fresh || go > 0 || (q != null && q.SocketErrorCode == System.Net.Sockets.SocketError.TimedOut)) return -1; }
+        // Amazon's ping beacons for game servers: one small UDP packet there and one back, like in a game. After a lost one comes a new socket, so a late answer is not taken for the next one.
+        if (port == Beacon) {
+            try {
+                if (s == null) { s = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp); s.ReceiveTimeout = 1500; s.Connect(Find(host), port); }
+                while (s.Available > 0) s.Receive(buf); Stopwatch w = Stopwatch.StartNew(); s.Send(ask, 4, System.Net.Sockets.SocketFlags.None); s.Receive(buf); return w.Elapsed.TotalMilliseconds;
+            } catch { Drop(); return -1; }
         }
+        for (int go = 0; ; go++) {
+            bool fresh = s == null; double first = -1;
+            try {
+                if (fresh) {
+                    s = Open(Find(host), port, 2000); s.ReceiveTimeout = s.SendTimeout = 1500; io = new System.Net.Sockets.NetworkStream(s);
+                    if (port == 443) { System.Net.Security.SslStream safe = new System.Net.Security.SslStream(io); io = safe; safe.AuthenticateAsClient(host, null, System.Security.Authentication.SslProtocols.Tls12, false); }
+                    first = Trip(); if (single) { Drop(); return first; }
+                }
+                return Trip();
+            } catch (Exception x) {
+                Drop(); System.Net.Sockets.SocketException q = x as System.Net.Sockets.SocketException; if (q == null) q = x.InnerException as System.Net.Sockets.SocketException;
+                bool late = q != null && q.SocketErrorCode == System.Net.Sockets.SocketError.TimedOut;
+                // Some servers, and some networks, close the connection after every answer. Then the first answer on a new one is the sample.
+                if (first >= 0 && !late) { single = true; return first; }
+                if (fresh || go > 0 || late) return -1;
+            }
+        }
+    }
+    public const int Beacon = 7770;
+    // The best server (host|port, the best one first) that answers. All are asked at the same time. -1 when none does.
+    public static int First(string[] servers, int ms) {
+        int[] got = new int[servers.Length]; Stopwatch w = Stopwatch.StartNew();
+        for (int i = 0; i < servers.Length; i++) { int me = i; System.Threading.Thread t = new System.Threading.Thread(delegate() { string[] q = servers[me].Split('|'); ShadowRoute r = new ShadowRoute(q[0], int.Parse(q[1])); double v = r.Once(); if (v < 0) v = r.Once(); r.Drop(); got[me] = v >= 0 ? 1 : 2; }); t.IsBackground = true; t.Start(); }
+        while (w.ElapsedMilliseconds < ms) { int i = 0; while (i < got.Length && System.Threading.Thread.VolatileRead(ref got[i]) == 2) i++; if (i == got.Length) return -1; if (got[i] == 1) return i; System.Threading.Thread.Sleep(20); }
+        return Array.IndexOf(got, 1);
     }
     static double Middle(List<double> v) { if (v.Count == 0) return -1; List<double> o = new List<double>(v); o.Sort(); return o[o.Count / 2]; }
     static double Shake(List<double> v) { double d = 0; for (int i = 1; i < v.Count; i++) d += Math.Abs(v[i] - v[i - 1]); return v.Count > 1 ? d / (v.Count - 1) : 0; }
@@ -246,11 +282,11 @@ public class ShadowRoute {
     // The first server (host|port) that answers is the nearest one. -1 when none does.
     public static int Nearest(string[] servers) {
         int first = -1; object g = new object(); System.Threading.ManualResetEvent done = new System.Threading.ManualResetEvent(false);
-        for (int i = 0; i < servers.Length; i++) { int me = i; System.Threading.Thread t = new System.Threading.Thread(delegate() { try { string[] q = servers[me].Split('|'); int p = int.Parse(q[1]); System.Net.IPAddress a = Find(q[0]); lock (g) System.Threading.Monitor.Wait(g, 3000); if (p != 0) Open(a, p, 3000).Close(); else if (Pinged(a, 3000) < 0) return; lock (g) if (first < 0) first = me; done.Set(); } catch { } }); t.IsBackground = true; t.Start(); }
+        for (int i = 0; i < servers.Length; i++) { int me = i; System.Threading.Thread t = new System.Threading.Thread(delegate() { try { string[] q = servers[me].Split('|'); int p = int.Parse(q[1]); System.Net.IPAddress a = Find(q[0]); lock (g) System.Threading.Monitor.Wait(g, 3000); if (p == Beacon) { if (new ShadowRoute(a.ToString(), p).Once() < 0) return; } else if (p != 0) Open(a, p, 3000).Close(); else if (Pinged(a, 3000) < 0) return; lock (g) if (first < 0) first = me; done.Set(); } catch { } }); t.IsBackground = true; t.Start(); }
         // All start at the same moment, once their names are looked up.
         System.Threading.Thread.Sleep(1200); lock (g) System.Threading.Monitor.PulseAll(g); done.WaitOne(3500); return first;
     }
-    // Live: one sample a second, also while a game is in front. That is about 300 bytes a second.
+    // Live: one sample a second, also while a game is in front. That is about 600 bytes a second.
     public void Start() {
         run = true; System.Threading.Thread t = new System.Threading.Thread(delegate() {
             while (run) {
@@ -841,7 +877,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.6'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.7'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -1309,7 +1345,7 @@ $Global:PwrCores = @{
 # and power budget between processor and graphics chip, so holding the processor at full speed there costs FPS.
 function Get-STCpuTune {
     # Without a graphics card, processor and graphics are one chip with one power budget. Windows' own middle value leaves more of it for the graphics.
-    if ($ST.Hw.IsLaptop -and -not $ST.Hw.HasDgpu) { return @{ Min = 5; Epp = 33; Boost = $null } }
+    if (-not $ST.Hw.HasDgpu) { return @{ Min = 5; Epp = 33; Boost = $null } }
     switch ([string]$ST.Hw.Code) {
         'L1' { return @{ Min = 5; Epp = 25; Boost = $null } }
         'L2' { return @{ Min = 5; Epp = 20; Boost = 2 } }
@@ -2032,7 +2068,7 @@ Add-STTweak @{
     Info = 'Desktop only. Full processor speed, all cores ready, aggressive boost and no power saving on USB, PCI Express, Wi-Fi or drives. New in 2.4: the plan has its own value for every setting in the advanced list, up to 150 of them. Cores wake up at once, stay awake longer, and work is no longer held back on the small cores of newer processors. Where Microsoft does not say which number is best, the plan uses the one from Windows'' own High performance plan instead of a guess; those are marked with a star in the list below. Good to know: the PC no longer sleeps by itself, the Sleep key on a keyboard does nothing (so it cannot interrupt a game), and a desktop slide show is paused. The password after waking up stays on, and the screen still turns off as before. Turning this off switches back to the plan you had before and deletes the Shadow plan.'
     For = 'Desktop'; Rec = @('D')
     Avail = { if ($ST.Hw.X3DDual) { 'AMD recommends the Balanced plan for dual-chiplet X3D processors, so games stay on the V-Cache cores.' } }
-    Ver = 24; Changes = { Get-STPlanText }
+    Ver = 47; Changes = { Get-STPlanText }
     Test = { Test-STShadowPlan 'shadowplan' $Global:ShadowPlan }
     On = { Enable-STShadowPlan -Id 'shadowplan' -Plan $Global:ShadowPlan }
     Off = { Disable-STShadowPlan -Id 'shadowplan' -Plan $Global:ShadowPlan }
@@ -2086,29 +2122,29 @@ Add-STTweak @{
 Add-STTweak @{
     Id = 'boostaggr'; Page = 'CPU'; Group = 'Processor'; Name = 'Aggressive processor boost (plugged in)'
     Desc = 'Lets the processor jump to its boost clock as soon as there is work, instead of easing into it, and lets it use the full boost range (boost policy 100%).'
-    Info = 'Not recommended on laptops without a graphics card: there the processor and the graphics share one power budget, and the graphics need it more in a game.'
-    Rec = @('D', 'L2', 'L3'); RecIf = { -not $ST.Hw.IsLaptop -or $ST.Hw.HasDgpu }
+    Info = 'Not recommended on PCs without a graphics card: there the processor and the graphics share one power budget, and the graphics need it more in a game.'
+    Rec = @('D', 'L2', 'L3'); RecIf = { $ST.Hw.HasDgpu }
     Power = @(@{ Sub = $PwrSub.Cpu; Set = 'be337238-0d82-4146-a960-4f3749d470c7'; AC = 2 }, @{ Sub = $PwrSub.Cpu; Set = '45bcc044-d885-43e2-8605-ee0ec6e96b59'; AC = 100 })
 }
 Add-STTweak @{
     Id = 'epp'; Page = 'CPU'; Group = 'Processor'; Name = 'Favor speed over saving energy (plugged in)'
-    Desc = 'Sets the processor energy preference to 0% on desktops and to 10-25% on laptops, depending on how strong they are, so it ramps up faster. Laptops without a graphics card get 33%. Balanced uses 25-33%.'
+    Desc = 'Sets the processor energy preference to 0% on desktops and to 10-25% on laptops, depending on how strong they are, so it ramps up faster. PCs without a graphics card get 33%. Balanced uses 25-33%.'
     Info = 'Read by modern Intel and AMD processors. Laptops get a milder value so they stay cooler and can hold their boost longer. New in 2.2: also set for the performance cores of processors with two kinds of cores, which keep their own value.'
-    Rec = @('D', 'L2', 'L3')
+    Rec = @('D', 'L2', 'L3'); Ver = 47
     Power = (New-STPwr $PwrSub.Cpu $PwrCores.Epp { (Get-STCpuTune).Epp })
 }
 Add-STTweak @{
     Id = 'minstate'; Page = 'CPU'; Group = 'Processor'; Name = 'Best minimum processor speed (plugged in)'
-    Desc = 'Desktops: 100%, so the processor never drops to a low speed between frames. Laptops: 5-10%, so the processor cools down between bursts and leaves heat and power for the graphics chip.'
+    Desc = 'Desktops: 100%, so the processor never drops to a low speed between frames. Laptops: 5-10%, so the processor cools down between bursts and leaves heat and power for the graphics chip. PCs without a graphics card: 5%, because there the graphics live off the same power.'
     Info = 'Version 2.1 used 30% on laptops, or 100% in its laptop plan, which made them hotter and could lower FPS. New in 2.2: also set for the performance cores of processors with two kinds of cores.'
-    Rec = @('D', 'L3')
+    Rec = @('D', 'L3'); Ver = 47
     Power = (New-STPwr $PwrSub.Cpu $PwrCores.Min { (Get-STCpuTune).Min })
 }
 Add-STTweak @{
     Id = 'coreparking'; Page = 'CPU'; Group = 'Processor'; Name = 'Keep all cores ready (no core parking)'
     Desc = 'Stops Windows from parking processor cores, so new game threads never wait for a core to wake up.'
     Info = 'Not offered on dual-chiplet X3D processors, where AMD parks cores on purpose. Not recommended on Intel processors with E-cores, where Windows already manages this well.'
-    Rec = @('D', 'L3'); RecIf = { -not $ST.Hw.Hybrid -and (-not $ST.Hw.IsLaptop -or $ST.Hw.HasDgpu) }
+    Rec = @('D', 'L3'); RecIf = { -not $ST.Hw.Hybrid -and $ST.Hw.HasDgpu }
     Avail = { if ($ST.Hw.X3DDual) { 'Dual-chiplet X3D processor: AMD''s driver needs core parking to keep games on the V-Cache cores.' } }
     Power = (New-STPwr $PwrSub.Cpu $PwrCores.Park 100)
 }
@@ -2132,7 +2168,7 @@ Add-STTweak @{
     Id = 'pwrlatency'; Page = 'CPU'; Group = 'Power plan'; Name = 'Full speed for input and audio work (plugged in)'
     Desc = 'Windows marks some work as latency sensitive, such as mouse and keyboard input and game audio. This runs that work at 100% processor speed with every core awake.'
     Info = 'Documented power settings (latency sensitivity hint). Windows'' own plans use 99% speed and keep half of the cores awake. The Shadow plans already include this.'
-    Rec = @('D', 'L2', 'L3'); RecIf = { -not $ST.Hw.IsLaptop -or $ST.Hw.HasDgpu }
+    Rec = @('D', 'L2', 'L3'); RecIf = { $ST.Hw.HasDgpu }
     Avail = { if ($ST.Hw.X3DDual) { 'Dual-chiplet X3D processor: AMD''s driver decides which cores stay awake.' } }
     Power = ((New-STPwr $PwrSub.Cpu @('619b7505-003b-4e82-b7a6-4dd29c300971', '619b7505-003b-4e82-b7a6-4dd29c300972', '619b7505-003b-4e82-b7a6-4dd29c300973') 100) +
         (New-STPwr $PwrSub.Cpu @('616cdaa5-695e-4545-97ad-97dc2d1bdd88', '616cdaa5-695e-4545-97ad-97dc2d1bdd89') 100))
@@ -2246,7 +2282,7 @@ Add-STTweak @{
     Id = 'timerres'; Page = 'CPU'; Group = 'Timers'; Name = 'Global timer resolution'
     Desc = 'Lets a timer-resolution request from one app, such as a game or frame limiter, apply to the whole system again.'
     Info = 'Windows 11 reads GlobalTimerResolutionRequests. Helps frame limiters and games that rely on precise sleeps. Uses slightly more power.'
-    Ev = 'Community'; Win11 = $true; Note = 'Restart'; Rec = @('D', 'L3')
+    Ev = 'Community'; Win11 = $true; Note = 'Restart'
     Reg = @((New-STReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel' 'GlobalTimerResolutionRequests' 1 $null))
 }
 Add-STTweak @{
@@ -2382,14 +2418,14 @@ Add-STTweak @{
     Id = 'throttle'; Page = 'Network'; Group = 'Latency'; Name = 'No network throttling during games and media'
     Desc = 'Stops Windows from limiting network packet processing while multimedia apps run.'
     Info = 'Microsoft documents NetworkThrottlingIndex for the Multimedia Class Scheduler. The default (10) caps other traffic while audio or video plays.'
-    Rec = @('All')
+    Rec = @('All'); RecIf = { $ST.Hw.Threads -ge 8 }
     Reg = @((New-STReg $MM 'NetworkThrottlingIndex' 0xFFFFFFFF 10))
 }
 Add-STTweak @{
     Id = 'nagle'; Page = 'Network'; Group = 'Latency'; Name = 'Answer every packet at once'
     Desc = 'Turns off delayed acknowledgments and Nagle batching on every network interface, so small game packets are not held back.'
     Info = 'TcpAckFrequency is documented by Microsoft. Most games already turn off Nagle themselves; this helps older games and launchers that use TCP.'
-    Note = 'Restart'; Rec = @('D', 'L2', 'L3')
+    Note = 'Restart'
     Reg = @(
         (New-STReg $TcpIf 'TcpAckFrequency' 1 $null),
         (New-STReg $TcpIf 'TCPNoDelay' 1 $null),
@@ -2597,9 +2633,9 @@ Add-STTweak @{
 }
 Add-STTweak @{
     Id = 'bgapps'; Page = 'FPS'; Group = 'Background apps'; Name = 'Stop Store apps running in the background'
-    Desc = 'Microsoft Store apps can no longer run while you are not using them. Frees memory and processor time on low-end PCs.'
+    Desc = 'Microsoft Store apps can no longer run while you are not using them. Fewer processes, and more memory and processor time for your game.'
     Info = 'Store apps such as WhatsApp, Phone Link or the Store version of Spotify may not notify you while closed.'
-    Risk = 'Medium'; Rec = @('L1', 'D1')
+    Risk = 'Medium'; Rec = @('All')
     Reg = @(
         (New-STReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' 'GlobalUserDisabled' 1 $null),
         (New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy' 'LetAppsRunInBackground' 2 $null))
@@ -2642,7 +2678,7 @@ Add-STTweak @{
 Add-STTweak @{
     Id = 'copilot'; Page = 'FPS'; Group = 'Background apps'; Name = 'Turn off Copilot in Windows'
     Desc = 'Turns off the built-in Copilot pane and hides its taskbar button. The separate Copilot app is not removed.'
-    Win11 = $true; Note = 'Sign out'; Rec = @('L1', 'D1')
+    Win11 = $true; Note = 'Sign out'; Rec = @('All')
     Reg = @(
         (New-STReg 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1 $null),
         (New-STReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'ShowCopilotButton' 0 $null))
@@ -2918,7 +2954,7 @@ $Global:STPlanSettings = @(
     @{ S = 'Cpu'; G = @('893dee8e-2bef-41e0-89c6-b55d0929964c', '893dee8e-2bef-41e0-89c6-b55d0929964d', '893dee8e-2bef-41e0-89c6-b55d0929964e'); N = 'Minimum processor state'; D = { $c = (Get-STCpuTune).Min; @($c, $c) }; L = { @((Get-STCpuTune).Min, 5) }; U = '%' }
     @{ S = 'Cpu'; G = @('bc5038f7-23e0-4960-96da-33abaf5935ec', 'bc5038f7-23e0-4960-96da-33abaf5935ed', 'bc5038f7-23e0-4960-96da-33abaf5935ee'); N = 'Maximum processor state'; D = @(100, 100); L = @(100, 100); U = '%' }
     @{ S = 'Cpu'; G = @('75b0ae3f-bce0-45a7-8c89-c9611c25e100', '75b0ae3f-bce0-45a7-8c89-c9611c25e101', '75b0ae3f-bce0-45a7-8c89-c9611c25e102'); N = 'Maximum processor frequency'; D = @(0, 0); L = @(0, $null); U = 'MHz' }
-    @{ S = 'Cpu'; G = @('be337238-0d82-4146-a960-4f3749d470c7'); N = 'Processor performance boost mode'; D = @(2, 2); L = { @((Get-STCpuTune).Boost, $null) }; E = @('Disabled', 'Enabled', 'Aggressive', 'Efficient enabled', 'Efficient aggressive', 'Aggressive at guaranteed', 'Efficient aggressive at guaranteed') }
+    @{ S = 'Cpu'; G = @('be337238-0d82-4146-a960-4f3749d470c7'); N = 'Processor performance boost mode'; D = { if ($ST.Hw.HasDgpu) { @(2, 2) } else { @(1, 1) } }; L = { @((Get-STCpuTune).Boost, $null) }; E = @('Disabled', 'Enabled', 'Aggressive', 'Efficient enabled', 'Efficient aggressive', 'Aggressive at guaranteed', 'Efficient aggressive at guaranteed') }
     @{ S = 'Cpu'; G = @('45bcc044-d885-43e2-8605-ee0ec6e96b59'); N = 'Processor performance boost policy'; D = @(100, 100); L = @(100, $null); U = '%' }
     @{ S = 'Cpu'; G = @('36687f9e-e3a5-4dbf-b1dc-15eb381c6863', '36687f9e-e3a5-4dbf-b1dc-15eb381c6864', '36687f9e-e3a5-4dbf-b1dc-15eb381c6865'); N = 'Energy performance preference (0 = fastest)'; D = { $c = (Get-STCpuTune).Epp; @($c, $c) }; L = { @((Get-STCpuTune).Epp, 40) }; U = '%' }
     @{ S = 'Cpu'; G = @('8baa4a8a-14c6-4451-8e8b-14bdbd197537'); N = 'Processor performance autonomous mode'; D = @(1, 1); L = @(1, $null); E = @('Disabled', 'Enabled') }
@@ -2948,7 +2984,7 @@ $Global:STPlanSettings = @(
     @{ S = 'Cpu'; G = @('9943e905-9a30-4ec1-9b99-44dd3b76f7a2'); N = 'Processor idle state maximum'; D = @(0, 0); L = @(0, $null); U = 'max' }
     @{ S = 'Cpu'; G = @('c4581c31-89ab-4597-8e2b-9c9cab440e6b'); N = 'Processor idle time check'; D = @('ms', 'ms'); L = @('ms', $null); U = 'us' }
     # Processor: core parking. Processors with two kinds of cores keep Windows' own numbers for how many cores stay awake.
-    @{ S = 'Cpu'; G = @('0cc5b647-c1df-4637-891a-dec35c318583', '0cc5b647-c1df-4637-891a-dec35c318584'); N = 'Core parking minimum cores'; D = { if ($ST.Hw.Hybrid) { @('ms', 'ms') } else { @(100, 100) } }; U = '%' }
+    @{ S = 'Cpu'; G = @('0cc5b647-c1df-4637-891a-dec35c318583', '0cc5b647-c1df-4637-891a-dec35c318584'); N = 'Core parking minimum cores'; D = { if ($ST.Hw.Hybrid -or -not $ST.Hw.HasDgpu) { @('ms', 'ms') } else { @(100, 100) } }; U = '%' }
     @{ S = 'Cpu'; G = @('ea062031-0e34-4ff1-9b6d-eb1059334028', 'ea062031-0e34-4ff1-9b6d-eb1059334029'); N = 'Core parking maximum cores'; D = @(100, 100); L = @(100, $null); U = '%' }
     @{ S = 'Cpu'; G = @('2ddd5a84-5a71-437e-912a-db0b8c788732'); N = 'Core parking increase time'; D = @(1, 1); L = @(1, $null); U = 'iv' }
     @{ S = 'Cpu'; G = @('dfd10d17-d5eb-45dd-877a-9a34ddd15c82'); N = 'Core parking decrease time'; D = @(100, 100); L = @('ms', $null); U = 'iv' }
@@ -3892,8 +3928,8 @@ Add-STTweak @{
 Add-STTweak @{
     Id = 'amdafmfoff'; Page = 'GPU'; Group = 'AMD Software settings'; Name = 'AMD Fluid Motion Frames: Off'
     Desc = 'Stops the driver from drawing extra frames between the real ones. It has to hold a real frame back to do that, so your aim reaches the screen later.'
-    Info = 'AMD''s one-click HYPR-RX profile turns Fluid Motion Frames on, so it can be on without you knowing. Your FPS counter shows a lower number afterwards, but the real frames stay the same.'
-    Ev = 'Measured'; Rec = @('All'); AdlxKey = 'afmf'; AdlxOn = 0; AdlxOff = 1; Not = @('amdafmf')
+    Info = 'AMD''s one-click HYPR-RX profile turns Fluid Motion Frames on, so it can be on without you knowing.'
+    Ev = 'Measured'; AdlxKey = 'afmf'; AdlxOn = 0; AdlxOff = 1; Not = @('amdafmf')
     Changes = ($AdlxWhere + 'AMD Fluid Motion Frames = Off')
     Avail = $AdlxAvail; Test = $AdlxTest; On = $AdlxOn; Off = $AdlxOff
 }
@@ -4568,7 +4604,7 @@ Add-STTweak @{
     Id = 'nvpstate'; Page = 'GPU'; Group = 'NVIDIA Control Panel settings'; Name = 'NVIDIA power: Prefer maximum performance'
     Desc = 'Keeps the graphics card at full clocks while a 3D app runs, instead of lowering them between busy moments, which can cause uneven frame times.'
     Info = 'Uses more power and heat in light 3D apps. Game profiles that set their own value still win.'
-    Rec = @('D', 'L3'); NvId = '1057EB71'; NvOn = 1
+    Rec = @('D'); RecIf = { -not $ST.Hw.IsLaptop }; NvId = '1057EB71'; NvOn = 1
     Changes = ($NvWhere + 'Power management mode = Prefer maximum performance (driver setting 0x1057EB71 = 1)')
     Avail = $NvAvail; Test = $NvTest; On = $NvOn; Off = $NvOff
 }
@@ -4737,7 +4773,7 @@ Add-STTweak @{
     Id = 'flowctl'; Page = 'Network'; Group = 'Ethernet adapter'; Name = 'Turn off Ethernet flow control'
     Desc = 'Stops the adapter from sending and obeying pause frames, which can hold packets back for a moment when the link is busy.'
     Info = 'Home networks almost never need flow control.'
-    Ev = 'Community'; Note = 'Reconnects'; Rec = @('D')
+    Ev = 'Community'; Note = 'Reconnects'
     Net = @(@{ Kw = '*FlowControl'; V = '0'; Media = 'Ethernet' })
 }
 Add-STTweak @{
@@ -5821,8 +5857,36 @@ Add-STTweak @{
     Id = 'lockscreen'; Page = 'Processes'; Group = 'Windows extras'; Name = 'Skip the lock screen'
     Desc = 'Goes straight to the sign-in screen, so the lock screen app does not stay in memory.'
     Info = 'Your password, PIN, fingerprint or face is still needed to get in.'
-    Ev = 'Community'
+    Ev = 'Community'; Rec = @('All')
     Reg = @((New-STReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' 'NoLockScreen' 1 $null))
+}
+Add-STTweak @{
+    Id = 'svcnahimic'; Page = 'Processes'; Group = 'Services'; Name = 'Turn off Nahimic sound effects'
+    Desc = 'Turns off the Nahimic service that MSI, ASRock and other makers install with the sound driver. It is known for stutter and high processor use in games.'
+    Info = 'Your sound keeps working, only the Nahimic effects (surround, bass, louder steps) are gone.'
+    Ev = 'Community'; Risk = 'Medium'; Note = 'Restart'
+    Svc = @(@{ Name = 'NahimicService'; Start = 'Disabled'; Off = 'Automatic' })
+}
+Add-STTweak @{
+    Id = 'svchphelpers'; Page = 'Processes'; Group = 'Services'; Name = 'HP helper services on demand'
+    Desc = 'Four HP services (App Helper, Diagnostics, Network and System Info) no longer start with the PC.'
+    Info = 'HP Support Assistant and OMEN Gaming Hub use them. If one of those shows an error, turn this off again.'
+    Ev = 'Community'; Risk = 'Medium'
+    Svc = @(@{ Name = 'HPAppHelperCap'; Start = 'Manual'; Off = 'Automatic' }, @{ Name = 'HPDiagsCap'; Start = 'Manual'; Off = 'Automatic' }, @{ Name = 'HPNetworkCap'; Start = 'Manual'; Off = 'Automatic' }, @{ Name = 'HPSysInfoCap'; Start = 'Manual'; Off = 'Automatic' })
+}
+Add-STTweak @{
+    Id = 'svcapple'; Page = 'Processes'; Group = 'Services'; Name = 'Apple services on demand'
+    Desc = 'The two services that iTunes and iCloud install (Apple Mobile Device and Bonjour) no longer start with the PC.'
+    Info = 'Leave this off if you connect an iPhone or iPad to this PC with a cable, or print over AirPrint.'
+    Ev = 'Community'
+    Svc = @(@{ Name = 'Apple Mobile Device Service'; Start = 'Manual'; Off = 'Automatic' }, @{ Name = 'Bonjour Service'; Start = 'Manual'; Off = 'Automatic' })
+}
+Add-STTweak @{
+    Id = 'svcnvapp'; Page = 'Processes'; Also = @('GPU'); Group = 'Services'; Name = 'NVIDIA app service on demand'
+    Desc = 'The service behind the NVIDIA app and its overlay no longer starts with the PC. The graphics driver uses another one, so games run as before.'
+    Info = 'Leave this off if you record or stream with NVIDIA, use the overlay, or let the NVIDIA app update your driver.'
+    Ev = 'Community'; Risk = 'Medium'; Note = 'Restart'
+    Svc = @(@{ Name = 'NvContainerLocalSystem'; Start = 'Manual'; Off = 'Automatic' })
 }
 Add-STTweak @{
     Id = 'svcvendor'; Page = 'Processes'; Group = 'Services'; Name = 'Turn off data collection from PC makers and Intel'
@@ -7546,7 +7610,7 @@ $Global:STRegions = [ordered]@{
     'US South (Dallas, Texas)' = 'dallas'
     'US East (Virginia)' = 'us-east-1'; 'US East (Ohio)' = 'us-east-2'; 'US West (California)' = 'us-west-1'; 'US West (Oregon)' = 'us-west-2'
     'Canada' = 'ca-central-1'; 'Brazil' = 'sa-east-1'; 'Europe (Ireland)' = 'eu-west-1'; 'Europe (London)' = 'eu-west-2'
-    'Europe (Frankfurt)' = 'eu-central-1'; 'Europe (Stockholm)' = 'eu-north-1'; 'Middle East (Bahrain)' = 'me-south-1'
+    'Europe (Frankfurt)' = 'eu-central-1'; 'Europe (Stockholm)' = 'eu-north-1'; 'Middle East (UAE)' = 'me-central-1'
     'Asia (Mumbai)' = 'ap-south-1'; 'Asia (Singapore)' = 'ap-southeast-1'; 'Asia (Tokyo)' = 'ap-northeast-1'; 'Australia (Sydney)' = 'ap-southeast-2'
 }
 function Get-STStats($Times, [int]$Count) {
@@ -7600,14 +7664,38 @@ function Test-STPing {
 #  Shadow Booster: the normal route of the internet provider against the route through Cloudflare's network (WARP, free) and the one through a server
 #  in Dallas that the user rents. Measures all to the server region, keeps the fastest while you play, and puts everything back afterwards.
 # ---------------------------------------------------------------------------
-$Global:STBoostHost = 'dynamodb.{0}.amazonaws.com'; $Global:STBoostPort = 80
 # The addresses Epic Games names for testing the ping to Fortnite ("Fortnite latency and ping troubleshooting"). They answer a normal ping: port 0.
 $Global:STFortnite = [ordered]@{ 'NA-East' = 'nae'; 'NA-Central (Texas)' = 'nac'; 'NA-West' = 'naw'; 'Europe' = 'eu'; 'Brazil' = 'br'; 'Oceania' = 'oce'; 'Asia' = 'asia'; 'Middle East' = 'me' }
-# F:nae is a Fortnite server, dallas the test server of Akamai (Linode) in Dallas, us-east-1 an Amazon region. Amazon has no region in Texas.
-function Get-STServer([string]$Code) {
-    if ($Code -like 'F:*') { return @{ Host = "ping-$($Code.Substring(2)).ds.on.epicgames.com"; Port = 0 } }
-    if ($Code -eq 'dallas') { return @{ Host = 'speedtest.dallas.linode.com'; Port = 0 } }
-    return @{ Host = $Global:STBoostHost -f $Code; Port = $Global:STBoostPort }
+# Where else to measure when Epic's own address does not answer a ping: servers in the same area.
+$Global:STSame = @{ 'F:nae' = 'us-east-1'; 'F:nac' = 'dallas'; 'F:naw' = 'us-west-1'; 'F:eu' = 'eu-central-1'; 'F:br' = 'sa-east-1'; 'F:oce' = 'ap-southeast-2'; 'F:asia' = 'ap-northeast-1'; 'F:me' = 'me-central-1' }
+# F:nae is a Fortnite server, dallas a place in Texas (Akamai, Amazon and Google have servers there), us-east-1 an Amazon region.
+# Every place has test servers of several kinds as host|port, the best one first, because a network can close one kind: port 0 is a normal ping, 7770 the UDP ping
+# beacon Amazon runs for game servers, 443 and 80 a small web request.
+function Get-STServers([string]$Code) {
+    if ($Code -like 'F:*') { return @("ping-$($Code.Substring(2)).ds.on.epicgames.com|0") + @(Get-STServers $Global:STSame[$Code] | Where-Object { $_ -notlike '*|0' }) }
+    if ($Code -eq 'dallas') { return 'speedtest.dallas.linode.com|0', 'gamelift-ping-dfw.us-east-1.api.aws|7770', 'speedtest.dallas.linode.com|443', 'storage.us-south1.rep.googleapis.com|443', 'speedtest.dallas.linode.com|80' }
+    return "dynamodb.$Code.amazonaws.com|443", "gamelift-ping.$Code.api.aws|7770", "ec2.$Code.amazonaws.com|443", "s3.$Code.amazonaws.com|443", "dynamodb.$Code.amazonaws.com|80"
+}
+function Get-STServer([string]$Code) { $h, $p = @(Get-STServers $Code)[0].Split('|'); return @{ Host = $h; Port = [int]$p } }
+# A server of this place that answers now.
+function Find-STServer([string]$Code, [int]$Tries = 1) {
+    $all = [string[]]@(Get-STServers $Code)
+    for ($i = 0; $i -lt $Tries; $i++) {
+        if ($i) { Start-Sleep -Seconds 2 }
+        $n = [ShadowRoute]::First($all, 4000); if ($n -ge 0) { $h, $p = $all[$n].Split('|'); if ($n) { Write-STLog "boost: $Code answers at $($all[$n])" }; return @{ Host = $h; Port = [int]$p } }
+    }
+}
+function Get-STPlace([string]$Code) {
+    if ($Code -like 'F:?*') { return 'Fortnite ' + @($Global:STFortnite.Keys | Where-Object { "F:$($Global:STFortnite[$_])" -eq $Code })[0] }
+    return [string]@($Global:STRegions.Keys | Where-Object { $Global:STRegions[$_] -eq $Code })[0]
+}
+# The other places, the nearest one first.
+function Get-STNear([string]$Code) { $a = Get-STSpot $Code; return @($Global:STRegions.Values | Where-Object { $_ -ne $Code -and $_ -ne $Global:STSame[$Code] } | Sort-Object { Get-STKm $a (Get-STSpot $_) } | Select-Object -First 4) }
+# Why nothing answers at all. Nothing comes back when the internet works.
+function Get-STNetTrouble {
+    if (-not [Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) { return 'This PC is not connected to a network. Check the cable or the Wi-Fi.' }
+    if ([ShadowRoute]::First([string[]]@('1.1.1.1|0', '8.8.8.8|0', '1.1.1.1|443', '1.1.1.1|80'), 4000) -lt 0) { return 'There is no internet right now. Restart your router, and check that no firewall blocks Shadow Tweaks.' }
+    try { [void][Net.Dns]::GetHostAddresses('www.microsoft.com') } catch { return 'Your internet works, but your DNS server does not answer, so no server is found. Pick another DNS server on the Network page.' }
 }
 function Get-STStops([string]$To) { return [ShadowRoute]::Stops($To, 22) }
 function Get-STStopNames([string[]]$Ip) { return [ShadowRoute]::Names($Ip, 2500) }
@@ -7634,7 +7722,7 @@ function Get-STKm($A, $B) {
     return 12742 * [Math]::Asin([Math]::Min(1.0, [Math]::Sqrt($h)))
 }
 # Where the servers are. Epic Games only names the city for NA-Central; the other Fortnite places are the nearest big one of that region.
-$Global:STWhere = @{ 'dallas' = '32.8|-96.8'; 'us-east-1' = '38.9|-77.4'; 'us-east-2' = '40.0|-83.0'; 'us-west-1' = '37.4|-121.9'; 'us-west-2' = '45.8|-119.7'; 'ca-central-1' = '45.5|-73.6'; 'sa-east-1' = '-23.5|-46.6'; 'eu-west-1' = '53.3|-6.3'; 'eu-west-2' = '51.5|-0.1'; 'eu-central-1' = '50.1|8.7'; 'eu-north-1' = '59.3|18.1'; 'me-south-1' = '26.0|50.5'; 'ap-south-1' = '19.1|72.9'; 'ap-southeast-1' = '1.4|103.8'; 'ap-northeast-1' = '35.7|139.7'; 'ap-southeast-2' = '-33.9|151.2'
+$Global:STWhere = @{ 'dallas' = '32.8|-96.8'; 'us-east-1' = '38.9|-77.4'; 'us-east-2' = '40.0|-83.0'; 'us-west-1' = '37.4|-121.9'; 'us-west-2' = '45.8|-119.7'; 'ca-central-1' = '45.5|-73.6'; 'sa-east-1' = '-23.5|-46.6'; 'eu-west-1' = '53.3|-6.3'; 'eu-west-2' = '51.5|-0.1'; 'eu-central-1' = '50.1|8.7'; 'eu-north-1' = '59.3|18.1'; 'me-central-1' = '25.2|55.3'; 'ap-south-1' = '19.1|72.9'; 'ap-southeast-1' = '1.4|103.8'; 'ap-northeast-1' = '35.7|139.7'; 'ap-southeast-2' = '-33.9|151.2'
     'F:nae' = '38.9|-77.4'; 'F:nac' = '32.8|-96.8'; 'F:naw' = '37.4|-121.9'; 'F:eu' = '50.1|8.7'; 'F:br' = '-23.5|-46.6'; 'F:oce' = '-33.9|151.2'; 'F:asia' = '35.7|139.7'; 'F:me' = '26.0|50.5' }
 function Get-STSpot([string]$Code) { $la, $lo = ([string]$Global:STWhere[$Code]).Split('|'); if ($la) { return @{ Lat = [double]::Parse($la, [Globalization.CultureInfo]::InvariantCulture); Lon = [double]::Parse($lo, [Globalization.CultureInfo]::InvariantCulture) } } }
 # The cities on the way, in order. Light needs 1 ms there and back for 100 km, so a stop that answers faster than that cannot be where its name says.
@@ -7703,14 +7791,28 @@ function Invoke-STTool([string]$Exe, [string]$What, [string]$In = '', [string]$L
         return "$($o.Result) $($x.Result)".Trim()
     } finally { $p.Dispose() }
 }
-# It asks to accept its terms when that was never done. That is up to the user, so no answer is sent.
-function Invoke-STWarp([string]$What) { return (Invoke-STTool (Get-STWarpExe) $What '' 'Cloudflare WARP does not answer. Open it once from the Start menu, accept its terms, and boost again.') }
+# It asks to accept its terms when that was never done. That is up to the user: only after the button in the app that says so are they accepted here.
+$Global:STWarpTerms = $false
+function Invoke-STWarp([string]$What) { return (Invoke-STTool (Get-STWarpExe) "$(if ($Global:STWarpTerms) { '--accept-tos ' })$What" '' 'Cloudflare WARP does not answer. Restart your PC and boost again.') }
 function Test-STWarpOn { return ((Invoke-STWarp 'status') -match ':\s*Connected\b') }
 function Set-STWarp([bool]$On) {
-    if ($On -and (Invoke-STWarp 'status') -match 'Registration Missing') { [void](Invoke-STWarp 'registration new') }
-    $say = Invoke-STWarp $(if ($On) { 'connect' } else { 'disconnect' })
-    for ($i = 0; $i -lt 40; $i++) { if ((Test-STWarpOn) -eq $On) { Start-Sleep -Milliseconds 1500; return }; Start-Sleep -Milliseconds 500 }
-    throw "Cloudflare WARP did not $(if ($On) { 'connect' } else { 'disconnect' }). Open it once from the Start menu, accept its terms, and boost again. It said: $say"
+    if ($On) {
+        # Its service can be stopped, by hand or by a program that lowers the process count.
+        $s = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+        if ($s -and [string]$s.Status -ne 'Running') { if ([string]$s.StartType -eq 'Disabled') { Set-Service -Name 'CloudflareWARP' -StartupType Manual -ErrorAction Stop }; Start-Service -Name 'CloudflareWARP' -ErrorAction Stop; Start-Sleep -Seconds 2 }
+        if ((Invoke-STWarp 'status') -match 'Registration Missing') { [void](Invoke-STWarp 'registration new') }
+    }
+    for ($go = 0; $go -lt 2; $go++) {
+        $say = Invoke-STWarp $(if ($On) { 'connect' } else { 'disconnect' })
+        if ($say -match 'terms of service|accept-tos') { throw 'Cloudflare WARP wants you to accept its terms first.' }
+        for ($i = 0; $i -lt 30; $i++) { if ((Test-STWarpOn) -eq $On) { Start-Sleep -Milliseconds 1500; return }; Start-Sleep -Milliseconds 500 }
+        if (-not $On) { break }
+        # WireGuard needs UDP ports that some networks close. MASQUE, the default of Cloudflare, also gets through on TCP 443. It stays on, so the next time is quick.
+        if (-not $go -and (Invoke-STWarp 'settings') -match 'WireGuard') { [void](Invoke-STWarp 'tunnel protocol set MASQUE'); Write-STLog 'boost: Cloudflare did not connect with WireGuard, now it uses MASQUE' }
+        # Not left half connected: then this PC could be without internet.
+        [void](Invoke-STWarp 'disconnect')
+    }
+    throw "Cloudflare WARP did not $(if ($On) { 'connect' } else { 'disconnect' }). It said: $say"
 }
 # Where traffic enters Cloudflare's network, as an airport code: colo=DFW
 function Get-STWarpCity {
@@ -7862,34 +7964,49 @@ function Get-STPingChecks($F, $R, [bool]$Cable) {
     return $o.ToArray()
 }
 function Measure-STRoute([string]$To, [int]$Port) { $m = [ShadowRoute]::Measure($To, $Port, 20, 120); return @{ Ping = $m[0]; Jitter = $m[1]; Loss = $m[2]; Low = $m[3]; Cost = $m[0] + 2 * $m[1] + 10 * $m[2] } }
-function Start-STBoost([string]$Region, [string]$Code = '') {
-    Stop-STBoost
+function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $false) {
+    Stop-STBoost; $Global:STWarpTerms = $Terms
     $warp = [bool](Get-STWarpExe); $was = $false; $own = $null
     if ($Code -and (Get-STWgExe)) { $own = ConvertFrom-STDallasCode $Code }
     if ($warp) { try { $was = Test-STWarpOn } catch { } }
     # Written down first, so a crash or a power cut in between is put right at the next start.
-    $ST.Store.boost = @{ was = $was; warp = $warp; dallas = [bool]$own; bits = @() }; Save-STStore
+    $ST.Store.boost = @{ was = $was; warp = $warp; dallas = [bool]$own; bits = @(); terms = $Terms }; Save-STStore
     try {
         if ($was) { Set-STWarp $false }
         $fort = $Region -like 'F:*'
         if ($Region -in '', 'F:') {
             Set-STProgress 'Looking for the nearest servers...'
             $all = @($Global:STRegions.Values); if ($fort) { $all = @($Global:STFortnite.Values | ForEach-Object { "F:$_" }) }
-            $ask = [string[]]@($all | ForEach-Object { $s = Get-STServer $_; "$($s.Host)|$($s.Port)" })
-            # A tweak that was turned on a moment ago can make the adapter reconnect.
-            for ($i = 0; $i -lt 3; $i++) { $n = [ShadowRoute]::Nearest($ask); if ($n -ge 0) { break }; Start-Sleep -Seconds 2 }
-            if ($n -lt 0) { throw 'No server answered. Check your internet connection and your firewall.' }
+            # A tweak that was turned on a moment ago can make the adapter reconnect. Every try asks another kind of server.
+            for ($i = 0; $i -lt 3; $i++) { if ($i) { Start-Sleep -Seconds 2 }; $n = [ShadowRoute]::Nearest([string[]]@($all | ForEach-Object { @(Get-STServers $_)[$i] })); if ($n -ge 0) { break } }
+            if ($n -lt 0) { throw $(if ($x = Get-STNetTrouble) { $x } else { 'No server answered. Check that no firewall blocks Shadow Tweaks.' }) }
             $Region = $all[$n]
         }
         Set-STProgress 'Checking 10 things that raise your ping...'
         $facts = Get-STPingFacts
-        $s = Get-STServer $Region; $to = $s.Host; $port = $s.Port
+        Set-STProgress "Connecting to $(Get-STPlace $Region)..."
+        $list = @(@('Warp', 'Cloudflare', $warp), @('Dallas', 'Dallas server', [bool]$own)); $asked = ''
+        $s = Find-STServer $Region 3
+        if (-not $s) {
+            $x = Get-STNetTrouble; if ($x) { throw $x }
+            # The internet works, but this place is closed on the normal route. Maybe another route gets there.
+            foreach ($k in $list) {
+                if ($s -or -not $k[2]) { continue }
+                try { Set-STProgress "No answer. Trying the $($k[1]) route..."; Set-STRouteOn $k[0] $true $own; $s = Find-STServer $Region 2 } catch { Write-STLog "boost: $(Get-STWhy $_)" }
+                try { Set-STRouteOn $k[0] $false } catch { Write-STLog "boost: $(Get-STWhy $_)" }
+            }
+        }
+        if (-not $s) {
+            # The place itself is down. The nearest one that answers is on almost the same way.
+            foreach ($c in Get-STNear $Region) { Set-STProgress "No answer. Trying $(Get-STPlace $c)..."; $s = Find-STServer $c; if ($s) { $asked = Get-STPlace $Region; $Region = $c; break } }
+        }
+        if (-not $s) { throw 'No server answered. Check that no firewall blocks Shadow Tweaks.' }
+        $to = $s.Host; $port = $s.Port
         Set-STProgress 'Measuring your normal route...'
-        $place = [string]@($Global:STRegions.Keys | Where-Object { $Global:STRegions[$_] -eq $Region })[0]
-        if ($fort) { $place = 'Fortnite ' + @($Global:STFortnite.Keys | Where-Object { "F:$($Global:STFortnite[$_])" -eq $Region })[0] }
-        $r = @{ Region = $Region; Place = $place; Fortnite = $fort; To = $to; Port = $port; Normal = $null; Warp = $null; Dallas = $null; Use = 'Normal'; Why = @{}; Paused = 0; Parts = $null; Advice = @(); Way = @(); Stops = 0; Detour = $null; Entry = $null; Hop = -1.0; Checks = @() }
+        $place = Get-STPlace $Region
+        $r = @{ Region = $Region; Place = $place; Fortnite = $fort; To = $to; Port = $port; Normal = $null; Warp = $null; Dallas = $null; Use = 'Normal'; Why = @{}; Paused = 0; Parts = $null; Advice = @(); Way = @(); Stops = 0; Detour = $null; Entry = $null; Hop = -1.0; Checks = @(); Asked = $asked; Terms = $false }
         $stops = @()
-        for ($i = 0; $i -lt 3; $i++) { $r.Normal = Measure-STRoute $to $port; if ($r.Normal.Ping -ge 0) { break }; Start-Sleep -Seconds 2 }
+        for ($i = 0; $i -lt 3; $i++) { $r.Normal = Measure-STRoute $to $port; if ($r.Normal.Ping -ge 0) { break }; Start-Sleep -Seconds 1 }
         if ($r.Normal.Ping -ge 0) {
             try {
                 Set-STProgress 'Following the way to the server...'
@@ -7899,7 +8016,7 @@ function Start-STBoost([string]$Region, [string]$Code = '') {
         }
         # Every other route is switched on, measured and switched off again; the best one comes back at the end.
         $on = ''; $best = $r.Normal
-        foreach ($k in @(@('Warp', 'Cloudflare', $warp), @('Dallas', 'Dallas server', [bool]$own))) {
+        foreach ($k in $list) {
             if (-not $k[2]) { continue }
             try {
                 if ($on) { $x = $on; $on = ''; Set-STRouteOn $x $false }
@@ -7910,13 +8027,13 @@ function Start-STBoost([string]$Region, [string]$Code = '') {
                 if ($on -eq 'Warp') { $r.Entry = Get-STWarpCity } else { $r.Hop = (Get-STDallasHop) }
                 # Less than 2 ms is inside the noise, and then the simpler route is the better one.
                 $m = $r[$k[0]]; if ($m.Ping -ge 0 -and ($best.Ping -lt 0 -or $m.Cost -lt $best.Cost - 2)) { $r.Use = $k[0]; $best = $m }
-            } catch { $r.Why[$k[0]] = Get-STWhy $_ }
+            } catch { $r.Why[$k[0]] = Get-STWhy $_; if ($r.Why[$k[0]] -match 'accept its terms') { $r.Terms = $true } }
         }
         if ($on -ne $r.Use) {
             if ($on) { Set-STRouteOn $on $false }
             if ($r.Use -ne 'Normal') { Set-STProgress 'Switching to the fastest route...'; try { Set-STRouteOn $r.Use $true $own } catch { $r.Why[$r.Use] = Get-STWhy $_; $r.Use = 'Normal' } }
         }
-        if ($r[$r.Use].Ping -lt 0) { throw "The servers in this region did not answer. Pick another region or check your internet connection. $($r.Why.Values -join ' ')" }
+        if ($r[$r.Use].Ping -lt 0) { throw "$(if ($x = Get-STNetTrouble) { $x } else { "The connection to $place breaks off all the time. Boost again, or pick another place." }) $($r.Why.Values -join ' ')" }
         # Home and line are the same on every route. Only the way behind them differs.
         if ($stops.Count) { $r.Parts = Get-STPingParts $stops $r[$r.Use].Low; $km = -1.0; if ($r.Way.Count) { $km = Get-STKm $r.Way[0] (Get-STSpot $Region) }; $r.Advice = @(Get-STPingAdvice $r.Parts $r[$r.Use].Ping ([bool]$ST.Hw.Cable) $fort $km) }
         try {
@@ -7929,9 +8046,21 @@ function Start-STBoost([string]$Region, [string]$Code = '') {
     } catch { $x = $_; Stop-STBoost; throw $x }
 }
 function Get-STDallasHop { return [ShadowRoute]::Measure('10.66.66.1', 0, 5, 40)[3] }
+# No answer while the boost is on: another server in the same place, then the normal route, so the boost never leaves the PC without internet.
+function Repair-STBoost([string]$Region, [string]$Use) {
+    $s = Find-STServer $Region
+    if (-not $s -and $Use -ne 'Normal') {
+        Set-STProgress 'This route is dead. Back to your normal one...'
+        Set-STRouteOn $Use $false; $Use = 'Normal'; $s = Find-STServer $Region 3
+    }
+    $o = @{ Use = $Use; To = ''; Port = 0 }; if ($s) { $o.To = $s.Host; $o.Port = $s.Port }
+    Write-STLog "BOOST no answer: now $Use, server $($o.To)"
+    return $o
+}
 function Stop-STBoost {
     $b = $ST.Store.boost
     if (-not $b.Count) { return }
+    if ($b.terms) { $Global:STWarpTerms = $true }
     if ($b.dallas) { try { Set-STDallas $false } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
     if ($b.warp -and (Get-STWarpExe)) { try { if ((Test-STWarpOn) -ne [bool]$b.was) { Set-STWarp ([bool]$b.was) } } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
     $ids = @($b.bits | Where-Object { $_ })
@@ -8107,16 +8236,28 @@ function Get-STProcCount {
     try { if (-not ('System.ServiceProcess.ServiceController' -as [type])) { Add-Type -AssemblyName System.ServiceProcess }; $svc = @([System.ServiceProcess.ServiceController]::GetServices() | Where-Object { $_.Status -eq 'Running' }).Count } catch { }
     return @{ Procs = @([System.Diagnostics.Process]::GetProcesses()).Count; Services = $svc }
 }
+# What runs now: each program with its number of processes, and how many service hosts are left once Windows groups its services.
+function Get-STProcGroups {
+    $by = @{}; $own = @{}; $all = 0
+    foreach ($p in @(Get-CimInstance Win32_Process -Property Name, ExecutablePath -ErrorAction Stop)) {
+        $n = [string]$p.Name -replace '\.exe$', ''; $by[$n] = 1 + [int]$by[$n]; $all++
+        if ($p.ExecutablePath -and -not ([string]$p.ExecutablePath).StartsWith("$env:windir\", [StringComparison]::OrdinalIgnoreCase)) { $own[$n] = 1 }
+    }
+    # Grouped services with the same command line and the same account share one process.
+    $g = @{}
+    foreach ($s in @(Get-CimInstance Win32_Service -Filter "State='Running'" -Property PathName, StartName -ErrorAction SilentlyContinue)) { if ($s.PathName -match '\\svchost\.exe"?\s+(-k\s+\S+(\s+-p\b)?)') { $g["$($Matches[1])|$($s.StartName)"] = 1 } }
+    return @{ All = $all; Hosts = [int]$by['svchost']; Groups = $g.Count; By = $by; Own = @($own.Keys | Sort-Object { -$by[$_] }, { $_ } | Select-Object -First 5 | ForEach-Object { "$_ $($by[$_])" }) }
+}
 # Runs once each time Shadow Tweaks opens. Remembers the first count to compare with, and which version was here before.
 function Update-STFirstRun {
     $n = Get-STProcCount
-    $from = ''
+    $from = ''; $new = $false
     if ($ST.Hw.IsAdmin) {
         $save = $false
         if ($ST.Store['procs'] -isnot [hashtable] -or -not $ST.Store.procs.Procs) { $ST.Store['procs'] = @{ Procs = $n.Procs; Services = $n.Services; Date = (Get-Date).ToString('yyyy-MM-dd') }; $save = $true }
         if ([string]$ST.Store['app'] -ne $ST.Version) {
             if ($ST.Store.applied.Count) {
-                $from = [string]$ST.Store['app']
+                $new = $true; $from = [string]$ST.Store['app']
                 if (-not $from) { $from = '2.1 or older' }
                 # An update that leaves the tweaks themselves alone (2.2 to 2.3) has nothing to turn on again.
                 elseif (-not @($ST.Store.applied | Where-Object { $ST.ById[$_] -and [int]$ST.ById[$_].Ver -gt [int]$ST.Store.vers[$_] }).Count) { $from = '' }
@@ -8125,7 +8266,7 @@ function Update-STFirstRun {
         }
         if ($save) { Save-STStore }
     }
-    return @{ Now = $n; First = $ST.Store['procs']; From = $from }
+    return @{ Now = $n; First = $ST.Store['procs']; From = $from; New = $new }
 }
 
 # ---------------------------------------------------------------------------
@@ -9055,6 +9196,12 @@ function Get-STSpecFindings($s) {
     if ($hw.Cpu -match 'i[579]-14\d{3}(K|KF|KS|HX)\b|Ultra [579] 2\d\d(K|KF|HX)\b') {
         [void]$f.Add([pscustomobject]@{ Level = 'Info'; Title = 'Intel Application Optimization fits this processor'; Detail = 'Intel''s free app from the Microsoft Store steers the games it knows to the best cores. Up to 14% more FPS in some of them, nothing in others. It also needs the Intel Dynamic Tuning driver from the support page of your board or laptop.'; Kind = ''; Arg = '' })
     }
+    if (Get-Process -Name 'NVIDIA Overlay' -ErrorAction SilentlyContinue) {
+        [void]$f.Add([pscustomobject]@{ Level = 'Info'; Title = 'The NVIDIA overlay is on'; Detail = 'NVIDIA found that its Game Filters and Photo Mode can cost up to 15% FPS, even when no filter is used. In the NVIDIA app, open Settings > Features > Overlay and turn them off. Turning the whole overlay off also saves a few processes, but then you cannot record.'; Kind = ''; Arg = '' })
+    }
+    if (Get-Process -Name 'NahimicService' -ErrorAction SilentlyContinue) {
+        [void]$f.Add([pscustomobject]@{ Level = 'Warn'; Title = 'Nahimic sound effects are running'; Detail = 'This sound program from MSI, ASRock and other makers is known for stutter and high processor use in games. Your sound works without it.'; Kind = 'tweak'; Arg = 'svcnahimic' })
+    }
     if ($s.Battery -and -not $s.Battery.OnAC) {
         [void]$f.Add([pscustomobject]@{ Level = 'Warn'; Title = 'Running on battery'; Detail = 'Plug in to play. On battery most laptops cut processor and graphics power a lot.'; Kind = ''; Arg = '' })
     }
@@ -9720,6 +9867,27 @@ $Global:STXaml = @'
       </Setter>
     </Style>
 
+    <Style x:Key="Dot" TargetType="Button">
+      <Setter Property="Width" Value="22"/>
+      <Setter Property="Height" Value="22"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Grid Background="Transparent">
+              <Ellipse x:Name="Ring" Stroke="{TemplateBinding BorderBrush}" StrokeThickness="1.5"/>
+              <Ellipse Fill="{TemplateBinding Background}" Margin="4"/>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Ring" Property="Stroke" Value="#FFFFFF"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="Stroke" Value="#FFFFFF"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
     <Style x:Key="Ghost" TargetType="Button">
       <Setter Property="Foreground" Value="{StaticResource Text}"/>
       <Setter Property="Padding" Value="14,8"/>
@@ -10162,11 +10330,17 @@ $Global:STXaml = @'
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
-          <Grid x:Name="Spinner" Width="14" Height="14" Margin="0,0,9,0" VerticalAlignment="Center" Visibility="Collapsed" RenderTransformOrigin="0.5,0.5">
-            <Grid.RenderTransform><RotateTransform x:Name="SpinRot"/></Grid.RenderTransform>
-            <Ellipse Stroke="#2A2038" StrokeThickness="2"/>
-            <Path Stroke="{StaticResource Accent2}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M7,1 A6,6 0 0 1 13,7"/>
-          </Grid>
+          <StackPanel Orientation="Horizontal">
+            <Button x:Name="BtnColor" Style="{StaticResource Dot}" Background="{StaticResource AccentGrad}" BorderBrush="#4A3D60" Margin="-4,0,10,0" ToolTip="Change the colour" AutomationProperties.Name="Change the colour"/>
+            <Popup x:Name="ColorPop" PlacementTarget="{Binding ElementName=BtnColor}" Placement="Top" VerticalOffset="-8" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+              <Border CornerRadius="19" Padding="9,8" Background="#F2120C1A" BorderBrush="#4F2A86" BorderThickness="1"><StackPanel x:Name="ColorDots" Orientation="Horizontal"/></Border>
+            </Popup>
+            <Grid x:Name="Spinner" Width="14" Height="14" Margin="0,0,9,0" VerticalAlignment="Center" Visibility="Collapsed" RenderTransformOrigin="0.5,0.5">
+              <Grid.RenderTransform><RotateTransform x:Name="SpinRot"/></Grid.RenderTransform>
+              <Ellipse Stroke="#2A2038" StrokeThickness="2"/>
+              <Path Stroke="{StaticResource Accent2}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M7,1 A6,6 0 0 1 13,7"/>
+            </Grid>
+          </StackPanel>
           <TextBlock x:Name="StatusText" Grid.Column="1" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="12" TextTrimming="CharacterEllipsis"/>
           <TextBlock x:Name="AdminText" Grid.Column="2" FontSize="12" VerticalAlignment="Center"/>
         </Grid>
@@ -10237,6 +10411,9 @@ using System.Windows.Media.Imaging;
 using System.Windows.Media.Media3D;
 using System.Windows.Shapes;
 
+// The colour of the app: 0 purple, 1 blue, 2 red, 3 green. A class of its own, because Fx makes its first brushes as soon as it is touched.
+public static class Palette { public static int Theme; }
+
 // Colours, fonts and small drawing helpers shared by every part of the panel.
 public static class Fx {
     static readonly Dictionary<string, SolidColorBrush> brushes = new Dictionary<string, SolidColorBrush>();
@@ -10244,7 +10421,23 @@ public static class Fx {
     public static readonly FontFamily Ui = new FontFamily("Segoe UI Variable Text, Segoe UI");
     public static readonly FontFamily Head = new FontFamily("Segoe UI Variable Display, Segoe UI");
     public static readonly FontFamily Icons = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
-    public static Color C(string hex) { return (Color)ColorConverter.ConvertFromString(hex); }
+    static readonly double[] first = { 0, 190, 330, 128 }, last = { 0, 242, 376, 172 }, dim = { 0, 0, 0.06, 0.30 };
+    public static Color C(string hex) { return Tone((Color)ColorConverter.ConvertFromString(hex)); }
+    // Turns violet and pink (hue 236 to 333) into the colour of the app. Grey, green, yellow and the red of warnings stay, so signals keep their meaning.
+    public static Color Tone(Color c) {
+        if (Palette.Theme == 0) return c; double h = Hue(c.R, c.G, c.B); if (h < 236 || h > 333) return c;
+        byte r = c.R, g = c.G, b = c.B; Tone(ref r, ref g, ref b); return Color.FromArgb(c.A, r, g, b);
+    }
+    static double Hue(int r, int g, int b) {
+        int hi = Math.Max(r, Math.Max(g, b)), lo = Math.Min(r, Math.Min(g, b)); if (hi == lo) return -1; double d = hi - lo, h = hi == r ? (g - b) / d : hi == g ? 2 + (b - r) / d : 4 + (r - g) / d; return h < 0 ? h * 60 + 360 : h * 60;
+    }
+    // For the pictures: every hue goes into the new range, so there is no edge between turned and kept pixels.
+    public static void Tone(ref byte r, ref byte g, ref byte b) {
+        double h = Hue(r, g, b); if (Palette.Theme == 0 || h < 0) return; double hi = Math.Max(r, Math.Max(g, b)), lo = Math.Min(r, Math.Min(g, b)), k = 1 - dim[Palette.Theme] * (hi - lo) / hi;
+        h = (first[Palette.Theme] + (last[Palette.Theme] - first[Palette.Theme]) * Math.Max(0, Math.Min(1, (h - 236) / 97))) / 60 % 6; hi *= k; lo *= k; double x = lo + (hi - lo) * (1 - Math.Abs(h % 2 - 1)), R = lo, G = lo, B = lo;
+        if (h < 1) { R = hi; G = x; } else if (h < 2) { R = x; G = hi; } else if (h < 3) { G = hi; B = x; } else if (h < 4) { G = x; B = hi; } else if (h < 5) { R = x; B = hi; } else { R = hi; B = x; }
+        r = (byte)(R + 0.5); g = (byte)(G + 0.5); b = (byte)(B + 0.5);
+    }
     public static Color Mix(Color a, Color b, double t) {
         if (t < 0) t = 0; if (t > 1) t = 1;
         return Color.FromArgb((byte)(a.A + (b.A - a.A) * t), (byte)(a.R + (b.R - a.R) * t), (byte)(a.G + (b.G - a.G) * t), (byte)(a.B + (b.B - a.B) * t));
@@ -11240,7 +11433,7 @@ public class PadScene : Scene {
         kick *= dt == 0 ? 0 : Math.Exp(-dt * 3); double fy = top + 372 * sc, fx = w / 2, R = pw * 0.56, sq = 0.17, pow = 0.55 + 0.45 * Math.Max(lt, rt);
         using (DrawingContext dc = floor.Open()) {
             dc.PushOpacity(pow); dc.PushTransform(new ScaleTransform(1, sq, fx, fy)); dc.DrawEllipse(Fx.Glow("#D0B01AAE", 0.45), null, new Point(fx, fy), R * 1.05, R * 1.05); foreach (double q in new double[] { 0.62, 0.86, 1 }) { dc.DrawEllipse(null, new Pen(Fx.B("#40F036D8"), 16), new Point(fx, fy), R * q, R * q); dc.DrawEllipse(null, new Pen(Fx.B("#F0E23AD8"), 4.5), new Point(fx, fy), R * q, R * q); }
-            for (int i = 0; i < Rings; i++) { double u = (T - born[i]) / 0.9; if (u < 0 || u >= 1) continue; Pen wp = new Pen(new SolidColorBrush(Color.FromArgb((byte)(230 * (1 - u)), 0xFF, 0xB8, 0xF2)), 7); dc.DrawEllipse(null, wp, new Point(fx, fy), R * (0.3 + 0.95 * Fx.Ease(u)), R * (0.3 + 0.95 * Fx.Ease(u))); }
+            for (int i = 0; i < Rings; i++) { double u = (T - born[i]) / 0.9; if (u < 0 || u >= 1) continue; Pen wp = new Pen(new SolidColorBrush(Fx.Tone(Color.FromArgb((byte)(230 * (1 - u)), 0xFF, 0xB8, 0xF2))), 7); dc.DrawEllipse(null, wp, new Point(fx, fy), R * (0.3 + 0.95 * Fx.Ease(u)), R * (0.3 + 0.95 * Fx.Ease(u))); }
             dc.Pop(); for (int i = 0; i < 48; i++) { double a = i * Math.PI / 24 + T * 0.35, q = i % 6 == 0 ? 2.6 : 1.5; dc.DrawEllipse(Fx.B(i % 6 == 0 ? "#FFFFB8F2" : "#C0B05AD8"), null, new Point(fx + Math.Cos(a) * R * 1.1, fy + Math.Sin(a) * R * 1.1 * sq), q + kick * 1.4, q * 0.7 + kick); } dc.Pop();
         }
         sheenAt.X = -0.9 + ((T * 0.28) % 1.9);
@@ -11302,7 +11495,7 @@ public class NetScene : Scene {
     public NetScene() {
         S(Servers, "Dallas", "dallas", 32.8, -96.8); Servers[0].Host = "speedtest.dallas.linode.com"; Servers[0].Port = 80;   // Amazon has no region in Texas: this is Akamai's
         S(Servers, "Virginia", "us-east-1", 38.9, -77.4); S(Servers, "Ohio", "us-east-2", 40.0, -83.0); S(Servers, "California", "us-west-1", 37.4, -121.9); S(Servers, "Oregon", "us-west-2", 45.8, -119.7); S(Servers, "Montreal", "ca-central-1", 45.5, -73.6); S(Servers, "Sao Paulo", "sa-east-1", -23.5, -46.6);
-        S(Servers, "Dublin", "eu-west-1", 53.3, -6.3); S(Servers, "London", "eu-west-2", 51.5, -0.1); S(Servers, "Paris", "eu-west-3", 48.9, 2.4); S(Servers, "Frankfurt", "eu-central-1", 50.1, 8.7); S(Servers, "Stockholm", "eu-north-1", 59.3, 18.1); S(Servers, "Bahrain", "me-south-1", 26.0, 50.5); S(Servers, "Cape Town", "af-south-1", -33.9, 18.4);
+        S(Servers, "Dublin", "eu-west-1", 53.3, -6.3); S(Servers, "London", "eu-west-2", 51.5, -0.1); S(Servers, "Paris", "eu-west-3", 48.9, 2.4); S(Servers, "Frankfurt", "eu-central-1", 50.1, 8.7); S(Servers, "Stockholm", "eu-north-1", 59.3, 18.1); S(Servers, "Dubai", "me-central-1", 25.2, 55.3); S(Servers, "Cape Town", "af-south-1", -33.9, 18.4);
         S(Servers, "Mumbai", "ap-south-1", 19.1, 72.9); S(Servers, "Singapore", "ap-southeast-1", 1.4, 103.8); S(Servers, "Hong Kong", "ap-east-1", 22.3, 114.2); S(Servers, "Seoul", "ap-northeast-2", 37.6, 127.0); S(Servers, "Tokyo", "ap-northeast-1", 35.7, 139.7); S(Servers, "Sydney", "ap-southeast-2", -33.9, 151.2);
         under.IsHitTestVisible = false; glow.Fill = Fx.Glow("#C8781278", 0.42); under.Children.Add(glow); Children.Add(under); map.Stretch = Stretch.Fill; map.HorizontalAlignment = HorizontalAlignment.Left; map.VerticalAlignment = VerticalAlignment.Top; map.IsHitTestVisible = false; Children.Add(map);
         // the same dots in bright pink, seen only where the wave from your place is right now
@@ -11579,7 +11772,7 @@ public class CardFlow : Panel {
 public class ArcCard : Border {
     static Brush Fade(double x0, double y0, double x1, double y1, byte a) {
         LinearGradientBrush g = new LinearGradientBrush(); g.StartPoint = new Point(x0, y0); g.EndPoint = new Point(x1, y1);
-        g.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0xF0, 0x12, 0xD8), 0)); g.GradientStops.Add(new GradientStop(Color.FromArgb(a, 0xF0, 0x12, 0xD8), 0.42)); g.GradientStops.Add(new GradientStop(Color.FromArgb(a, 0x8B, 0x2B, 0xFF), 0.62)); g.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0x8B, 0x2B, 0xFF), 1)); g.Freeze(); return g;
+        g.GradientStops.Add(new GradientStop(Fx.Tone(Color.FromArgb(0, 0xF0, 0x12, 0xD8)), 0)); g.GradientStops.Add(new GradientStop(Fx.Tone(Color.FromArgb(a, 0xF0, 0x12, 0xD8)), 0.42)); g.GradientStops.Add(new GradientStop(Fx.Tone(Color.FromArgb(a, 0x8B, 0x2B, 0xFF)), 0.62)); g.GradientStops.Add(new GradientStop(Fx.Tone(Color.FromArgb(0, 0x8B, 0x2B, 0xFF)), 1)); g.Freeze(); return g;
     }
     static readonly Brush[] tl = { Fade(0, 1, 1, 0, 0x90), Fade(0, 1, 1, 0, 0xFF) }, br = { Fade(1, 0, 0, 1, 0x90), Fade(1, 0, 0, 1, 0xFF) };
     int arcs = 1; public int Arcs { get { return arcs; } set { if (arcs == value) return; arcs = value; InvalidateVisual(); } }
@@ -12031,7 +12224,7 @@ public class GlowCard : ArcCard {
     protected static Pen Ink(Brush b, double w) { Pen p = new Pen(b, w); p.StartLineCap = p.EndLineCap = PenLineCap.Round; p.LineJoin = PenLineJoin.Round; if (p.CanFreeze) p.Freeze(); return p; }
     static readonly Pen[] tail = Tail(), halo = Halo(); const int TailN = 14;
     static Pen[] Tail() { Pen[] t = new Pen[TailN]; for (int i = 0; i < TailN; i++) { double a = 1 - i / (double)TailN; Color c = Fx.Mix(Fx.C("#8B2BFF"), Fx.C("#FFB0F2"), a); c.A = (byte)(255 * a * a); SolidColorBrush b = new SolidColorBrush(c); b.Freeze(); Pen p = new Pen(b, 1.2 + 1.2 * a); p.LineJoin = PenLineJoin.Round; p.Freeze(); t[i] = p; } return t; }
-    static Pen[] Halo() { Pen[] t = new Pen[5]; for (int i = 0; i < 5; i++) { SolidColorBrush b = new SolidColorBrush(Color.FromArgb((byte)(0x2C * (1 - i / 5.0)), 0xF0, 0x36, 0xD8)); b.Freeze(); t[i] = Ink(b, 2.2); } return t; }
+    static Pen[] Halo() { Pen[] t = new Pen[5]; for (int i = 0; i < 5; i++) { SolidColorBrush b = new SolidColorBrush(Fx.Tone(Color.FromArgb((byte)(0x2C * (1 - i / 5.0)), 0xF0, 0x36, 0xD8))); b.Freeze(); t[i] = Ink(b, 2.2); } return t; }
 
     readonly Ghost under = new Ghost(), over = new Ghost(), light = new Ghost(); readonly TranslateTransform move = new TranslateTransform(); RectangleGeometry face; double hotTo, px, py, enter = 1, enterIn; bool placed = true;
     protected Point[] Rim = new Point[0]; protected double Hot, Mx, My, Rest = 1, Shift; protected bool Fits = true;
@@ -12283,6 +12476,7 @@ public static class Cosmos {
     const double Wind = 3.1;    // how tightly the arms are wound
     static double Arm(double phi) { double a = 0.5 + 0.5 * Math.Cos(2 * phi); return a * a; }
     static byte B(double v) { return (byte)(v <= 0 ? 0 : v >= 1 ? 255 : v * 255 + 0.5); }
+    static void Tint(byte[] z) { if (Palette.Theme != 0) for (int o = 0; o < z.Length; o += 4) Fx.Tone(ref z[o + 2], ref z[o + 1], ref z[o]); }
     static BitmapSource MakeGalaxy(int n) {
         float[] f = new float[n * n * 4];
         for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
@@ -12305,7 +12499,7 @@ public static class Cosmos {
         }
         byte[] z = new byte[n * n * 4];
         for (int o = 0; o < z.Length; o += 4) { double m = Math.Max(f[o], Math.Max(f[o + 1], f[o + 2])); z[o] = B(f[o + 2]); z[o + 1] = B(f[o + 1]); z[o + 2] = B(f[o]); z[o + 3] = B(Math.Min(1, m) + f[o + 3] * (1 - Math.Min(1, m))); }
-        BitmapSource s2 = BitmapSource.Create(n, n, 96, 96, PixelFormats.Pbgra32, null, z, n * 4); s2.Freeze(); return s2;
+        Tint(z); BitmapSource s2 = BitmapSource.Create(n, n, 96, 96, PixelFormats.Pbgra32, null, z, n * 4); s2.Freeze(); return s2;
     }
     static BitmapSource MakeClouds(int w, int h) {
         byte[] z = new byte[w * h * 4]; Random k = new Random(3);
@@ -12315,7 +12509,7 @@ public static class Cosmos {
             double c = Step(0.40, 0.80, f) * (1 - 0.7 * Step(0.60, 0.97, thread)), hot = Step(0.48, 0.66, q), cold = Step(0.50, 0.68, p), g = c * (0.35 + 0.65 * c) * 0.62, n = (k.NextDouble() - 0.5) / 255;
             z[y * w * 4 + x * 4 + 2] = B(0.022 + g * (0.40 + 0.38 * hot - 0.20 * cold) + n); z[y * w * 4 + x * 4 + 1] = B(0.009 + g * (0.09 + 0.08 * cold) + n); z[y * w * 4 + x * 4] = B(0.050 + g * (0.78 + 0.10 * cold) + n); z[y * w * 4 + x * 4 + 3] = 255;
         }
-        BitmapSource s = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgr32, null, z, w * 4); s.Freeze(); return s;
+        Tint(z); BitmapSource s = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgr32, null, z, w * 4); s.Freeze(); return s;
     }
 }
 
@@ -12337,7 +12531,7 @@ public class SideSky : FrameworkElement {
         d.DrawEllipse(SpaceScene.Glow("#5A8A3CFF", "#266A20D0", "#00400A90", 0.45), null, new Point(w * 0.1, h * 0.14), w * 1.1, h * 0.26);
         d.DrawEllipse(SpaceScene.Glow("#50E03CE8", "#24A020C8", "#00500A80", 0.45), null, new Point(w * 0.95, h * 0.72), w * 1.1, h * 0.28);
         d.DrawRectangle(Veil, null, all);
-        Random r = new Random(11); for (int i = 0; i < 90; i++) { double s = r.NextDouble(), a = 0.15 + 0.5 * r.NextDouble() * r.NextDouble(); SolidColorBrush b = new SolidColorBrush(Color.FromArgb((byte)(a * 255), 0xE8, 0xDC, 0xFF)); b.Freeze(); d.DrawEllipse(b, null, new Point(r.NextDouble() * w, r.NextDouble() * h), 0.4 + 0.7 * s, 0.4 + 0.7 * s); }
+        Random r = new Random(11); for (int i = 0; i < 90; i++) { double s = r.NextDouble(), a = 0.15 + 0.5 * r.NextDouble() * r.NextDouble(); SolidColorBrush b = new SolidColorBrush(Fx.Tone(Color.FromArgb((byte)(a * 255), 0xE8, 0xDC, 0xFF))); b.Freeze(); d.DrawEllipse(b, null, new Point(r.NextDouble() * w, r.NextDouble() * h), 0.4 + 0.7 * s, 0.4 + 0.7 * s); }
     }
 }
 
@@ -12538,7 +12732,7 @@ $Global:UI = @{
 
 function Get-STBrush([string]$Hex) {
     if (-not $UI.Brushes.ContainsKey($Hex)) {
-        $b = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($Hex))
+        $b = New-Object System.Windows.Media.SolidColorBrush ([ShadowFx.Fx]::C($Hex))
         $b.Freeze()
         $UI.Brushes[$Hex] = $b
     }
@@ -13248,6 +13442,10 @@ $Global:STEffects = @{
     pagingexec = 'mem|One possible hitch less when memory fills up.'
     pagecombine = 'cpu|A little less work in the background, for slightly more memory in use.'
     svcwmp = 'procs|One process fewer, and your media is not offered to the whole network.'
+    svcnahimic = 'smooth|One known cause of stutter less, and two or three processes fewer.'
+    svchphelpers = 'procs|Up to four processes fewer on HP PCs.'
+    svcapple = 'procs|Two processes fewer.'
+    svcnvapp = 'procs|Two to six processes fewer while you play.'
     svcsensors = 'procs|Services that have nothing to do on a desktop are gone.'
     svcpca = 'procs|One process fewer that watches everything you start.'
     pcieaspm = 'smooth|No tiny stall when the card or drive is called back to work.'
@@ -13542,10 +13740,10 @@ function Complete-STApply($r, $err, $ops) {
 }
 # What a tweak can cost: the label on its card, why, and for some the kind of PC it counts for.
 # A tweak in this list is in no profile. Only Wi-Fi ones are, because they stop ping spikes for most people.
-$SharedPower = { $ST.Hw.IsLaptop -and -not $ST.Hw.HasDgpu }
+$SharedPower = { -not $ST.Hw.HasDgpu }
 $WhyQueue = 'Not recommended, because the processor may no longer prepare frames ahead. That can cost FPS and make games stutter, most of all with a weak processor. In return, delay is lower while the graphics card is at its limit.'
 $WhyPacket = 'The processor handles every packet by itself. While something downloads that can cost FPS and give you FPS and ping spikes, most of all with a weak processor.'
-$WhyPower = 'In this laptop the processor and the graphics share one power budget. More for the processor means less for the graphics, so games can lose FPS.'
+$WhyPower = 'In this PC the processor and the graphics share one power budget. More for the processor means less for the graphics, so games can lose FPS.'
 $WhyMemory = 'Not recommended on this PC, because with less than 16 GB it takes memory away from your game, and then the game can stutter.'
 $Global:STCost = @{
     nvlowlat = @('Not recommended', $WhyQueue)
@@ -13556,6 +13754,12 @@ $Global:STCost = @{
     nvgsyncset = @('Caps your FPS', 'Holds every game a little below your refresh rate on purpose, for a smooth picture. Your FPS counter goes down.')
     amdfpscap = @('Caps your FPS', 'Holds every game a little below your refresh rate on purpose, for a smooth picture. Your FPS counter goes down.')
     nvbgfps = @('Can lower FPS', 'A game that Windows takes for a background program stays at 30 FPS, for example with another window in front.')
+    amdafmfoff = @('Lowers your FPS counter', 'The counter also counts the made-up frames, so without them 200 can turn into 120. The game itself draws as many real frames as before, and your aim reaches the screen sooner. Leave this off if you want the higher number and the smoother picture.')
+    timerres = @('Can lower FPS', 'One program that asks for a fast timer then speeds up the timer of the whole PC. Windows switches between programs more often, which Microsoft says can lower performance. Your game gets its own fast timer without this.')
+    nvpstate = @('Can lower FPS', 'In a laptop the graphics chip and the processor share the cooling. A chip that never rests heats both up, and then both slow down.', { $ST.Hw.IsLaptop })
+    nagle = @('Can give you spikes', 'Your PC then answers every single packet of a download. On a home line that can fill the upload, and your ping spikes while something downloads. Games send with UDP, which this does not touch.')
+    flowctl = @('Can give you spikes', 'When your router or switch cannot keep up, it can no longer ask your PC to wait. Packets get lost then, and lost packets are ping spikes.')
+    throttle = @('Can give you spikes and lower FPS', 'With few processor threads, a fast download then takes processor time away from your game.', { $ST.Hw.Threads -lt 8 })
     quietbattery = @('Lowers FPS on battery', 'Turns off processor boost on battery, so games run slower there.')
     idledisable = @('Can lower FPS', '')
     nvdlss = @('Can lower FPS', 'The newest DLSS is heavier. In the same DLSS mode it costs FPS, most of all on RTX 20 and RTX 30 cards.')
@@ -13573,7 +13777,7 @@ $Global:STCost = @{
     boostaggr = @('Can lower FPS', $WhyPower, $SharedPower)
     pwrlatency = @('Can lower FPS', $WhyPower, $SharedPower)
     batteryperf = @('Can lower FPS', $WhyPower, $SharedPower)
-    coreparking = @('Can lower FPS', 'Cores that never rest take power away from the fast cores and the graphics, so games can lose FPS on this PC.', { $ST.Hw.Hybrid -or ($ST.Hw.IsLaptop -and -not $ST.Hw.HasDgpu) })
+    coreparking = @('Can lower FPS', 'Cores that never rest take power away from the fast cores and the graphics, so games can lose FPS on this PC.', { $ST.Hw.Hybrid -or -not $ST.Hw.HasDgpu })
     pwrpcores = @('Can lower FPS', 'Windows 11 puts games on the right cores by itself. This overrules it and can cost FPS.', { $ST.Hw.Build -ge 22000 })
     pagingexec = @('Not recommended', $WhyMemory, { $ST.Hw.RamGB -lt 16 })
     pagecombine = @('Not recommended', $WhyMemory, { $ST.Hw.RamGB -lt 16 })
@@ -13697,8 +13901,27 @@ function Set-STCosts {
         if ($t.OcWhy) { $t.Warn = Get-STOcWarn $t 'Why it is not recommended for your PC:' }
     }
 }
-# In a profile up to version 3.1 or 3.2, but they can cost FPS or add delay. Smart Access Memory is not here, because most games gain from it.
-$Global:STNoProfile = @('hags', 'nvbgfps', 'ds4rate', 'nvlowlat', 'amdantilag', 'intellowlat', 'intmod', 'rscoff', 'urooff', 'powerthrottle')
+# In a profile of an older version, but they can cost FPS, add delay or cause spikes, some only on some PCs. Smart Access Memory is not here, because most games gain from it.
+$Global:STNoProfile = @('hags', 'nvbgfps', 'ds4rate', 'nvlowlat', 'amdantilag', 'intellowlat', 'intmod', 'rscoff', 'urooff', 'powerthrottle',
+    'amdafmfoff', 'timerres', 'nagle', 'flowctl', 'nvpstate', 'throttle', 'boostaggr', 'pwrlatency', 'coreparking')
+# On purpose, or the fix for another problem: offered to be turned off, but not ticked.
+$Global:STFixAsk = @('amdsam', 'mpo', 'quietbattery', 'wifi5only', 'nvgsyncset', 'amdfpscap') + $Global:STOcIds
+# Everything turned on here that can cost FPS or cause spikes on this PC, by hand or by the profile of an older version.
+function Get-STFixIds { return @($ST.Tweaks | Where-Object { $s = $UI.State[$_.Id]; $s -and $s.Applied -and ($_.Cost -or $Global:STOcIds -contains $_.Id) -and -not (Test-STRec $_ $ST.Hw.Code) } | ForEach-Object { $_.Id }) }
+function Show-STFix([switch]$Update) {
+    $ids = @(Get-STFixIds)
+    if (-not $ids.Count) {
+        Show-STMessage 'Less FPS or spikes?' "Nothing that Shadow Tweaks turned on lowers FPS or causes spikes on this PC.`n`nLook at these next: an FPS limit or V-Sync in the game or in the AMD or NVIDIA software, a hot graphics card, a laptop on battery, a new graphics driver, or a download in the background.`n`nTo be sure it is not Shadow Tweaks: use Undo everything, restart and compare."
+        return
+    }
+    $items = @(foreach ($id in $ids) { $t = $ST.ById[$id]; @{ Key = $id; Label = "Undo: $($t.Name)"; Sub = [string]$t.Warn; Meta = $(if ($t.Cost) { [string]$t.Cost } else { 'Overclock' }); Checked = ($Global:STFixAsk -notcontains $id) } })
+    $text = 'These tweaks are on and can cost FPS or cause spikes on this PC. The ticked ones are best undone. The others are there on purpose or fix another problem, so read the line first.'
+    if ($Update) { $text = "Shadow Tweaks $($ST.Version) takes tweaks out of the profiles that cost some people FPS or caused ping spikes. These are still on here. Undo the ticked ones, restart, and check your FPS again." }
+    Show-STModal -Title 'Less FPS or spikes? Fix it' -Text $text -Items $items -Ok 'Undo these' -Cancel 'Leave them on' -OnOk {
+        param($d, $keys)
+        if ($keys) { Start-STApply @($keys | ForEach-Object { @{ Id = [string]$_; On = $false } }) 'Turning off what costs FPS or causes spikes...' }
+    }
+}
 # The cleanup that comes with a profile: only what is ticked on the Cleanup page from the start.
 # Windows Update downloads stay, because Windows may load them again while you play.
 function Start-STAutoClean([bool]$More) {
@@ -13716,7 +13939,7 @@ function Show-STApplyList([string]$Title, [string[]]$Ids, [string]$Text = '', [s
     $items = New-Object System.Collections.ArrayList
     if ($WithCleanup) {
         [void]$items.Add(@{ Key = 'clean:'; Label = 'Clean up leftovers'; Sub = 'Temp files, browser and Discord caches, crash reports and old Windows logs. Your documents, passwords and sign-ins stay.'; Meta = 'Deleted for good, cannot be put back' })
-        foreach ($id in $Global:STNoProfile) { if ($UI.State[$id] -and $UI.State[$id].Applied) { [void]$items.Add(@{ Key = "off:$id"; Label = "Undo: $($ST.ById[$id].Name)"; Sub = "$($ST.ById[$id].Cost), so profiles no longer use it. Untick it if it works well for you$(if ($id -eq 'hags') { ' or you play with frame generation' })." }) } }
+        foreach ($id in @(Get-STFixIds | Where-Object { $Global:STNoProfile -contains $_ })) { [void]$items.Add(@{ Key = "off:$id"; Label = "Undo: $($ST.ById[$id].Name)"; Sub = "$($ST.ById[$id].Cost), so profiles no longer use it. Untick it if it works well for you$(if ($id -eq 'hags') { ' or you play with frame generation' })." }) }
     }
     $extra = $items.Count
     foreach ($id in @($Ids | Select-Object -Unique)) {
@@ -13741,7 +13964,7 @@ function Show-STApplyList([string]$Title, [string[]]$Ids, [string]$Text = '', [s
 }
 # Tweaks that were turned on here but are not fully on now: Windows, a driver or another app changed them back,
 # or this version does more than the version that turned them on.
-function Get-STAgainIds { return @($ST.Tweaks | Where-Object { $s = $UI.State[$_.Id]; $s -and $s.Applied -and -not $s.Failed -and (Test-STCanApply $_.Id) } | ForEach-Object { $_.Id }) }
+function Get-STAgainIds { $no = @(Get-STFixIds | Where-Object { $Global:STFixAsk -notcontains $_ }); return @($ST.Tweaks | Where-Object { $s = $UI.State[$_.Id]; $s -and $s.Applied -and -not $s.Failed -and $no -notcontains $_.Id -and (Test-STCanApply $_.Id) } | ForEach-Object { $_.Id }) }
 function Show-STAgain([string]$From = '') {
     $text = 'You turned these on before, but they are not fully on now. A Windows update, a new driver or another app may have changed them back. Untick any you want to leave as they are.'
     if ($From) { $text = "Welcome to Shadow Tweaks $($ST.Version). Everything you turned on before is still on, but these tweaks do more or work better in this version. Turn them on again to get all of it. Undo still goes back to the settings you had at the very start." }
@@ -13960,6 +14183,7 @@ function Build-STHome {
     [void]$btns.Children.Add($UI.HomeApply)
     [void]$btns.Children.Add((New-STButton 'Create restore point' 'Ghost' { Invoke-STRestorePoint } $null ([string][char]0xEA18) '0,3,10,8'))
     [void]$btns.Children.Add((New-STButton 'Pick a profile' 'Ghost' { Show-STPage 'Profiles' } $null ([string][char]0xE81E) '0,3,10,8'))
+    [void]$btns.Children.Add((New-STButton 'Less FPS or spikes?' 'Ghost' { try { Show-STFix } catch { Show-STError $_ } } $null ([string][char]0xE9D9) '0,3,10,8'))
     [void]$left.Children.Add($btns)
     $UI.HomeStats = @{}
     $nums = New-STWrap -Margin '0,10,0,0'
@@ -14013,6 +14237,11 @@ function Set-STHealth($List) {
         $names = (@($again | Select-Object -First 3 | ForEach-Object { $ST.ById[$_].Name }) -join ', '); if ($again.Count -gt 3) { $names += " and $($again.Count - 3) more" }
         $rows = @([pscustomobject]@{ Level = 'Warn'; Title = $what; Detail = "You turned on: $names. Windows, a driver or another app changed something back, or this version does more."; Kind = 'again'; Arg = $null }) + $rows
     }
+    $fix = @(Get-STFixIds | Where-Object { $Global:STFixAsk -notcontains $_ })
+    if ($fix.Count) {
+        $names = (@($fix | Select-Object -First 3 | ForEach-Object { $ST.ById[$_].Name }) -join ', '); if ($fix.Count -gt 3) { $names += " and $($fix.Count - 3) more" }
+        $rows = @([pscustomobject]@{ Level = 'Warn'; Title = $(if ($fix.Count -gt 1) { "$($fix.Count) tweaks can cost you FPS or cause spikes" } else { 'One tweak can cost you FPS or cause spikes' }); Detail = "On right now: $names."; Kind = 'fix'; Arg = $null }) + $rows
+    }
     $finds = @(); if ($UI.Specs) { $finds = @($UI.Specs.Findings | Where-Object { $f = $_; $f -and -not @($rows | Where-Object { $_.Level -ne 'Good' -and $_.Kind -eq $f.Kind -and $_.Arg -eq $f.Arg }).Count }) }
     if (@($finds | Where-Object { $_.Title -like 'Memory runs below*' }).Count) { $rows = @($rows | Where-Object { $_.Title -notlike 'Memory at *' }) }
     $rows = @($rows) + $finds
@@ -14037,6 +14266,7 @@ function Set-STHealth($List) {
             'tweak' { $act = New-STButton 'Show me' 'Ghost' { Show-STTweak ([string]$this.Tag) } ([string]$h.Arg) }
             'page'  { $act = New-STButton "Open $($h.Arg)" 'Ghost' { Show-STPage ([string]$this.Tag) } ([string]$h.Arg) }
             'again' { $act = New-STButton 'Turn on again' 'Ghost' { Show-STAgain } }
+            'fix'   { $act = New-STButton 'Fix it' 'Ghost' { Show-STFix } }
             'link'  { $act = New-STButton 'Get the driver' 'Ghost' { Open-STUrl (Get-STDriverUrl ([string]$this.Tag)) } ([string]$h.Arg) }
         }
         if ($act) { $act.Padding = '12,5'; $act.VerticalAlignment = 'Center'; $act.Margin = '12,0,0,0'; [System.Windows.Controls.Grid]::SetColumn($act, 2); [void]$row.Children.Add($act) }
@@ -14510,9 +14740,11 @@ function Add-STProcTiles($pg) {
     $tip = 'Apps you have open count too. To see what the tweaks saved, compare right after a restart with the same apps open.'
     $UI.ProcTiles.Proc.ToolTip = $tip; $UI.ProcTiles.Svc.ToolTip = $tip
     if ($UI.Run) { $UI.SvcNow = [int]$UI.Run.Now.Services }
-    $c = New-STCard 'Fewest processes' 'One list with every tweak and startup app that can still go on this PC. You pick, one click turns them off, and nothing is deleted. Compare the count after a restart.' ([string][char]0xE9F5)
+    $c = New-STCard "Under $($Global:STProcGoal) processes" 'One list with every tweak and startup app that can still go on this PC, and how many processes each one saves. You pick, one click turns them off, and nothing is deleted.' ([string][char]0xE9F5)
     $c.Tag = 'full'
-    $b = New-STButton 'Show the list' 'Primary' { Invoke-STCall 'Get-STStartupItems' @() 'Looking for what can go...' { param($r, $err) if ($err) { Set-STStatus "Startup apps could not be read: $err" }; $s = @(); if ($r) { $s = @($r.Result) }; Show-STFewer $s } } $null ([string][char]0xE896) '0,12,0,0'
+    $UI.ProcGoal = New-STText 'Counting...' 13 'Text' -Wrap -Margin '0,10,0,0'
+    [void]$c.Child.Children.Add($UI.ProcGoal)
+    $b = New-STButton 'Show the list' 'Primary' { Update-STProcGoal; Invoke-STCall 'Get-STStartupItems' @() 'Looking for what can go...' { param($r, $err) if ($err) { Set-STStatus "Startup apps could not be read: $err" }; $s = @(); if ($r) { $s = @($r.Result) }; Show-STFewer $s } } $null ([string][char]0xE896) '0,12,0,0'
     $b.HorizontalAlignment = 'Left'
     [void]$c.Child.Children.Add($b)
     $pg.Top.Children.Insert(1, $c)
@@ -14572,28 +14804,70 @@ function Add-STProcTools($pg) {
     [void]$mem.Child.Children.Add($mb)
     [void]$sec.Wrap.Children.Add($mem)
     Add-STProcTiles $pg
-    Add-STOnShow $pg { param($p) if (-not $UI.Loaded.Proc) { $UI.Loaded.Proc = $true; Update-STStartup; Update-STBgApps; Update-STAppx; Update-STMem }; Update-STSvcCount }
+    Add-STOnShow $pg { param($p) if (-not $UI.Loaded.Proc) { $UI.Loaded.Proc = $true; Update-STStartup; Update-STBgApps; Update-STAppx; Update-STMem }; Update-STSvcCount; Update-STProcGoal }
 }
 # Everything that takes processes away, in one list. Ticked: safe on this PC. Not ticked: turns off something some people use.
 $Global:STFewer = @('svchostsplit', 'svctelemetry', 'svcmaps', 'svcretail', 'svcfax', 'svctrkwks', 'svcupdaters', 'svcwmp', 'svcsensors', 'svcpca', 'location', 'svcinventory', 'svcai', 'svcrare', 'svcsync', 'svcvendor', 'svcappupdaters', 'svcdatausage', 'svcvpn', 'prelaunch',
-    'nvtelemetry', 'amdtelemetry', 'telemetrytasks', 'moretasks', 'lasttasks', 'firefoxlight', 'winagents', 'voicelisten', 'autoinstallers', 'bgapps', 'edgebg', 'chromebg', 'widgets', 'copilot', 'aiapps', 'phonelink', 'crossdevice', 'lockscreen', 'svcautoplay', 'svcclip', 'svcsharing', 'svcspooler', 'searchindex', 'svcdiag')
+    'nvtelemetry', 'amdtelemetry', 'telemetrytasks', 'moretasks', 'lasttasks', 'firefoxlight', 'winagents', 'voicelisten', 'autoinstallers', 'bgapps', 'edgebg', 'chromebg', 'widgets', 'copilot', 'aiapps', 'lockscreen', 'phonelink', 'svcnahimic', 'svcnvapp', 'svchphelpers', 'svcapple', 'searchindex', 'svcspooler', 'svcclip', 'crossdevice', 'svcautoplay', 'svcsharing', 'svcdiag', 'amdcrashdef')
+# The processes a tweak takes away, to show how many of them run right now.
+$Global:STProcOf = @{
+    widgets = @('Widgets', 'WidgetService', 'WidgetBoard'); copilot = @('Copilot'); lockscreen = @('LockApp'); phonelink = @('PhoneExperienceHost', 'CrossDeviceResume', 'CrossDeviceService'); svcspooler = @('spoolsv'); searchindex = @('SearchIndexer', 'SearchProtocolHost', 'SearchFilterHost')
+    svcnahimic = @('NahimicService', 'NahimicSvc32', 'NahimicSvc64', 'nahimicNotifSys'); svcnvapp = @('nvcontainer', 'NVIDIA Overlay', 'NVIDIA Web Helper'); svchphelpers = @('AppHelperCap', 'DiagsCap', 'NetworkCap', 'SysInfoCap'); svcapple = @('AppleMobileDeviceService', 'mDNSResponder')
+    svcupdaters = @('MicrosoftEdgeUpdate', 'GoogleUpdate'); svcappupdaters = @('armsvc', 'AdobeUpdateService', 'DSAService', 'DSAUpdateService'); amdcrashdef = @('amdfendrsr')
+}
+$Global:STProcGoal = 90
+function Get-STProcSaves([string]$Id) {
+    $g = $UI.ProcG; if (-not $g) { return 0 }
+    if ($Id -eq 'svchostsplit') { return [int][Math]::Max(0, $g.Hosts - $g.Groups) }
+    $n = 0; foreach ($p in @($Global:STProcOf[$Id])) { if ($p) { $n += [int]$g.By[$p] } }; return $n
+}
+# The programs a startup entry has open: Steam.exe also stands for steamwebhelper.
+function Get-STStartSaves([string]$Command) {
+    if (-not $UI.ProcG) { return 0 }
+    $m = [regex]::Matches(($Command -replace '--processStart\s+', '/'), '([^\\/"]+)\.exe'); if (-not $m.Count) { return 0 }
+    $k = $m[$m.Count - 1].Groups[1].Value.Trim(); $n = 0
+    foreach ($p in @($UI.ProcG.By.Keys)) { if ($p -eq $k -or ($k.Length -ge 5 -and $p.StartsWith($k, [StringComparison]::OrdinalIgnoreCase))) { $n += [int]$UI.ProcG.By[$p] } }; return $n
+}
+function Update-STProcGoal {
+    Invoke-STCall 'Get-STProcGroups' @() 'Counting processes...' {
+        param($r, $err)
+        if ($err -or -not $r.Result.All) { $UI.ProcGoal.Text = 'The processes could not be counted.'; return }
+        $g = $UI.ProcG = $r.Result; $goal = $Global:STProcGoal
+        $t = "$($g.All) processes run now. "
+        if ($g.All -lt $goal) { $t += "That is under $goal, so there is nothing left to do." }
+        else {
+            $save = Get-STProcSaves 'svchostsplit'
+            if ($save -gt 5) { $t += "$($g.Hosts) of them are Windows' own service hosts. Grouped, about $($g.Groups) are left" + $(if ($UI.State['svchostsplit'].On) { '. That is already on here and starts with the next restart. ' } else { ' after a restart. ' }) }
+            if ($g.Own.Count) { $t += "Your programs with the most: $($g.Own -join ', '). Close the ones you do not need while you play." }
+        }
+        $UI.ProcGoal.Text = $t
+    }
+}
 # Apps that are fine to open by hand. Drivers, security and anti-cheat programs are never offered here.
-$Global:STStartupKnown = '^(Steam|Discord|Epic|EADM|EADesktop|EA app|Ubisoft|Battle\.net|GalaxyClient|GogGalaxy|RiotClient|Rockstar|Spotify|com\.squirrel|electron\.app|Teams|MSTeams|Microsoft Teams|Skype|Zoom|Slack|Opera|MicrosoftEdgeAutoLaunch|GoogleChromeAutoLaunch|BraveSoftware|Adobe|Acro|CCXProcess|CCleaner|iTunes|Phone Link|YourPhone|Copilot|WhatsApp|Telegram|Cortana|XboxPcApp|GamingApp|Outlook|Viber|uTorrent|BitTorrent|SunJava)'
+$Global:STStartupKnown = '^(Steam|Discord|Epic|EADM|EADesktop|EA app|Ubisoft|Battle\.net|GalaxyClient|GogGalaxy|RiotClient|Rockstar|Spotify|com\.squirrel|electron\.app|Teams|MSTeams|Microsoft Teams|Skype|Zoom|Slack|Opera|MicrosoftEdgeAutoLaunch|GoogleChromeAutoLaunch|BraveSoftware|Adobe|Acro|CCXProcess|CCleaner|iTunes|Phone Link|YourPhone|Copilot|WhatsApp|Telegram|Cortana|XboxPcApp|GamingApp|Outlook|Viber|uTorrent|BitTorrent|SunJava|Overwolf|CurseForge|Blitz|Notion|Figma|Docker Desktop|Guilded|Twitch|Signal|Messenger|Amazon Games|Plex|Roblox)'
 $Global:STStartupSync = '^(OneDrive|Dropbox|GoogleDriveFS|iCloud)'
 function Show-STFewer($Startup) {
-    $yes = New-Object System.Collections.ArrayList; $no = New-Object System.Collections.ArrayList
+    $yes = New-Object System.Collections.ArrayList; $no = New-Object System.Collections.ArrayList; $sum = 0
+    $meta = { param([int]$n) if ($n -gt 1) { "$n processes right now" } elseif ($n) { 'One process right now' } }
     foreach ($id in $Global:STFewer) {
         if (-not (Test-STCanApply $id)) { continue }
-        $t = $ST.ById[$id]
-        if (Test-STRec $t $ST.Hw.Code) { [void]$yes.Add(@{ Key = $id; Label = $t.Name; Sub = (Get-STEffect $id).Text }) }
-        else { $s = (@($t.Warn, $t.Info) | Where-Object { $_ }) -join ' '; if (-not $s) { $s = $t.Desc }; [void]$no.Add(@{ Key = $id; Label = $t.Name; Sub = $s; Checked = $false }) }
+        $t = $ST.ById[$id]; $n = Get-STProcSaves $id
+        if (Test-STRec $t $ST.Hw.Code) { $sum += $n; [void]$yes.Add(@{ N = $n; Key = $id; Label = $t.Name; Sub = (Get-STEffect $id).Text; Meta = (& $meta $n) }) }
+        else { $s = (@($t.Warn, $t.Info) | Where-Object { $_ }) -join ' '; if (-not $s) { $s = $t.Desc }; [void]$no.Add(@{ N = $n; Key = $id; Label = $t.Name; Sub = $s; Meta = (& $meta $n); Checked = $false }) }
     }
     foreach ($a in @($Startup | Where-Object { $_.Enabled })) {
-        if ($a.Name -match $Global:STStartupKnown) { [void]$yes.Add(@{ Key = "start:$($a.Key)"; Label = "Do not start $($a.Name) with Windows"; Sub = 'It still opens when you start it yourself.' }) }
-        elseif ($a.Name -match $Global:STStartupSync) { [void]$no.Add(@{ Key = "start:$($a.Key)"; Label = "Do not start $($a.Name) with Windows"; Sub = 'Your files stop syncing until you open it yourself.'; Checked = $false }) }
+        $n = Get-STStartSaves $a.Command; $it = @{ N = $n; Key = "start:$($a.Key)"; Label = "Do not start $($a.Name) with Windows"; Meta = (& $meta $n) }
+        if ($a.Name -match $Global:STStartupKnown) { $sum += $n; $it.Sub = 'It still opens when you start it yourself.'; [void]$yes.Add($it) }
+        elseif ($a.Name -match $Global:STStartupSync) { $it.Sub = 'Your files stop syncing until you open it yourself.'; $it.Checked = $false; [void]$no.Add($it) }
+        elseif ($a.Name -eq 'SecurityHealth') { $it.Label = 'No Windows Security icon next to the clock'; $it.Sub = 'Only the icon is gone. Your protection stays on.'; $it.Checked = $false; [void]$no.Add($it) }
     }
-    if (-not ($yes.Count + $no.Count)) { Show-STMessage 'Fewest processes' 'Everything here is already done. Apps you still see in Task Manager are ones you opened or that Windows needs.'; return }
-    Show-STModal -Title 'Fewest processes' -Text "Ticked: safe to turn off on this PC. Not ticked: also saves processes, but turns off something you may use, so read the line first. Nothing is deleted, and security, updates, sound, network and sign-in are left alone." -Items (@($yes) + @($no)) -Ok 'Turn off selected' -OnOk {
+    if (-not ($yes.Count + $no.Count)) { Show-STMessage "Under $($Global:STProcGoal) processes" 'Everything here is already done. Apps you still see in Task Manager are ones you opened or that Windows needs.'; return }
+    $now = ''
+    if ($UI.ProcG) {
+        $left = $UI.ProcG.All - $sum; $now = "$($UI.ProcG.All) processes run now, and about $left are left with the ticked ones after a restart. "
+        if ($left -ge $Global:STProcGoal -and $UI.ProcG.Own.Count) { $now += "To get under $($Global:STProcGoal), also close programs you do not need: $($UI.ProcG.Own -join ', '). " }
+    }
+    Show-STModal -Title "Under $($Global:STProcGoal) processes" -Text "${now}Ticked: safe to turn off on this PC. Not ticked: turns off something you may use, so read the line first. Nothing is deleted, and security, updates, sound, network and sign-in are left alone." -Items (@($yes | Where-Object { $_.N } | Sort-Object { -$_.N }) + @($yes | Where-Object { -not $_.N }) + @($no | Where-Object { $_.N } | Sort-Object { -$_.N }) + @($no | Where-Object { -not $_.N })) -Ok 'Turn off selected' -OnOk {
         param($d, $keys)
         if (-not $keys) { return }
         $start = @($keys | Where-Object { $_ -like 'start:*' } | ForEach-Object { $_.Substring(6) })
@@ -15086,7 +15360,14 @@ function Build-STTools {
     [void]$aw.Children.Add((New-STButton 'Check everything again' 'Ghost' { Start-STRescan -Full } $null ([string][char]0xE72C)))
     [void]$ab.Child.Children.Add($aw)
     [void]$sec4.Wrap.Children.Add($ab)
-    foreach ($news in @(@('4.6', @(
+    foreach ($news in @(@('4.7', @(
+        'Less FPS, FPS drops or ping spikes after a profile? The tweaks that can do that are out of the profiles. The app offers once to undo the ones you still have on. Later you find it on the Home page: "Less FPS or spikes?".'
+        'The biggest one was "AMD Fluid Motion Frames: Off". It takes away the extra frames that HYPR-RX adds, so 200 on the counter can turn into 120.'
+        'PCs without a graphics card, and laptops: milder processor and graphics settings, because the parts there share power or cooling.'
+        'Under 90 processes: the Processes page shows how many run now, what keeps the number up, and one list that turns off what your PC can do without. More of those tweaks are in every profile.'
+        'Shadow Booster connects every time: it tries several servers and ways for every place, starts Cloudflare WARP when it is stopped, and takes the nearest place when one is down. If nothing works it says why.'
+        'Four colours: purple, blue, red and green. Click the small round button at the bottom left.')),
+        @('4.6', @(
         'Shadow Booster shows the way your game takes on a live map: you, the cities your provider sends you through, and the server. The route in use is bright, the others are dashed.'
         'It takes the fastest of three routes now: your normal one, Cloudflare, and your own server in Dallas. The Network page helps you set that server up in three steps. You rent it yourself, for about $5 a month.'
         'New: 10 things that raise your ping. Boost measures them, fixes what a program can fix and tells you the rest.'
@@ -15640,7 +15921,7 @@ function New-STBoostCard {
     $g = New-STWrap -Margin '0,4,0,0'
     $UI.BoostGo = New-STButton 'Boost' 'Primary' { try { Switch-STBoost } catch { Show-STError $_ } } $null '' '0,0,10,8'; $UI.BoostGo.MinWidth = 130
     $UI.BoostGet = New-STButton 'Add the Cloudflare route (free)' 'Ghost' {
-        Show-STModal -Title 'Add Cloudflare WARP?' -Text "This route goes through the network of Cloudflare, with their free program WARP.`n`nThis opens the download from Cloudflare. Install it, open it once and accept its terms. Then come back and press Boost. While this route is on, all internet traffic of this PC goes through Cloudflare." -Ok 'Open the download' -OnOk { Open-STUrl 'https://downloads.cloudflareclient.com/v1/download/windows/ga' }
+        Show-STModal -Title 'Add Cloudflare WARP?' -Text "This route goes through the network of Cloudflare, with their free program WARP.`n`nThis opens the download from Cloudflare. Install it, then come back and press Boost. While this route is on, all internet traffic of this PC goes through Cloudflare." -Ok 'Open the download' -OnOk { Open-STUrl 'https://downloads.cloudflareclient.com/v1/download/windows/ga' }
     } $null '' '0,0,0,8'
     [void]$g.Children.Add($UI.BoostGo); [void]$g.Children.Add($UI.BoostGet); [void]$c.Child.Children.Add($g)
     $UI.BoostSay = New-STText '' 13 'Text' -Wrap -Margin '0,4,0,4'; [void]$c.Child.Children.Add($UI.BoostSay)
@@ -15665,7 +15946,7 @@ function Set-STRouteMap([switch]$Busy) {
     $m = $UI.RouteMap; if (-not $m) { return }
     $b = $UI.BoostInfo; $code = $UI.BoostRegion; if ($b) { $code = $b.Region }
     $to = Get-STSpot $code; $name = 'Dallas, Texas'
-    if ($code -ne 'dallas') { $name = [string]@($Global:STRegions.Keys | Where-Object { $Global:STRegions[$_] -eq $code })[0]; if ($code -like 'F:?*') { $name = 'Fortnite ' + @($Global:STFortnite.Keys | Where-Object { "F:$($Global:STFortnite[$_])" -eq $code })[0] } }
+    if ($code -ne 'dallas') { $name = Get-STPlace $code }
     # The first city on the way is where you are, or close to it. Without one it is a guess from the time zone of Windows.
     $me = @{ Lat = $UI.NetScene.Lat; Lon = $UI.NetScene.Lon }; if ($b -and $b.Way.Count) { $me = $b.Way[0] }; $you = 'You (approx.)'
     $lines = New-Object System.Collections.ArrayList; $m.Ping = -1; $m.Busy = [bool]$Busy; $m.Say = ''
@@ -15809,14 +16090,15 @@ function Switch-STBoost {
 function Start-STBoostUi {
     $UI.BoostInfo = $null; Set-STBoostLook $true; Show-STBoostParts $null @(); Set-STRouteMap -Busy
     $UI.BoostSay.Text = 'Measuring. Your connection can stop for a few seconds.'
-    Invoke-STCall 'Start-STBoost' @($UI.BoostRegion, (Get-STDallasCode)) 'Shadow Booster looks for the fastest route...' {
+    Invoke-STCall 'Start-STBoost' @($UI.BoostRegion, (Get-STDallasCode), [bool](Get-STUiPref).WarpTerms) 'Shadow Booster looks for the fastest route...' {
         param($r, $err)
         if ($err) { Set-STBoostLook; Set-STRouteMap; $UI.BoostSay.Text = "Not boosted. $err"; return }
         $b = $r.Result; $place = $b.Place; $UI.BoostInfo = $b
         $UI.Boost = New-Object ShadowRoute $b.To, $b.Port
-        $UI.Boost.Start(); $UI.BoostAt = Get-Date; $UI.BoostTimer.Start()
+        $UI.Boost.Start(); $UI.BoostAt = $UI.BoostFixAt = Get-Date; $UI.BoostDown = $false; $UI.BoostTimer.Start()
         $names = [ordered]@{ Normal = 'Your normal route'; Warp = 'Cloudflare route'; Dallas = 'Your Dallas server' }
         $say = @("Boost is on for $place. Keep Shadow Tweaks open while you play; you can minimize it.")
+        if ($b.Asked) { $say += "$($b.Asked) does not answer right now, so this is the nearest place that does." }
         foreach ($k in $names.Keys) {
             if ($b[$k]) { $say += "$($names[$k]): $(Format-STRoute $b[$k])$(if ($b.Use -eq $k) { '   IN USE' })" }
             if ($b.Why[$k]) { $say += "$($names[$k]) could not be used: $($b.Why[$k])" }
@@ -15828,22 +16110,41 @@ function Start-STBoostUi {
         $UI.BoostSay.Text = $say -join "`n"
         Show-STBoostParts $b.Parts $b.Advice; Set-STRouteMap; Show-STChecks
         Set-STBoostLook; Set-STStatus "Shadow Booster is on: $place."
+        if ($b.Terms -and -not $UI.TermsAsked) {
+            $UI.TermsAsked = $true
+            Show-STModal -Title 'Use the Cloudflare route too?' -Text "Cloudflare WARP is installed, but its terms were never accepted, so this route could not be measured.`n`nThe terms: cloudflare.com/application/terms`nPrivacy: cloudflare.com/application/privacypolicy`n`nWith the button below you accept them, and Shadow Booster connects and measures again." -Ok 'I accept, boost again' -Cancel 'Not now' -OnOk { Save-STUiPref @{ WarpTerms = $true }; if ($UI.Boost) { $UI.Boost.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop() }; Start-STBoostUi }
+        }
     }
 }
-function Stop-STBoostUi([string]$Why = '') {
+function Stop-STBoostUi {
     $b = $UI.Boost; if (-not $b) { return }
     $b.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop()
-    $sum = "Boost is off. $(if ($Why) { "$Why " })It ran for {0:N0} minutes" -f ((Get-Date) - $UI.BoostAt).TotalMinutes
+    $sum = 'Boost is off. It ran for {0:N0} minutes' -f ((Get-Date) - $UI.BoostAt).TotalMinutes
     if ($b.Average -ge 0) { $sum += (' with {0:N0} ms on average, {1} spike(s) and {2} time(s) without an answer.' -f $b.Average, $b.Spikes, $b.Lost) } else { $sum += '.' }
     $UI.BoostSay.Text = $sum; Set-STBoostLook $true
     if ($UI.BoostInfo) { $UI.BoostInfo.Use = 'Normal' }; Set-STRouteMap
     Invoke-STCall 'Stop-STBoost' @() 'Putting your normal route back...' { param($r, $err) Set-STBoostLook; if ($err) { $UI.BoostSay.Text += "`n$err" } }
 }
+function Repair-STBoostUi {
+    $b = $UI.BoostInfo; $UI.BoostFixAt = (Get-Date).AddHours(1)
+    Invoke-STCall 'Repair-STBoost' @($b.Region, $b.Use) 'No answer. Shadow Booster looks for another way...' {
+        param($r, $err)
+        $UI.BoostFixAt = (Get-Date).AddSeconds(30); if (-not $UI.Boost) { return }
+        if ($err) { $UI.BoostSay.Text = "Boost is on, but the server does not answer. $err"; return }
+        $x = $r.Result; $b = $UI.BoostInfo; $was = $b.Use; $b.Use = $x.Use; $on = "Boost is on for $($b.Place)."
+        if ($x.To) { $UI.Boost.Move($x.To, $x.Port); $b.To = $x.To; $b.Port = $x.Port }
+        $UI.BoostDown = -not $x.To
+        if ($was -ne $x.Use) { $on += " The $(if ($was -eq 'Warp') { 'Cloudflare route' } else { 'Dallas server' }) stopped answering, so you are on your normal route now." }
+        $UI.BoostSay.Text = $(if ($x.To) { $on } else { 'Boost is on, but there is no internet right now. It goes on by itself as soon as it is back.' })
+        Set-STRouteMap
+    }
+}
 function Update-STBoost {
     $b = $UI.Boost; if (-not $b) { return }
     $l = @($b.Last()); if (-not $l.Count) { return }
-    # The other route is dead: without this the whole PC would have no internet until someone looks here.
-    if ($UI.BoostInfo.Use -ne 'Normal' -and $l.Count -ge 8 -and -not @($l | Select-Object -Last 8 | Where-Object { $_ -ge 0 }).Count) { Stop-STBoostUi 'The boosted route stopped answering, so your normal route is back.'; return }
+    # No answer for a while: is it the server, the route or the internet? The boost goes on with what works.
+    if ($UI.BoostDown -and $l[$l.Count - 1] -ge 0) { $UI.BoostDown = $false; $UI.BoostSay.Text = "Boost is on for $($UI.BoostInfo.Place). Your internet is back." }
+    if ($l.Count -ge 8 -and (Get-Date) -gt $UI.BoostFixAt -and -not @($l | Select-Object -Last 8 | Where-Object { $_ -ge 0 }).Count) { Repair-STBoostUi }
     if ($UI.Current -ne 'Network') { return }
     $t = $UI.BoostTiles; $now = $l[$l.Count - 1]; $good = [double[]]@($l | ForEach-Object { [Math]::Max(0.0, $_) })
     if ($UI.RouteMap) { $UI.RouteMap.Ping = $now }
@@ -16692,7 +16993,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/4.6";
+    public string Agent = "ShadowTweaks/4.7";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -19739,6 +20040,29 @@ function Save-STUiPref([hashtable]$P) {
     if ($old) { foreach ($x in $old.PSObject.Properties) { if (-not $P.ContainsKey($x.Name)) { $P[$x.Name] = $x.Value } } }
     try { if (-not (Test-Path -LiteralPath $ST.Data)) { [void](New-Item -ItemType Directory -Force -Path $ST.Data) }; [IO.File]::WriteAllText((Join-Path $ST.Data 'ui.json'), ($P | ConvertTo-Json)) } catch { }
 }
+# The colours of the app, in the order of Palette.Theme in the drawing code.
+$Global:STColors = [ordered]@{ Purple = '#C43CF0'; Blue = '#3C7BFF'; Red = '#FF3B4E'; Green = '#2FC97E' }
+# Pictures, pens and styles get their colour when they are made, so the app opens a second time in the new one and this window goes when that one is there.
+function Set-STColorTheme([string]$Name) {
+    $UI.ColorPop.IsOpen = $false
+    if ($Name -eq @($Global:STColors.Keys)[[ShadowFx.Palette]::Theme]) { return }
+    if ($UI.Boost) { Show-STMessage 'Boost is on' 'Stop Boost first, then change the colour. Shadow Tweaks opens again for that, and your boosted route would end.'; return }
+    Save-STUiPref @{ Color = $Name }
+    $UI.Recolor = $true; Set-STStatus "Changing the colour to $($Name.ToLower())..."
+}
+# Called by the window's timer, so a change that is still running finishes first.
+function Update-STColorTheme {
+    if ($UI.NextApp) {
+        $p = $UI.NextApp; $p.Refresh()
+        if ($p.HasExited -or $p.MainWindowHandle -ne [IntPtr]::Zero -or (Get-Date) -gt $UI.NextUntil) { $UI.Win.Close() }
+        return
+    }
+    if (-not $UI.Recolor -or $UI.Running -or $UI.Queue.Count) { return }
+    $UI.Recolor = $false; $w = $UI.Win
+    $UI.LoadText.Text = 'Changing the colour...'; $UI.Loading.Visibility = 'Visible'; $w.IsEnabled = $false
+    $env:SHADOW_AT = @($UI.Current, [int]$w.RestoreBounds.Left, [int]$w.RestoreBounds.Top, [int]$w.RestoreBounds.Width, [int]$w.RestoreBounds.Height, [string]$w.WindowState) -join '|'
+    $UI.NextUntil = (Get-Date).AddSeconds(40); $UI.NextApp = Start-STAgain
+}
 function Set-STSpace([bool]$On) {
     $UI.Sky.Visibility = $UI.Trail.Visibility = $(if ($On) { 'Visible' } else { 'Collapsed' })
     [ShadowFx.CardLook]::Space($On)
@@ -19754,10 +20078,13 @@ function Set-STSpace([bool]$On) {
 }
 function Initialize-STWindow {
     Import-STFx
-    $win = [Windows.Markup.XamlReader]::Parse($Global:STXaml)
+    $pref = Get-STUiPref
+    [ShadowFx.Palette]::Theme = [Math]::Max(0, [Array]::IndexOf(@($Global:STColors.Keys), [string]$pref.Color))
+    $x = $Global:STXaml; if ([ShadowFx.Palette]::Theme) { $x = [regex]::Replace($x, '#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6})\b', { param($m) [string][ShadowFx.Fx]::C($m.Value) }) }
+    $win = [Windows.Markup.XamlReader]::Parse($x)
     $UI.Win = $win
     foreach ($n in 'Root', 'Nav', 'Pages', 'Side', 'SideSky', 'SideFoot', 'LiveCard', 'LiteSwitch', 'SpaceSwitch', 'Sky', 'HwCard', 'HwTier', 'HwLine', 'TierChip', 'TierText', 'BtnRestore', 'BtnUndoAll', 'BtnMin', 'BtnMax', 'BtnClose',
-                   'Spinner', 'SpinRot', 'StatusText', 'AdminText', 'VersionText', 'Loading', 'LoadHost', 'LoadText',
+                   'Spinner', 'SpinRot', 'BtnColor', 'ColorPop', 'ColorDots', 'StatusText', 'AdminText', 'VersionText', 'Loading', 'LoadHost', 'LoadText',
                    'Modal', 'ModalBox', 'ModalTitle', 'ModalText', 'ModalList', 'ModalScroll', 'ModalOk', 'ModalCancel') { $UI[$n] = $win.FindName($n) }
     $ico = Join-Path $Global:STScriptDir 'shadow.ico'
     if (Test-Path -LiteralPath $ico) { try { $win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri $ico)) } catch { } }
@@ -19766,7 +20093,6 @@ function Initialize-STWindow {
     [ShadowFx.TweakCard]::LinkStyle = Get-STRes 'Link'
     # Lite visuals: on by itself when Windows has no graphics acceleration, otherwise the choice made here.
     $gfx = 2; try { $gfx = [System.Windows.Media.RenderCapability]::Tier -shr 16 } catch { }
-    $pref = Get-STUiPref
     $lite = ($gfx -eq 0); if ($pref -and $null -ne $pref.Lite) { $lite = [bool]$pref.Lite }
     if ($gfx -lt 2) { [ShadowFx.Scene]::MaxFps = 30 }
     [ShadowFx.Scene]::SetLite($lite)
@@ -19780,6 +20106,17 @@ function Initialize-STWindow {
     [void]$UI.Root.Child.Children.Add($UI.Trail)
     $UI.SpaceSwitch.IsChecked = -not ($pref -and $pref.Space -eq $false)
     $UI.SpaceSwitch.Add_Click({ $on = [bool]$this.IsChecked; Set-STSpace $on; Save-STUiPref @{ Space = $on } })
+    foreach ($k in $Global:STColors.Keys) {
+        $d = New-Object System.Windows.Controls.Button
+        $d.Style = Get-STRes 'Dot'; $d.Width = $d.Height = 30; $d.Margin = '3,0,3,0'; $d.Tag = $k; $d.ToolTip = $k
+        [System.Windows.Automation.AutomationProperties]::SetName($d, $k)
+        # The real colour, also while the app is in another one
+        $d.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($Global:STColors[$k]))
+        $d.BorderBrush = $(if ($k -eq @($Global:STColors.Keys)[[ShadowFx.Palette]::Theme]) { [System.Windows.Media.Brushes]::White } else { [System.Windows.Media.Brushes]::Transparent })
+        $d.Add_Click({ try { Set-STColorTheme ([string]$this.Tag) } catch { Show-STError $_ } })
+        [void]$UI.ColorDots.Children.Add($d)
+    }
+    $UI.BtnColor.Add_Click({ $UI.ColorPop.IsOpen = $true })
     $UI.LiveMini = New-Object ShadowFx.MiniLive
     $UI.LiveCard.Child = $UI.LiveMini
     $UI.LoadCore = New-Object ShadowFx.CoreScene
@@ -19806,6 +20143,11 @@ function Initialize-STWindow {
         if ($win.Width -gt $wa.Width - 24) { $win.Width = [Math]::Max($win.MinWidth, $wa.Width - 24) }
         if ($win.Height -gt $wa.Height - 24) { $win.Height = [Math]::Max($win.MinHeight, $wa.Height - 24) }
     }
+    if (($env:SHADOW_AT + '') -match '^(\w+)\|(-?\d+)\|(-?\d+)\|(\d+)\|(\d+)\|(\w+)$') {
+        $UI.FirstPage = $Matches[1]; $win.WindowStartupLocation = 'Manual'; $win.Left = [int]$Matches[2]; $win.Top = [int]$Matches[3]; $win.Width = [int]$Matches[4]; $win.Height = [int]$Matches[5]
+        if ($Matches[6] -eq 'Maximized') { $win.WindowState = 'Maximized' }
+        $env:SHADOW_AT = ''
+    }
     $UI.ModalOk.Add_Click({ Close-STModal $true })
     $UI.ModalCancel.Add_Click({ Close-STModal $false })
     $win.Add_PreviewKeyDown({ if ($UI.Modal.Visibility -eq 'Visible' -and $_.Key -eq 'Escape') { Close-STModal $false; $_.Handled = $true } })
@@ -19822,7 +20164,7 @@ function Initialize-STWindow {
         $k = ''; $fn = ''
         if ($it.Job) { $k = [string]$it.Job.Kind; $fn = [string]$it.Job.Fn }
         $writes = 'Invoke-STClean', 'Remove-STAppx', 'Set-STDns', 'Invoke-STFix', 'New-STRestorePoint', 'Set-STStartupItem', 'Set-STGameOption', 'Remove-STGame', 'Stop-STBgApps', 'Clear-STStandby', 'Disable-STStartupItems',
-                  'Set-STDeviceState', 'Set-STQueuePref', 'Add-STGame', 'Start-STBoost', 'Stop-STBoost'
+                  'Set-STDeviceState', 'Set-STQueuePref', 'Add-STGame', 'Start-STBoost', 'Stop-STBoost', 'Repair-STBoost'
         if ($k -eq 'apply' -or $k -eq 'undoall' -or ($k -eq 'call' -and $writes -contains $fn)) {
             $_.Cancel = $true
             $UI.CloseWhenDone = $true
@@ -19835,7 +20177,7 @@ function Initialize-STWindow {
     $UI.Nav.IsEnabled = $false
     $UI.Timer = New-Object System.Windows.Threading.DispatcherTimer
     $UI.Timer.Interval = [TimeSpan]::FromMilliseconds(120)
-    $UI.Timer.Add_Tick({ try { Update-STJobs; Update-STUpdate } catch { Show-STError $_ } })
+    $UI.Timer.Add_Tick({ try { Update-STJobs; if (-not $UI.NextApp) { Update-STUpdate }; Update-STColorTheme } catch { Show-STError $_ } })
     $win.Add_PreviewMouseDown({ $UI.Touched = $true })
     $win.Add_PreviewKeyDown({ $UI.Touched = $true })
 }
@@ -19919,13 +20261,14 @@ function Complete-STInit($r, $err) {
     $UI.Nav.IsEnabled = $true
     $UI.Loading.Visibility = 'Collapsed'
     $UI.LoadHost.Children.Clear(); $UI.LoadCore = $null
-    Show-STPage 'Home'
+    Show-STPage 'Home'; if ($UI.FirstPage) { Show-STPage $UI.FirstPage }
     $c = Get-STCounts
     $msg = "Ready. $($c.On) of $($ST.Tweaks.Count) tweaks are on"
     if ($c.RecLeft) { $msg += ", and $($c.RecLeft) more are recommended for this PC." } else { $msg += '.' }
     Set-STStatus $msg
     Write-STLog "START $($hw.Label) $($hw.Code) admin=$($hw.IsAdmin) on=$($c.On)"
     if ($UI.Snapshot) { Start-STSnapshots; return }
+    if ($r.Run -and $r.Run.New -and @(Get-STFixIds | Where-Object { $Global:STFixAsk -notcontains $_ }).Count) { Show-STFix -Update }
     if ($r.Run -and $r.Run.From -and @(Get-STAgainIds).Count) { Show-STAgain ([string]$r.Run.From) }
 }
 
@@ -20205,6 +20548,13 @@ function Receive-STUpdate {
     catch { $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }; Write-STLog "UPDATE not done: $($x.Message)" }
     finally { $u.Ps.Dispose() }
 }
+# Starts the app a second time, without a question from Windows, because the rights are the same.
+function Start-STAgain {
+    if ($Global:STMutex) { $Global:STMutex.Dispose() }
+    $a = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $Global:STScriptPath
+    if (-not $IsAdmin) { $a += ' -NoElevate' }
+    return (Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $a -WindowStyle Hidden -PassThru)
+}
 function Restart-STApp { $UI.Restart = $true; $UI.Win.Close() }
 # Called by the window's timer. Starts the new version at once while nobody has used the window yet, and asks otherwise.
 function Update-STUpdate {
@@ -20218,14 +20568,10 @@ function Update-STUpdate {
 }
 # After the window is gone: starts the new version, or looks for one a last time.
 function Complete-STUpdate {
+    if ($UI.NextApp) { return }
+    if ($UI.Restart) { [void](Start-STAgain); return }
     # The app can be opened again while this still runs.
     if ($Global:STMutex) { $Global:STMutex.Dispose() }
-    if ($UI.Restart) {
-        $a = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $Global:STScriptPath
-        if (-not $IsAdmin) { $a += ' -NoElevate' }
-        Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $a -WindowStyle Hidden
-        return
-    }
     if (-not $UI.Upd) { Start-STUpdate }
     if ($UI.Upd -and $UI.Upd.H.AsyncWaitHandle.WaitOne(90000)) { [void](Receive-STUpdate) }
 }
