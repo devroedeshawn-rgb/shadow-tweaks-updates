@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 4.9
+    Shadow Tweaks 5.0
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -883,7 +883,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '4.9'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.0'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -10405,10 +10405,10 @@ $Global:STXaml = @'
               </Grid>
               <Grid Margin="4,8,2,0">
                 <StackPanel>
-                  <TextBlock Text="Galaxy theme" FontSize="12" Foreground="{StaticResource Text}"/>
+                  <TextBlock Text="Moving theme" FontSize="12" Foreground="{StaticResource Text}"/>
                   <TextBlock Text="Off is lighter for weak PCs" FontSize="10.5" Foreground="{StaticResource Faint}"/>
                 </StackPanel>
-                <CheckBox x:Name="SpaceSwitch" Style="{StaticResource Switch}" AutomationProperties.Name="Galaxy theme" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                <CheckBox x:Name="SpaceSwitch" Style="{StaticResource Switch}" AutomationProperties.Name="Moving theme" HorizontalAlignment="Right" VerticalAlignment="Center"/>
               </Grid>
             </StackPanel>
             <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -10428,9 +10428,16 @@ $Global:STXaml = @'
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           <StackPanel Orientation="Horizontal">
-            <Button x:Name="BtnColor" Style="{StaticResource Dot}" Background="{StaticResource AccentGrad}" BorderBrush="#4A3D60" Margin="-4,0,10,0" ToolTip="Change the colour" AutomationProperties.Name="Change the colour"/>
+            <Button x:Name="BtnColor" Style="{StaticResource Dot}" Background="{StaticResource AccentGrad}" BorderBrush="#4A3D60" Margin="-4,0,10,0" ToolTip="Change the theme and the colour" AutomationProperties.Name="Change the theme and the colour"/>
             <Popup x:Name="ColorPop" PlacementTarget="{Binding ElementName=BtnColor}" Placement="Top" VerticalOffset="-8" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
-              <Border CornerRadius="19" Padding="9,8" Background="#F2120C1A" BorderBrush="#4F2A86" BorderThickness="1"><StackPanel x:Name="ColorDots" Orientation="Horizontal"/></Border>
+              <Border CornerRadius="16" Padding="12,10,12,11" Background="#F2120C1A" BorderBrush="#4F2A86" BorderThickness="1">
+                <StackPanel>
+                  <TextBlock Text="Theme" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="4,0,0,6"/>
+                  <StackPanel x:Name="ThemePicks" Orientation="Horizontal"/>
+                  <TextBlock Text="Colour" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="4,10,0,3"/>
+                  <StackPanel x:Name="ColorDots" Orientation="Horizontal"/>
+                </StackPanel>
+              </Border>
             </Popup>
             <Grid x:Name="Spinner" Width="14" Height="14" Margin="0,0,9,0" VerticalAlignment="Center" Visibility="Collapsed" RenderTransformOrigin="0.5,0.5">
               <Grid.RenderTransform><RotateTransform x:Name="SpinRot"/></Grid.RenderTransform>
@@ -12549,18 +12556,317 @@ public class TweakCard : GlowCard {
     static void Dot(DrawingContext d, Point p) { d.DrawEllipse(dot, null, p, 13, 13); d.DrawEllipse(Brushes.White, null, p, 2, 2); }
 }
 
-// The pictures of the galaxy theme, worked out once per start on a thread of their own: a spiral galaxy seen from above with arms, dark
-// dust lanes, pink gas and thousands of stars, and purple clouds on black for behind it.
+// The pictures of the other themes, worked out like the ones of the galaxy: on a thread of their own, only for the theme that is chosen.
+// Everything is mixed in violet and pink; Cosmos.Tint turns that into the chosen colour.
+public static class Looks {
+    static double Hills(double x, double y, int n) { return Cosmos.Hills(x, y, n); }
+    static double Step(double a, double b, double x) { return Cosmos.Step(a, b, x); }
+    static BitmapSource Done(byte[] z, int w, int h, bool clear) { Cosmos.Tint(z); BitmapSource s = BitmapSource.Create(w, h, 96, 96, clear ? PixelFormats.Pbgra32 : PixelFormats.Bgr32, null, z, w * 4); s.Freeze(); return s; }
+    static void Put(byte[] z, int o, double r, double g, double b, double a) { z[o] = Cosmos.B(b); z[o + 1] = Cosmos.B(g); z[o + 2] = Cosmos.B(r); z[o + 3] = Cosmos.B(a); }
+
+    // ----- Stars: the band of the Milky Way with dark dust in it, from the lower left to the upper right
+    public static BitmapSource MilkyWay(int w, int h) {
+        byte[] z = new byte[w * h * 4]; Random k = new Random(5);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            double u = x / (double)h, v = y / (double)h, far = (u * 0.50 + v * 0.866 - 0.86) + (Hills(u * 1.7 + 3, v * 1.7 + 8, 3) - 0.5) * 0.36, along = u * 0.866 - v * 0.5, band = Math.Exp(-far * far / 0.030), wide = Math.Exp(-far * far / 0.16);
+            double f = Hills(u * 4.5 + 20, v * 4.5 + 9, 6), dust = Math.Exp(-(far + 0.02) * (far + 0.02) / 0.004) * Step(0.42, 0.62, Hills(u * 5 + 61, v * 5 + 33, 6)), warm = Step(0.2, 1.1, along), n = (k.NextDouble() - 0.5) / 255;
+            double g = band * (0.25 + 1.1 * f * f) * (1 - 0.9 * dust) + wide * 0.16 * f, core = band * band * Step(0.45, 0.75, f) * (1 - dust);
+            Put(z, (y * w + x) * 4, 0.016 + g * (0.26 + 0.24 * warm) + core * 0.20 + n, 0.010 + g * 0.13 + core * 0.12 + n, 0.042 + g * (0.50 - 0.04 * warm) + core * 0.20 + n, 1);
+        }
+        return Done(z, w, h, false);
+    }
+
+    // ----- Astronaut: a planet with rings
+    public static BitmapSource Planet(int n) {
+        byte[] z = new byte[n * n * 4]; const double Rad = 0.50, flat = 0.27; double ca = Math.Cos(-0.36), sa = Math.Sin(-0.36), lx = -0.62, ly = 0.50, lz = 0.605;
+        for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
+            double u = (x + 0.5) / n * 2 - 1, v = 1 - (y + 0.5) / n * 2, p = u * ca + v * sa, q = -u * sa + v * ca, r = Math.Sqrt(u * u + v * v) / Rad, R = 0, G = 0, L = 0, A = 0;
+            if (r < 1.004) {
+                double pz = Math.Sqrt(Math.Max(0, 1 - r * r)), nx = p / Rad, ny = q / Rad, ty = ny * 0.963 - pz * 0.27, tz = ny * 0.27 + pz * 0.963, lat = Math.Asin(Math.Max(-1, Math.Min(1, ty))), lon = Math.Atan2(nx, tz);
+                double warp = Hills(lon * 2.2 + 7, lat * 6 + 3, 4) - 0.5, band = Hills(3.3, lat * 5.2 + warp * 0.55 + 20, 3), fine = Hills(lon * 5 + warp * 5 + 40, lat * 26 + warp * 5, 5), storm = Math.Exp(-(Math.Pow((lon + 0.42) / 0.20, 2) + Math.Pow((lat + 0.36) / 0.085, 2)));
+                double t = Step(0.30, 0.70, band * 0.72 + fine * 0.30), sun = (u / Rad) * lx + (v / Rad) * ly + pz * lz, day = Step(-0.12, 0.95, sun), rim = Math.Pow(1 - pz, 3);
+                // The shadow that the rings throw on the planet
+                double cast = Math.Exp(-Math.Pow((ny - 0.13 + 0.10 * pz) / 0.045, 2)) * 0.6; day *= 1 - cast * Step(0.05, 0.4, day);
+                R = (0.24 + 0.62 * t + storm * 0.35) * day; G = (0.10 + 0.34 * t * t + storm * 0.12) * day; L = (0.46 + 0.46 * t + storm * 0.10) * day;
+                R += rim * (0.10 + 0.75 * day); G += rim * 0.34 * day; L += rim * (0.22 + 0.80 * day); A = Step(1.004, 0.992, r); R *= A; G *= A; L *= A;
+            } else { double air = Math.Exp(-(r - 1) / 0.05) * Step(-0.5, 0.8, (u * lx + v * ly) / (r * Rad)) * 0.6; R = air * 0.62; G = air * 0.28; L = air; A = air * 0.5; }
+            double k = Math.Sqrt(p * p + q * q / (flat * flat)) / Rad; bool front = q < 0;
+            if (k > 1.22 && k < 1.97 && (front || r > 1)) {
+                double g = Hills(k * 34, 5.5, 4), a = (0.20 + 0.75 * g) * Step(1.22, 1.27, k) * Step(1.97, 1.90, k) * (1 - 0.93 * Math.Exp(-Math.Pow((k - 1.68) / 0.018, 2))), dark = 1;
+                // and the shadow of the planet on the rings
+                if (!front && u > 0.02 && Math.Abs(v + u * 0.80 - 0.02) < Rad * 0.62) dark = 0.12;
+                double b = a * dark; R = R * (1 - a) + b * (0.62 + 0.30 * g); G = G * (1 - a) + b * (0.44 + 0.30 * g); L = L * (1 - a) + b * (0.80 + 0.18 * g); A = A + a * (1 - A);
+            }
+            Put(z, (y * n + x) * 4, R, G, L, A);
+        }
+        return Done(z, n, n, true);
+    }
+
+    // ----- Astronaut: a sum of round shapes; a ray per picture point walks until it touches one
+    static double kind;   // what the last call of Man was nearest to: 0 suit, 1 helmet, 2 visor, 3 dark parts, 4 stripes, 5 box on the chest, 6 lamps
+    static double along;
+    static double Len(double x, double y, double z) { return Math.Sqrt(x * x + y * y + z * z); }
+    static double Box(double x, double y, double z, double a, double b, double c, double r) { x = Math.Abs(x) - a + r; y = Math.Abs(y) - b + r; z = Math.Abs(z) - c + r; return Len(Math.Max(x, 0), Math.Max(y, 0), Math.Max(z, 0)) + Math.Min(Math.Max(x, Math.Max(y, z)), 0) - r; }
+    static double Limb(double x, double y, double z, double ax, double ay, double az, double bx, double by, double bz, double r0, double r1) {
+        double dx = bx - ax, dy = by - ay, dz = bz - az, t = ((x - ax) * dx + (y - ay) * dy + (z - az) * dz) / (dx * dx + dy * dy + dz * dz); t = t < 0 ? 0 : t > 1 ? 1 : t; along = t;
+        return Len(x - ax - dx * t, y - ay - dy * t, z - az - dz * t) - r0 - (r1 - r0) * t;
+    }
+    static double Soft(double a, double b, double k) { double h = Math.Max(k - Math.Abs(a - b), 0) / k; return Math.Min(a, b) - h * h * k * 0.25; }
+    static readonly double[] limb = {   // from, to, thickness at both ends; the first four are arms
+        -0.31, 0.21, 0.00, -0.66, 0.20, 0.10, 0.150, 0.125,   -0.66, 0.20, 0.10, -0.80, 0.58, 0.22, 0.125, 0.105,   0.31, 0.21, 0.00, 0.60, -0.06, 0.12, 0.150, 0.125,   0.60, -0.06, 0.12, 0.50, -0.32, 0.42, 0.125, 0.105,
+        0.15, -0.44, 0.00, 0.25, -0.86, 0.26, 0.180, 0.150,   0.25, -0.86, 0.26, 0.24, -1.26, 0.02, 0.150, 0.125,   -0.15, -0.44, 0.00, -0.22, -0.88, 0.08, 0.180, 0.150,   -0.22, -0.88, 0.08, -0.36, -1.22, -0.18, 0.150, 0.125 };
+    static double Man(double x, double y, double z, bool what) {
+        double suit = Box(x, y - 0.02, z, 0.31, 0.36, 0.22, 0.15), near, d; suit = Soft(suit, Len(x / 0.27, (y + 0.40) / 0.20, z / 0.21) * 0.2 - 0.2, 0.12); int k = 0; double band = 9, far = 9;
+        for (int i = 0; i < 8; i++) {
+            int o = i * 8; if (!what) { d = Len(x - (limb[o] + limb[o + 3]) / 2, y - (limb[o + 1] + limb[o + 4]) / 2, z - (limb[o + 2] + limb[o + 5]) / 2) - 0.45; if (d > 0.15) { far = Math.Min(far, d); continue; } }
+            d = Limb(x, y, z, limb[o], limb[o + 1], limb[o + 2], limb[o + 3], limb[o + 4], limb[o + 5], limb[o + 6], limb[o + 7]);
+            d += 0.006 * Math.Sin(along * 34); suit = Soft(suit, d, (i & 1) == 0 ? 0.10 : 0.05); if (what && (i & 1) == 0 && Math.Abs(along - 0.52) < 0.09 && d < band) band = d;
+        }
+        double hel = Len(x, y - 0.64, z) - 0.335; near = Math.Min(suit, far); d = Math.Min(near, hel); if (d > 0.5) return d - 0.3;   // everything else is closer than 0.3 to these
+        double face = Len(x, (y - 0.645) / 0.86, z - 0.115) - 0.285; if (hel < near) { near = hel; k = 1; } if (face < near) { near = face; k = 2; }
+        d = Len(Math.Sqrt(x * x + z * z) - 0.235, (y - 0.365) * 1.2, 0) - 0.055; if (d < near) { near = d; k = 3; }
+        d = Box(x, y - 0.10, z + 0.33, 0.29, 0.42, 0.15, 0.07); if (d < near) { near = d; k = 1; }      // life support on the back
+        d = Box(x, y - 0.06, z - 0.235, 0.155, 0.105, 0.055, 0.03); if (d < near) { near = d; k = 5; }
+        for (int i = 0; i < 3; i++) { d = Len(x + 0.085 - i * 0.085, y - 0.10, z - 0.285) - 0.021; if (d < near) { near = d; k = 6; } }
+        d = Math.Min(Len(x + 0.82, y - 0.68, z - 0.26) - 0.115, Len(x - 0.485, y + 0.41, z - 0.51) - 0.115); d = Math.Min(d, Math.Min(Limb(x, y, z, -0.84, 0.74, 0.27, -0.90, 0.86, 0.28, 0.045, 0.04), Limb(x, y, z, -0.80, 0.76, 0.28, -0.80, 0.90, 0.30, 0.045, 0.04))); if (d < near) { near = d; k = 3; }
+        d = Math.Min(Box(x - 0.24, y + 1.40, z - 0.05, 0.12, 0.10, 0.19, 0.08), Box(x + 0.39, y + 1.35, z + 0.18, 0.12, 0.10, 0.19, 0.08)); if (d < near) { near = d; k = 3; }
+        if (what) { if (k == 0 && band < suit + 0.03) k = 4; kind = k; } return near * 0.92;
+    }
+    // Turns a point of the picture into the astronaut's own space, which leans and looks a little to the side.
+    static void Pose(double x, double y, double z, out double a, out double b, out double c) {
+        double u = x * 0.956 + y * 0.292, v = -x * 0.292 + y * 0.956, q = u * 0.469 + z * 0.883; a = u * 0.883 - z * 0.469; b = v * 0.985 - q * 0.174; c = v * 0.174 + q * 0.985;
+    }
+    static bool Ray(double u, double v, double[] o) {
+        double t = -1.35, x, y, z, d = 1; int i; for (i = 0; i < 70 && t < 1.3; i++) { Pose(u, v, -t, out x, out y, out z); d = Man(x, y, z, false); if (d < 0.0025) break; t += d; } if (d >= 0.004) return false;
+        Pose(u, v, -t, out x, out y, out z); Man(x, y, z, true); double k = kind; const double e = 0.004;
+        double nx = 0, ny = 0, nz = 0, gx, gy, gz; for (i = 0; i < 4; i++) { double sx = i == 0 || i == 3 ? 1 : -1, sy = i < 2 ? -1 : 1, sz = i == 1 || i == 3 ? 1 : -1; Pose(u + sx * e, v + sy * e, -t + sz * e, out gx, out gy, out gz); d = Man(gx, gy, gz, false); nx += sx * d; ny += sy * d; nz += sz * d; }
+        double l = Len(nx, ny, nz); nx /= l; ny /= l; nz /= l;
+        // Light from the upper left in front, a coloured glow from the planet on the right, and dark where parts are close together
+        double sun = Math.Max(0, nx * -0.55 + ny * 0.62 + nz * 0.56), glow = Math.Max(0, nx * 0.90 - ny * 0.25 - nz * 0.10), rim = Math.Pow(1 - Math.Max(0, nz), 3), dark = 1, near = 1, s = 0.05;
+        for (i = 1; i < 4; i++) { double q = 0.07 * i; Pose(u + nx * q, v + ny * q, -t + nz * q, out gx, out gy, out gz); dark -= Math.Max(0, q - Man(gx, gy, gz, false)) * 1.5 / i; } dark = Math.Max(0.25, dark);
+        if (sun > 0) for (i = 0; i < 14 && s < 1.2; i++) { Pose(u - 0.55 * s, v + 0.62 * s, -t + 0.56 * s, out gx, out gy, out gz); d = Man(gx, gy, gz, false); near = Math.Min(near, 9 * d / s); if (d < 0.003) { near = 0; break; } s += Math.Max(0.03, d); } sun *= Math.Max(0, Math.Min(1, near));
+        double R = 0.88, G = 0.85, B = 0.96, shine = 0; if (k == 1) { R = 0.95; G = 0.93; B = 1; shine = 0.5; } if (k == 3) { R = 0.36; G = 0.28; B = 0.52; } if (k == 4) { R = 0.86; G = 0.22; B = 0.92; } if (k == 5) { R = 0.42; G = 0.36; B = 0.58; shine = 0.3; }
+        double rx = 2 * nz * nx, ry = 2 * nz * ny, rz = 2 * nz * nz - 1, spot = Math.Max(0, rx * -0.55 + ry * 0.62 + rz * 0.56);
+        o[0] = R * dark * (0.13 + 0.98 * sun) + R * glow * 0.62 * dark + rim * 0.26; o[1] = G * dark * (0.10 + 0.95 * sun) + G * glow * 0.16 * dark + rim * 0.10; o[2] = B * dark * (0.22 + 0.98 * sun) + B * glow * 0.86 * dark + rim * 0.36; double hl = shine * Math.Pow(spot, 40); o[0] += hl; o[1] += hl; o[2] += hl;
+        if (k == 6) { o[0] = 1; o[1] = 0.55; o[2] = 1; }
+        if (k == 2) {
+            // The visor mirrors the sky: dark above, the bright edge of the planet, and the sun
+            double hor = ry * 0.8 + rx * 0.45, sky = Step(-0.9, 0.5, hor), edge = Math.Exp(-Math.Pow((hor + 0.10) / 0.10, 2)), low = Step(-0.05, -0.75, hor), star = Hills(rx * 40 + 9, ry * 40 + 5, 1) > 0.93 && hor > 0.1 ? 0.5 : 0;
+            o[0] = 0.05 + 0.10 * sky + edge * 0.95 + low * 0.42 + star; o[1] = 0.02 + 0.03 * sky + edge * 0.42 + low * 0.10 + star; o[2] = 0.13 + 0.22 * sky + edge * 1.0 + low * 0.62 + star; hl = Math.Pow(spot, 90) * 1.4 + Math.Pow(spot, 9) * 0.22 + rim * 0.35; o[0] += hl; o[1] += hl * 0.9; o[2] += hl;
+        }
+        return true;
+    }
+    public static BitmapSource Astronaut(int w, int h) {
+        float[] f = new float[w * h * 4]; double[] o = new double[3]; double k = 2.62 / h;
+        for (int pass = 0; pass < 2; pass++) for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            int at = (y * w + x) * 4; double u = (x - w / 2.0) * k, v = 1.0 - y * k;
+            if (pass == 0) { if (Ray(u + k / 2, v - k / 2, o)) { f[at] = (float)o[0]; f[at + 1] = (float)o[1]; f[at + 2] = (float)o[2]; f[at + 3] = 1; } continue; }
+            // A second look, four times as fine, only where the outline or the colour changes
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) continue; double dif = 0; for (int c = 0; c < 4; c++) dif += Math.Abs(f[at + c] - f[at + 4 + c]) + Math.Abs(f[at + c] - f[at + w * 4 + c]); if (dif < 0.22) continue;
+            double r = 0, g = 0, b = 0, a = 0; for (int i = 0; i < 4; i++) if (Ray(u + k * (0.25 + 0.5 * (i & 1)), v - k * (0.25 + 0.5 * (i >> 1)), o)) { r += Math.Min(1, o[0]); g += Math.Min(1, o[1]); b += Math.Min(1, o[2]); a++; }
+            f[at] = (float)(r / 4); f[at + 1] = (float)(g / 4); f[at + 2] = (float)(b / 4); f[at + 3] = (float)(a / 4);
+        }
+        byte[] z = new byte[w * h * 4]; for (int i = 0; i < z.Length; i += 4) Put(z, i, Math.Min(f[i], f[i + 3]), Math.Min(f[i + 1], f[i + 3]), Math.Min(f[i + 2], f[i + 3]), f[i + 3]); return Done(z, w, h, true);
+    }
+
+    // ----- Ocean: light that breaks at the surface, depth below, rocks on the ground
+    public static BitmapSource Deep(int w, int h) {
+        byte[] z = new byte[w * h * 4]; Random k = new Random(8); double[] g1 = new double[w], g2 = new double[w];
+        for (int x = 0; x < w; x++) { double u = x / (double)h; g1[x] = 0.80 + 0.16 * Hills(u * 2.1 + 5, 3.3, 5) - 0.10 * Math.Pow(Hills(u * 1.1 + 40, 8.1, 3), 2); g2[x] = 0.81 + 0.13 * Hills(u * 3.1 + 25, 6.3, 5); }
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            double u = x / (double)h, v = y / (double)h, sx = u - 1.12, q = Math.Exp(-v * 2.3), sun = Math.Exp(-(sx * sx * 1.6 + v * v * 3.0) * 1.5), n = (k.NextDouble() - 0.5) / 255;
+            double wave = 1 - Math.Abs(2 * Hills(u * 7 / (0.25 + v * 3) + 3, 2.0 / (0.10 + v) + 9, 4) - 1), net = Math.Pow(wave, 7) * Math.Exp(-v * 9) * (0.4 + 0.9 * sun), fog = Hills(u * 2.2 + 11, v * 2.6 + 4, 5);
+            double R = 0.012 + 0.15 * q + 0.42 * sun * sun + net * 0.6, G = 0.010 + 0.055 * q + 0.20 * sun * sun + net * 0.42, L = 0.045 + 0.42 * q + 0.55 * sun + net * 0.75, m = 0.78 + 0.44 * fog; R *= m; G *= m; L *= m;
+            if (v > g1[x]) { double b = Step(0, 0.05, v - g1[x]); R = R * (1 - b) + b * 0.030; G = G * (1 - b) + b * 0.012; L = L * (1 - b) + b * 0.085; } if (v > g2[x]) { double b = Step(0, 0.012, v - g2[x]); R = R * (1 - b) + b * 0.012; G = G * (1 - b) + b * 0.006; L = L * (1 - b) + b * 0.030; }
+            Put(z, (y * w + x) * 4, R + n, G + n, L + n, 1);
+        }
+        return Done(z, w, h, false);
+    }
+
+    // ----- Aurora: night over snowy mountains and a lake
+    // The line of a mountain chain: big peaks with smaller and smaller ones on them, 0 to about 1.
+    static double Ridge(double x, double y) { double v = 0, k = 0.56, was = 1; for (int i = 0; i < 6; i++) { double r = 1 - Math.Abs(Hills(x, y, 1) * 2 - 1); r *= r; v += r * k * was; was = Math.Min(1, 0.25 + r); x = x * 2.13 + 3.7; y += 7.3; k *= 0.46; } return v; }
+    // Lays a colour over a pixel that is covered only partly.
+    static void Mix(byte[] z, int o, double[] c, double part) { for (int i = 0; i < 3; i++) z[o + i] = (byte)Fx.Clamp(z[o + i] * (1 - part) + 255 * c[2 - i] * part, 0, 255); z[o + 3] = 255; }
+    public static BitmapSource North(int w, int h) {
+        byte[] z = new byte[w * h * 4]; Random k = new Random(8); const double sea = 0.76; double[] c = new double[3];
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            double v = y / (double)h, low = Step(0.05, 0.80, v), n = (k.NextDouble() - 0.5) / 255; Put(z, (y * w + x) * 4, 0.014 + 0.17 * low * low + n, 0.010 + 0.065 * low * low + n, 0.050 + 0.30 * low * low + n, 1);
+        }
+        // Four chains, the farthest first. Ribs run down from each line to both sides, the side towards the light is snow, and mist lies at the foot of each chain.
+        for (int n = 0; n < 4; n++) {
+            double near = n / 3.0, foot = sea * h, tall = h * (0.40 - 0.06 * n), wide = h * (0.34 + 0.13 * n), at = 20 + n * 9.7, open = n == 3 ? 1 : 0;
+            for (int x = 0; x < w; x++) {
+                double u = x / wide + at, away = Math.Abs(x / (double)w - 0.56) * 2, high = Ridge(u, n * 5.1 + 1) * tall * (n < 3 ? 1 : 0.95 * Step(0.25, 0.95, away)) - open * h * 0.02, top = foot - high;
+                for (int y = Math.Max(0, (int)top); y < (int)foot; y++) {
+                    double d = (y - top) / wide, bend = (Hills(u * 5, d * 7 + n, 2) - 0.5) * 0.16, a = Ridge((u + d * 0.75 + bend) * 2.9, n * 3 + 40), b = Ridge((u - d * 0.62 + bend) * 2.9, n * 3 + 60), sun = Fx.Clamp(0.42 + (a - b) * 2.3, 0, 1), rock = Step(0.30, 0.75, Hills(u * 14, d * 20, 3) + d * 0.5 - sun * 0.25);
+                    double light = (0.10 + 0.82 * sun) * (1 - 0.72 * rock) * (0.62 + 0.10 * n), mist = Fx.Clamp((0.74 - 0.24 * n) + 0.45 * Step(0.35, 1, (y - top) / (foot - top + 1)), 0, 0.92);
+                    c[0] = light * 0.66 * (1 - mist) + mist * 0.150; c[1] = light * 0.52 * (1 - mist) + mist * 0.062; c[2] = light * 0.94 * (1 - mist) + mist * 0.300; Mix(z, (y * w + x) * 4, c, Math.Min(1, y + 1 - top));
+                }
+            }
+        }
+        // The lake mirrors what stands above it, darker and broken into short waves
+        for (int y = (int)(sea * h); y < h; y++) for (int x = 0; x < w; x++) {
+            double d = y - sea * h, wave = (Hills(x * 0.02 + 5, d * 0.35 + 90 / (d + 6), 3) - 0.5) * (3 + d * 0.16); int yy = (int)Math.Max(0, Math.Min(h - 1, sea * h - 1 - d * 1.35 + wave * 2)), xx = (int)Math.Max(0, Math.Min(w - 1, x + wave)), a = (yy * w + xx) * 4, o = (y * w + x) * 4; double dim = 0.72 - 0.42 * d / (h * (1 - sea)); if (yy >= (int)(sea * h)) yy--;
+            for (int i = 0; i < 3; i++) z[o + i] = (byte)(z[a + i] * dim); z[o + 3] = 255;
+        }
+        return Done(z, w, h, false);
+    }
+    // Curtains: folded bands, one behind the other. Thin rays go up from the lower edge and fade out; the ends fade too.
+    public static BitmapSource Curtain(int w, int h, int seed) {
+        float[] f = new float[w * h * 4];
+        for (int j = 0; j < 3; j++) {
+            double s = seed * 7.7 + j * 3.1, size = 1 - 0.24 * j, old = double.NaN; int many = w * 5;
+            for (int i = 0; i < many; i++) {
+                double t = i / (double)many, a = Hills(t * 3.2 + s, s + 0.5, 3) - 0.5, turn = t * (9 + 2 * j) + s * 2.1, x = (t * 1.1 - 0.05 + 0.72 / (9 + 2 * j) * Math.Sin(turn) + a * 0.10) * w, move = double.IsNaN(old) ? 1 : Math.Abs(x - old) * 5; old = x;
+                double foot = h * (0.90 - 0.15 * j + 0.22 * a + 0.05 * Math.Sin(turn + 1.4)), ray = Hills(t * 90 + s * 3, 7.7, 3), part = Hills(t * 6 + s * 5, 2.2, 3), tall = h * size * (0.34 + 0.62 * ray * part + 0.20 * part);
+                double light = (0.35 + 0.95 * ray * ray) * (0.25 + Step(0.25, 0.62, part)) * Step(0.02, 0.24, x / w) * Step(0.98, 0.76, x / w) * Math.Min(1.15, 0.22 + move * 0.8) * size; int xi = (int)Math.Floor(x); if (xi < 2 || xi > w - 4 || light < 0.004) continue; double fx = x - xi;
+                for (int y = Math.Max(0, (int)(foot - tall)); y < Math.Min(h, foot + h * 0.05); y++) {
+                    double up = (foot - y) / tall, b = up < 0 ? Step(-0.05 * h / tall, 0, up) : Math.Exp(-up * 2.1) * (1 - up * up); b *= light * 0.155; if (b <= 0) continue; double top = Step(0.10, 0.70, up);
+                    for (int c = -1; c < 3; c++) { int o = (y * w + xi + c) * 4; double q = b * (c == 0 ? 1 - fx * 0.5 : c == 1 ? 0.5 + fx * 0.5 : 0.5 * (c < 0 ? 1 - fx : fx)) * 0.5; f[o] += (float)(q * (0.42 + 0.62 * top)); f[o + 1] += (float)(q * (0.52 - 0.36 * top)); f[o + 2] += (float)(q * (1.20 - 0.22 * top)); }
+                }
+            }
+        }
+        byte[] z = new byte[w * h * 4]; for (int o = 0; o < z.Length; o += 4) { double R = 1 - Math.Exp(-f[o] * 1.9), G = 1 - Math.Exp(-f[o + 1] * 1.9), L = 1 - Math.Exp(-f[o + 2] * 1.9); Put(z, o, R, G, L, Math.Max(R, Math.Max(G, L)) * 0.75); } return Done(z, w, h, true);
+    }
+}
+
+// Real constellations for the star theme. Two at a time: the stars light up, the lines grow from star to star, and after a while they fade.
+public class Signs {
+    static readonly string[] book = {
+        "0,35 20,22 36,30 52,36 56,62 86,66 90,38|0-1 1-2 2-3 3-4 4-5 5-6 6-3",                                                             // Big Dipper
+        "30,10 68,14 42,50 50,47 58,44 34,92 74,86 50,-4|0-7 7-1 0-1 0-2 1-4 2-3 3-4 2-5 4-6 5-6",                                        // Orion
+        "0,30 24,70 48,35 74,75 100,20|0-1 1-2 2-3 3-4",                                                                                  // Cassiopeia
+        "8,8 34,34 94,94 70,2 48,18 14,56 4,84 62,62|0-1 1-7 7-2 1-4 4-3 1-5 5-6",                                                        // Swan
+        "95,15 85,5 72,12 70,30 78,42 80,62 25,35 0,55 22,60|0-1 1-2 2-3 3-4 4-5 5-8 8-7 7-6 6-3 6-8",                                     // Lion
+        "90,5 95,20 90,35 75,25 60,40 50,55 45,72 42,88 28,95 12,90 6,76 14,70|0-1 1-2 1-3 3-4 4-5 5-6 6-7 7-8 8-9 9-10 10-11" };         // Scorpion
+    static readonly double[][] spot = { new double[] { 0.80, 0.06, 250 }, new double[] { 0.52, 0.10, 210 }, new double[] { 0.74, 0.50, 300 }, new double[] { 0.30, 0.42, 260 }, new double[] { 0.84, 0.22, 230 }, new double[] { 0.50, 0.60, 280 } };
+    const double Whole = 13; static readonly Brush halo = SpaceScene.Glow("#B0FFFFFF", "#50E07BFF", "#00A040FF", 0.3), white = SpaceScene.Light("#FFFFFF", 0.95); static readonly Pen line = Line();
+    static Pen Line() { Pen p = new Pen(SpaceScene.Light("#E0B0FF", 0.75), 1.1); p.Freeze(); return p; }
+    static readonly Point[][] star = new Point[book.Length][]; static readonly int[][] edge = new int[book.Length][];
+    static Signs() {
+        for (int i = 0; i < book.Length; i++) {
+            string[] a = book[i].Split('|'), p = a[0].Split(' '), e = a[1].Split(' '); star[i] = new Point[p.Length]; edge[i] = new int[e.Length * 2];
+            for (int k = 0; k < p.Length; k++) { string[] q = p[k].Split(','); star[i][k] = new Point(int.Parse(q[0]) / 100.0, int.Parse(q[1]) / 100.0); } for (int k = 0; k < e.Length; k++) { string[] q = e[k].Split('-'); edge[i][k * 2] = int.Parse(q[0]); edge[i][k * 2 + 1] = int.Parse(q[1]); }
+        }
+    }
+    public void Draw(DrawingContext d, double time, double w, double h) {
+        for (int n = 0; n < 2; n++) {
+            // The still picture shows the first two complete.
+            double t = time + 4 + n * Whole / 2; int turn = (int)(t / Whole), i = (turn * 2 + n) % book.Length; t %= Whole; double[] at = spot[(turn * 2 + n * 3) % spot.Length]; double s = at[2], x = at[0] * w - s / 2, y = at[1] * h, light = Math.Min(1, t / 1.2) * Fx.Clamp((Whole - t) / 2, 0, 1); if (light <= 0) continue;
+            d.PushOpacity(light); int many = edge[i].Length / 2;
+            for (int k = 0; k < many; k++) { double go = Fx.Clamp((t - 0.6) * many / 3 - k, 0, 1); if (go <= 0) break; Point a = star[i][edge[i][k * 2]], b = star[i][edge[i][k * 2 + 1]]; go = Fx.Ease(go); d.DrawLine(line, new Point(x + a.X * s, y + a.Y * s), new Point(x + (a.X + (b.X - a.X) * go) * s, y + (a.Y + (b.Y - a.Y) * go) * s)); }
+            for (int k = 0; k < star[i].Length; k++) { Point p = new Point(x + star[i][k].X * s, y + star[i][k].Y * s); double r = 1.6 + (k * 7 % 5) * 0.28, g = 8 + 3 * Math.Sin(time * 2.1 + k * 1.7); d.DrawEllipse(halo, null, p, g, g); d.DrawEllipse(white, null, p, r, r); }
+            d.Pop();
+        }
+    }
+}
+
+// What lives in the ocean theme: moving light from the surface, jellyfish, a school of fish, bubbles.
+public class Sea {
+    static readonly Brush[] ray = Rays(); static readonly Brush bell = Bell(), fish = SpaceScene.Light("#A9B4FF", 0.34), shine = SpaceScene.Glow("#4AD07BFF", "#1E8A3CFF", "#006A20D0", 0.5), inside = SpaceScene.Light("#FFC2F6", 0.42), ball = SpaceScene.Glow("#00FFFFFF", "#16D9CCFF", "#66E8DCFF", 0.72), dot = SpaceScene.Light("#FFFFFF", 0.75);
+    static readonly Pen rim = Line("#F0D2FF", 0.75, 1.3, false), ring = Line("#E8DCFF", 0.5, 0.8, false), hair = Line("#E9A6FF", 0.75, 1.1, true), arm = Line("#D98CFF", 0.42, 5, true);
+    static Pen Line(string c, double a, double wide, bool fade) {
+        Color k = Fx.C(c); k.A = (byte)(255 * a); Color none = k; none.A = 0; Brush b = fade ? (Brush)new LinearGradientBrush(k, none, 90) : new SolidColorBrush(k); b.Freeze(); Pen p = new Pen(b, wide); p.StartLineCap = p.EndLineCap = PenLineCap.Round; p.LineJoin = PenLineJoin.Round; p.Freeze(); return p;
+    }
+// One brush for each strength of the light: a see-through layer as big as the window would be slow.
+    static Brush[] Rays() { Brush[] all = new Brush[41]; for (int i = 0; i < all.Length; i++) { double k = 0.15 + 0.85 * i / 40; LinearGradientBrush b = new LinearGradientBrush(); b.EndPoint = new Point(0, 1); b.GradientStops.Add(new GradientStop(Dim("#52C9B4FF", k), 0)); b.GradientStops.Add(new GradientStop(Dim("#22A080FF", k), 0.45)); b.GradientStops.Add(new GradientStop(Dim("#00603CFF", k), 1)); b.Freeze(); all[i] = b; } return all; }
+    static Color Dim(string c, double k) { Color a = Fx.C(c); a.A = (byte)(a.A * k); return a; }
+    static Brush Bell() { RadialGradientBrush b = new RadialGradientBrush(); b.Center = new Point(0.5, 0.85); b.GradientOrigin = new Point(0.5, 1); b.RadiusX = 0.62; b.RadiusY = 0.95; b.GradientStops.Add(new GradientStop(Fx.C("#50FFD0FF"), 0)); b.GradientStops.Add(new GradientStop(Fx.C("#5AC060FF"), 0.45)); b.GradientStops.Add(new GradientStop(Fx.C("#8CB05CFF"), 0.8)); b.GradientStops.Add(new GradientStop(Fx.C("#C8F0B4FF"), 1)); b.Freeze(); return b; }
+    public static void Bubble(DrawingContext d, double x, double y, double r) { d.DrawEllipse(ball, ring, new Point(x, y), r, r); if (r > 2) d.DrawEllipse(dot, null, new Point(x - r * 0.35, y - r * 0.38), r * 0.2, r * 0.2); }
+
+    readonly double[] ux = new double[26], uy = new double[26], us = new double[26], fx = new double[34], fy = new double[34], fs = new double[34];
+    public Sea() { Random r = new Random(4); for (int i = 0; i < ux.Length; i++) { ux[i] = r.NextDouble(); uy[i] = r.NextDouble(); us[i] = 1.5 + r.NextDouble() * r.NextDouble() * 6; } for (int i = 0; i < fx.Length; i++) { fx[i] = (r.NextDouble() + r.NextDouble() - 1) * 170; fy[i] = (r.NextDouble() + r.NextDouble() - 1) * 62; fs[i] = 5 + r.NextDouble() * 5; } }
+    public void Draw(Layer[] l, double t, double dt, double w, double h) {
+        using (DrawingContext d = l[0].Open()) for (int i = 0; i < 8; i++) {
+            double a = 0.5 + 0.5 * Math.Sin(t * (0.23 + 0.05 * (i * 3 % 4)) + i * 2.4), sway = Math.Sin(t * 0.11 + i) * 14, x = w * (0.42 + i * 0.075) + sway, far = (i - 4.2) * w * 0.075 + sway * 2, wide = 16 + 13 * (i * 5 % 4); StreamGeometry g = new StreamGeometry();
+            using (StreamGeometryContext c = g.Open()) { c.BeginFigure(new Point(x - wide / 2, -4), true, true); c.LineTo(new Point(x + wide / 2, -4), false, false); c.LineTo(new Point(x + far + wide * 2.4, h * 0.92), false, false); c.LineTo(new Point(x + far - wide * 2.4, h * 0.92), false, false); } g.Freeze(); d.DrawGeometry(ray[(int)(a * 40)], null, g);
+        }
+        using (DrawingContext d = l[1].Open()) {
+            School(d, t, w, h);
+            for (int i = 0; i < ux.Length; i++) { double up = (uy[i] + t * (0.028 + 0.006 * us[i])) % 1.1, y = h * (1.04 - up), x = ux[i] * w + Math.Sin(t * 1.3 + i * 2) * (3 + us[i]); Bubble(d, x, y, us[i] * (0.75 + 0.35 * up)); }
+        }
+        using (DrawingContext d = l[2].Open()) {
+            Jelly(d, w * 0.55 + 60 * Math.Sin(t * 0.07), h * 0.64 + 40 * Math.Sin(t * 0.10 + 2), 26, t * 1.5 + 2, 0.55); Jelly(d, w - 470 + 34 * Math.Sin(t * 0.09 + 1), 150 + 26 * Math.Sin(t * 0.16 + 4), 36, t * 1.35 + 4, 0.8); Jelly(d, w - 215 + 40 * Math.Sin(t * 0.08), 165 + 30 * Math.Sin(t * 0.13), 66, t * 1.15, 1);
+        }
+    }
+    // The fish cross the window in 46 seconds, once from the right and once from the left, and turn a little together.
+    void School(DrawingContext d, double t, double w, double h) {
+        double all = 46, p = (t + 12) / all, k = p - Math.Floor(p); bool left = ((long)Math.Floor(p) & 1) == 0; double cx = -260 + k * (w + 520), cy = h * 0.40 + 70 * Math.Sin(k * 7), dir = 1, lean = 70 * 7 * Math.Cos(k * 7) / (w + 520); if (left) { cx = w - cx; dir = -1; }
+        StreamGeometry g = new StreamGeometry(); g.FillRule = FillRule.Nonzero;
+        using (StreamGeometryContext c = g.Open()) for (int i = 0; i < fx.Length; i++) {
+            double x = cx + fx[i] * (1 + 0.12 * Math.Sin(t * 0.4 + i)) , y = cy + fy[i] + 5 * Math.Sin(t * 0.9 + i * 1.3), s = fs[i], f = dir * s, tail = Math.Sin(t * 9 + i * 2) * s * 0.28, q = lean * dir * f;
+            c.BeginFigure(new Point(x + f * 1.5, y + q * 1.5 * dir), true, true); c.QuadraticBezierTo(new Point(x + f * 0.2, y - s * 0.72), new Point(x - f, y - q * dir), false, false); c.LineTo(new Point(x - f * 1.75, y - s * 0.55 + tail - q * 1.7 * dir), false, false); c.LineTo(new Point(x - f * 1.45, y + tail * 0.7 - q * 1.4 * dir), false, false); c.LineTo(new Point(x - f * 1.75, y + s * 0.55 + tail - q * 1.7 * dir), false, false); c.LineTo(new Point(x - f, y - q * dir), false, false); c.QuadraticBezierTo(new Point(x + f * 0.2, y + s * 0.72), new Point(x + f * 1.5, y + q * 1.5 * dir), false, false);
+        }
+        g.Freeze(); d.DrawGeometry(fish, null, g);
+    }
+    static void Hang(DrawingContext d, Pen p, double x, double y, double s, int n, double spread, double len, double wave, double t) {
+        StreamGeometry g = new StreamGeometry(); using (StreamGeometryContext c = g.Open()) for (int i = 0; i < n; i++) {
+            double u = n == 1 ? 0 : i / (n - 1.0) * 2 - 1, l = len * (0.72 + 0.28 * Math.Cos(i * 2.3)); c.BeginFigure(new Point(x + u * spread, y), false, false);
+            for (int k = 1; k <= 15; k++) { double v = k / 15.0; c.LineTo(new Point(x + u * spread * (1 - 0.35 * v) + Math.Sin(t - v * 5.5 + i * 0.7) * wave * v, y + l * v), true, true); }
+        } g.Freeze(); d.DrawGeometry(null, p, g);
+    }
+    public static void Jelly(DrawingContext d, double x, double y, double s, double t, double light) {
+        // It opens slowly and closes fast, and rises a little each time.
+        double beat = Math.Sin(t + 0.6 * Math.Sin(t)), open = 1 + 0.13 * beat, tall = 1 - 0.13 * beat, top = y - s * 1.12 * tall; y += -s * 0.10 * beat; top += -s * 0.10 * beat; double r = s * open;
+        d.PushOpacity(light); d.DrawEllipse(shine, null, new Point(x, y - s * 0.2), s * 2.7, s * 2.7); Hang(d, hair, x, y - 1, s, 11, r * 0.88, s * 3.3, s * 0.34, t * 0.9); Hang(d, arm, x, y - s * 0.2, s, 4, r * 0.32, s * 2.1, s * 0.26, t * 0.8 + 1);
+        StreamGeometry g = new StreamGeometry(); using (StreamGeometryContext c = g.Open()) {
+            c.BeginFigure(new Point(x - r, y), true, true); c.BezierTo(new Point(x - r * 1.04, y - s * 0.78 * tall), new Point(x - r * 0.58, top), new Point(x, top), true, true); c.BezierTo(new Point(x + r * 0.58, top), new Point(x + r * 1.04, y - s * 0.78 * tall), new Point(x + r, y), true, true);
+            for (int i = 0; i < 7; i++) { double a = x + r - 2 * r * i / 7, b = x + r - 2 * r * (i + 1) / 7; c.QuadraticBezierTo(new Point((a + b) / 2, y + s * 0.15), new Point(b, y), true, true); }
+        } g.Freeze(); d.DrawGeometry(bell, rim, g);
+        for (int i = 0; i < 4; i++) { double u = (i - 1.5) * r * 0.30; d.DrawEllipse(inside, null, new Point(x + u, y - s * (0.52 - 0.05 * Math.Abs(i - 1.5)) * tall), s * 0.13, s * 0.19); }
+        d.Pop();
+    }
+}
+
+// A small picture of each theme for the buttons that choose one.
+public class ThemePic : FrameworkElement {
+    readonly int look; public ThemePic(int look) { this.look = look; Width = 84; Height = 50; IsHitTestVisible = false; }
+    static Brush Sky(string a, string b) { LinearGradientBrush g = new LinearGradientBrush(Fx.C(a), Fx.C(b), 90); g.Freeze(); return g; }
+    static void Dots(DrawingContext d, int seed, int n, double h) { Random r = new Random(seed); for (int i = 0; i < n; i++) { double s = 0.4 + r.NextDouble() * 0.6; d.DrawEllipse(SpaceScene.Light("#FFFFFF", 0.35 + r.NextDouble() * 0.6), null, new Point(r.NextDouble() * 84, r.NextDouble() * h), s, s); } }
+    static StreamGeometry Shape(params double[] p) { StreamGeometry g = new StreamGeometry(); using (StreamGeometryContext c = g.Open()) { c.BeginFigure(new Point(p[0], p[1]), true, true); for (int i = 2; i < p.Length; i += 2) c.LineTo(new Point(p[i], p[i + 1]), true, true); } g.Freeze(); return g; }
+    protected override void OnRender(DrawingContext d) {
+        d.PushClip(new RectangleGeometry(new Rect(0, 0, 84, 50), 7, 7)); Rect all = new Rect(0, 0, 84, 50); d.DrawRectangle(look == 3 ? Sky("#8A50F0", "#0C0428") : Sky("#1C0A44", "#07030F"), null, all); if (look != 3) Dots(d, 3 + look, 26, look == 4 ? 30 : 50);
+        if (look == 0) { d.PushTransform(new RotateTransform(-20, 42, 25)); for (int i = 5; i > 0; i--) d.DrawEllipse(SpaceScene.Glow("#90F0A0FF", "#58B04CF0", "#00602CE0", 0.4), null, new Point(42, 25), 9.0 * i, 4.2 * i); d.DrawEllipse(SpaceScene.Glow("#FFFFFFFF", "#C0FFB8F6", "#00F25CFF", 0.35), null, new Point(42, 25), 11, 7); d.Pop(); }
+        if (look == 1) { Point[] p = { new Point(12, 17), new Point(25, 13), new Point(35, 17), new Point(45, 20), new Point(48, 33), new Point(67, 35), new Point(70, 21) }; Pen l = new Pen(SpaceScene.Light("#E0B0FF", 0.8), 1); l.Freeze(); for (int i = 0; i < 6; i++) d.DrawLine(l, p[i], p[i + 1]); d.DrawLine(l, p[6], p[3]); foreach (Point q in p) { SpaceScene.Head(d, q, 6, 0.8); d.DrawEllipse(Brushes.White, null, q, 1.5, 1.5); } }
+        if (look == 2) {
+            d.DrawEllipse(SpaceScene.Glow("#FFC060FF", "#FF7A2AD8", "#FF2A0A60", 0.5), null, new Point(76, 48), 24, 24); Brush white = Sky("#FFFFFF", "#A89AD0"); d.DrawRoundedRectangle(white, null, new Rect(20, 36, 32, 30), 10, 10); d.DrawEllipse(white, null, new Point(36, 24), 17, 17);
+            d.DrawEllipse(Sky("#2A1260", "#A040E8"), null, new Point(38, 25), 12.5, 10.5); d.DrawEllipse(SpaceScene.Light("#FFFFFF", 0.85), null, new Point(33, 20), 2.6, 1.8);
+        }
+        if (look == 3) { for (int i = 0; i < 4; i++) d.DrawGeometry(SpaceScene.Light("#D9CCFF", 0.13), null, Shape(20 + i * 17, 0, 26 + i * 17, 0, 34 + i * 20, 50, 18 + i * 20, 50)); Sea.Jelly(d, 44, 24, 11, 1.2, 1); Sea.Bubble(d, 17, 34, 3.4); Sea.Bubble(d, 24, 19, 2); Sea.Bubble(d, 69, 30, 2.6); }
+        if (look == 4) {
+            for (int i = 0; i < 26; i++) { double x = 3 + i * 3.1, y = 30 + 5 * Math.Sin(i * 0.42), t = 17 + 6 * Math.Sin(i * 1.7) + 4 * Math.Sin(i * 0.6); d.DrawRectangle(Sky("#00E03CE8", "#A88C8CFF"), null, new Rect(x, y - t, 3.4, t)); }
+            d.DrawGeometry(Sky("#6E5A9C", "#1A0E34"), null, Shape(0, 50, 0, 38, 11, 30, 20, 38, 33, 27, 45, 39, 57, 31, 68, 40, 77, 34, 84, 39, 84, 50));
+        }
+        d.Pop();
+    }
+}
+
+// The pictures of the themes, worked out once per theme on a thread of their own. For the galaxy: a spiral galaxy seen from above with arms, dark
+// dust lanes, pink gas and thousands of stars, and purple clouds on black for behind it. The other themes are in Looks.
 public static class Cosmos {
-    public static BitmapSource Galaxy, Clouds; static bool busy; static Action todo;
+    public static int Look;   // 0 galaxy, 1 stars, 2 astronaut, 3 ocean, 4 aurora
+    static readonly BitmapSource[][] pics = new BitmapSource[5][]; static readonly bool[] busy = new bool[5]; public static event Action Changed;
+    public static bool Ready { get { return pics[Look] != null; } }
+    // 0 is the picture behind everything, the others are what moves in front of it.
+    public static BitmapSource Pic(int look, int i) { return pics[look] == null ? null : pics[look][i]; }
     static readonly float[] cell = new float[65536];
-    // Calls back on the window's thread when both are there.
-    public static void Make(System.Windows.Threading.Dispatcher ui, Action done) {
-        if (Galaxy != null) { done(); return; } todo += done; if (busy) return; busy = true;
+    // Tells everybody on the window's thread when the pictures of this theme are there.
+    public static void Choose(int look, System.Windows.Threading.Dispatcher ui) {
+        Look = look; if (pics[look] != null) { if (Changed != null) Changed(); return; } if (busy[look]) return; busy[look] = true;
         System.Threading.Thread th = new System.Threading.Thread(delegate() {
-            BitmapSource g = null, c = null; try { c = MakeClouds(960, 600); g = MakeGalaxy(960); } catch { return; }
-            ui.BeginInvoke(new Action(delegate { Clouds = c; Galaxy = g; if (todo != null) todo(); todo = null; }));
+            try {
+                // The astronaut takes longest: sky and planet are there first, and the astronaut fades in.
+                BitmapSource[] p; if (look == 2) { p = new BitmapSource[] { MakeClouds(960, 600), Looks.Planet(840), null }; Show(look, p, ui); p = new BitmapSource[] { p[0], p[1], Looks.Astronaut(400, 522) }; } else p = Draw(look); Show(look, p, ui);
+            } catch { busy[look] = false; }
         }); th.IsBackground = true; th.Priority = System.Threading.ThreadPriority.BelowNormal; th.Start();
+    }
+    static void Show(int look, BitmapSource[] p, System.Windows.Threading.Dispatcher ui) { ui.BeginInvoke(new Action(delegate { pics[look] = p; if (Look == look && Changed != null) Changed(); })); }
+    static BitmapSource[] Draw(int look) {
+        if (look == 1) return new BitmapSource[] { Looks.MilkyWay(960, 600) };
+        if (look == 3) return new BitmapSource[] { Looks.Deep(960, 600) };
+        if (look == 4) return new BitmapSource[] { Looks.North(960, 600), Looks.Curtain(1100, 420, 1), Looks.Curtain(1100, 420, 2) };
+        return new BitmapSource[] { MakeClouds(960, 600), MakeGalaxy(960) };
     }
     static Cosmos() { Random r = new Random(77); for (int i = 0; i < cell.Length; i++) cell[i] = (float)r.NextDouble(); }
     // Smooth random hills between 0 and 1, and the same with finer hills on top.
@@ -12568,12 +12874,12 @@ public static class Cosmos {
         x += 512; y += 512; int i = (int)x, j = (int)y; double u = x - i, v = y - j; u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v); int a = (j & 255) << 8, b = ((j + 1) & 255) << 8, c = i & 255, d = (i + 1) & 255;
         double p = cell[a + c] + (cell[a + d] - cell[a + c]) * u, q = cell[b + c] + (cell[b + d] - cell[b + c]) * u; return p + (q - p) * v;
     }
-    static double Hills(double x, double y, int n) { double s = 0, a = 0.5, all = 0; for (int i = 0; i < n; i++) { s += a * Hill(x, y); all += a; a *= 0.5; x = x * 2.03 + 17.3; y = y * 2.03 + 9.1; } return s / all; }
-    static double Step(double a, double b, double x) { x = (x - a) / (b - a); return x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x); }
+    internal static double Hills(double x, double y, int n) { double s = 0, a = 0.5, all = 0; for (int i = 0; i < n; i++) { s += a * Hill(x, y); all += a; a *= 0.5; x = x * 2.03 + 17.3; y = y * 2.03 + 9.1; } return s / all; }
+    internal static double Step(double a, double b, double x) { x = (x - a) / (b - a); return x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x); }
     const double Wind = 3.1;    // how tightly the arms are wound
     static double Arm(double phi) { double a = 0.5 + 0.5 * Math.Cos(2 * phi); return a * a; }
-    static byte B(double v) { return (byte)(v <= 0 ? 0 : v >= 1 ? 255 : v * 255 + 0.5); }
-    static void Tint(byte[] z) { if (Palette.Theme != 0) for (int o = 0; o < z.Length; o += 4) Fx.Tone(ref z[o + 2], ref z[o + 1], ref z[o]); }
+    internal static byte B(double v) { return (byte)(v <= 0 ? 0 : v >= 1 ? 255 : v * 255 + 0.5); }
+    internal static void Tint(byte[] z) { if (Palette.Theme != 0) for (int o = 0; o < z.Length; o += 4) Fx.Tone(ref z[o + 2], ref z[o + 1], ref z[o]); }
     static BitmapSource MakeGalaxy(int n) {
         float[] f = new float[n * n * 4];
         for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
@@ -12617,35 +12923,42 @@ public class SideSky : FrameworkElement {
     static Brush Across(string a, string b, string c) { LinearGradientBrush g = new LinearGradientBrush(); g.EndPoint = new Point(1, 0); g.GradientStops.Add(new GradientStop(Fx.C(a), 0)); g.GradientStops.Add(new GradientStop(Fx.C(b), 0.6)); g.GradientStops.Add(new GradientStop(Fx.C(c), 1)); g.Freeze(); return g; }
     static Brush Down(string a, string b, string c) { LinearGradientBrush g = new LinearGradientBrush(); g.EndPoint = new Point(0, 1); g.GradientStops.Add(new GradientStop(Fx.C(a), 0)); g.GradientStops.Add(new GradientStop(Fx.C(b), 0.5)); g.GradientStops.Add(new GradientStop(Fx.C(c), 1)); g.Freeze(); return g; }
     static readonly Brush Base = Down("#FF1E0A4A", "#FF14062F", "#FF260840"), Veil = Down("#30100428", "#50100428", "#40100428");
-    public SideSky() { IsHitTestVisible = false; ClipToBounds = true; Cosmos.Make(Dispatcher, delegate { InvalidateVisual(); }); }
+    public SideSky() { IsHitTestVisible = false; ClipToBounds = true; Cosmos.Changed += InvalidateVisual; }
     protected override void OnRenderSizeChanged(SizeChangedInfo i) { base.OnRenderSizeChanged(i); InvalidateVisual(); }
     protected override void OnRender(DrawingContext d) {
         double w = ActualWidth, h = ActualHeight; if (w < 1 || h < 1) return; Rect all = new Rect(0, 0, w, h); d.DrawRectangle(Base, null, all);
-        if (Cosmos.Clouds != null) {
+        BitmapSource p = Cosmos.Pic(Cosmos.Look, 0); bool land = Cosmos.Look > 2;
+        // Water and mountains stay upright: the piece of the picture that fits the height of the bar.
+        if (p != null && land) { double k = Math.Max(h / 600, w / 960); d.PushOpacity(Cosmos.Look == 3 ? 0.4 : 0.9); d.DrawImage(p, new Rect(w - 700 * k, 0, 960 * k, 600 * k)); if (Cosmos.Look == 4) d.DrawImage(Cosmos.Pic(4, 1), new Rect(-260, -h * 0.04, 1100, h * 0.62)); d.Pop(); }
+        else if (p != null) {
             // The picture is wide and the bar is tall: turned by a quarter, it fills the bar without being stretched.
-            double k = Math.Max(h / 960, w / 600); d.PushOpacity(0.85); d.PushTransform(new MatrixTransform(0, k, -k, 0, w / 2 + 300 * k, h / 2 - 480 * k)); d.DrawImage(Cosmos.Clouds, new Rect(0, 0, 960, 600)); d.Pop(); d.Pop();
+            double k = Math.Max(h / 960, w / 600); d.PushOpacity(0.85); d.PushTransform(new MatrixTransform(0, k, -k, 0, w / 2 + 300 * k, h / 2 - 480 * k)); d.DrawImage(p, new Rect(0, 0, 960, 600)); d.Pop(); d.Pop();
         }
-        d.DrawEllipse(SpaceScene.Glow("#5A8A3CFF", "#266A20D0", "#00400A90", 0.45), null, new Point(w * 0.1, h * 0.14), w * 1.1, h * 0.26);
-        d.DrawEllipse(SpaceScene.Glow("#50E03CE8", "#24A020C8", "#00500A80", 0.45), null, new Point(w * 0.95, h * 0.72), w * 1.1, h * 0.28);
+        if (!land) {
+            d.DrawEllipse(SpaceScene.Glow("#5A8A3CFF", "#266A20D0", "#00400A90", 0.45), null, new Point(w * 0.1, h * 0.14), w * 1.1, h * 0.26);
+            d.DrawEllipse(SpaceScene.Glow("#50E03CE8", "#24A020C8", "#00500A80", 0.45), null, new Point(w * 0.95, h * 0.72), w * 1.1, h * 0.28);
+        }
         d.DrawRectangle(Veil, null, all);
-        Random r = new Random(11); for (int i = 0; i < 90; i++) { double s = r.NextDouble(), a = 0.15 + 0.5 * r.NextDouble() * r.NextDouble(); SolidColorBrush b = new SolidColorBrush(Fx.Tone(Color.FromArgb((byte)(a * 255), 0xE8, 0xDC, 0xFF))); b.Freeze(); d.DrawEllipse(b, null, new Point(r.NextDouble() * w, r.NextDouble() * h), 0.4 + 0.7 * s, 0.4 + 0.7 * s); }
+        Random r = new Random(11); for (int i = 0; i < 90 && Cosmos.Look != 3; i++) { double s = r.NextDouble(), a = 0.15 + 0.5 * r.NextDouble() * r.NextDouble(); SolidColorBrush b = new SolidColorBrush(Fx.Tone(Color.FromArgb((byte)(a * 255), 0xE8, 0xDC, 0xFF))); b.Freeze(); d.DrawEllipse(b, null, new Point(r.NextDouble() * w, r.NextDouble() * h), 0.4 + 0.7 * s, 0.4 + 0.7 * s); }
     }
 }
 
-// The galaxy theme: a purple galaxy that turns, clouds and stars behind the whole window. Clouds and stars are drawn once per window size and
+// The theme behind the whole window, for example a galaxy that turns, with clouds and stars. Clouds and stars are drawn once per window size and
 // kept as a picture. The galaxy is a picture too, so the graphics card only has to turn it. Like every scene it stops when another window is active.
 public class SpaceScene : Scene {
     // As many pictures a second as the screen shows (120 and more on fast ones). Without a real graphics card 30.
     public static double SkyGap = RenderCapability.Tier >> 16 < 2 ? 0.030 : 0;
-    readonly Layer sky = new Layer(), disc = new Layer(), shade = new Layer(); readonly Layer[] glow = new Layer[4]; readonly Shot[] shots = { new Shot(), new Shot(), new Shot(), new Shot() }; readonly RotateTransform spin = new RotateTransform(); readonly TranslateTransform spot = new TranslateTransform();
+    int look; readonly Layer sky = new Layer(), disc = new Layer(), shade = new Layer(); readonly Layer[] more = { new Layer(), new Layer(), new Layer() }; readonly MatrixTransform free = new MatrixTransform(); readonly MatrixTransform[] way = { new MatrixTransform(), new MatrixTransform(), new MatrixTransform() }; readonly TransformGroup turn = new TransformGroup(); readonly Sea sea = new Sea(); readonly Signs signs = new Signs(); readonly Layer[] glow = new Layer[4]; readonly Shot[] shots = { new Shot(), new Shot(), new Shot(), new Shot() }; readonly RotateTransform spin = new RotateTransform(); readonly TranslateTransform spot = new TranslateTransform();
     readonly double[] on = { 0, 0.3, 0.55, 0.8 }; readonly int[] which = { 0, 1, 2, 3 }; double w, h, wait, next = 1; readonly Random luck = new Random();
     readonly double[] bx = new double[42], by = new double[42], bs = new double[42]; readonly int[] bc = new int[42];
     static readonly string[] Tint = { "#FFFFFF", "#D9CCFF", "#F7C9FF", "#BBA8FF", "#FF9DF0" };
     public SpaceScene() {
-        IsHitTestVisible = false; Children.Add(sky); Children.Add(disc); Children.Add(shade); foreach (Shot s in shots) Children.Add(s); for (int i = 0; i < glow.Length; i++) { glow[i] = new Layer(); Children.Add(glow[i]); }
-        TransformGroup g = new TransformGroup(); g.Children.Add(spin); g.Children.Add(new ScaleTransform(1, 0.52)); g.Children.Add(new RotateTransform(-20)); g.Children.Add(spot); disc.RenderTransform = g; disc.Opacity = 0; RenderOptions.SetBitmapScalingMode(disc, BitmapScalingMode.Linear);
+        IsHitTestVisible = false; Children.Add(sky); for (int i = 0; i < more.Length; i++) { more[i].RenderTransform = way[i]; Children.Add(more[i]); } Children.Add(disc); Children.Add(shade); foreach (Shot s in shots) Children.Add(s); for (int i = 0; i < glow.Length; i++) { glow[i] = new Layer(); Children.Add(glow[i]); }
+        turn.Children.Add(spin); turn.Children.Add(new ScaleTransform(1, 0.52)); turn.Children.Add(new RotateTransform(-20)); turn.Children.Add(spot); disc.Opacity = 0; RenderOptions.SetBitmapScalingMode(disc, BitmapScalingMode.Linear);
         Random r = new Random(21); for (int i = 0; i < bx.Length; i++) { bx[i] = r.NextDouble(); by[i] = r.NextDouble(); bs[i] = 0.7 + r.NextDouble() * r.NextDouble() * 1.7; bc[i] = r.Next(Tint.Length); }
-        Cosmos.Make(Dispatcher, delegate { w = -1; Refresh(); });
+        look = Cosmos.Look; Cosmos.Changed += delegate {
+            if (look != Cosmos.Look) { look = Cosmos.Look; if (!Lite) BeginAnimation(OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(0, 1, new Duration(TimeSpan.FromSeconds(0.7)), System.Windows.Media.Animation.FillBehavior.Stop)); } w = -1; Refresh();
+        }; Cosmos.Choose(look, Dispatcher);
     }
     protected override double Gap { get { return SkyGap; } }
     public static Brush Glow(string c0, string c1, string c2, double at) { RadialGradientBrush b = new RadialGradientBrush(); b.GradientStops.Add(new GradientStop(Fx.C(c0), 0)); b.GradientStops.Add(new GradientStop(Fx.C(c1), at)); b.GradientStops.Add(new GradientStop(Fx.C(c2), 1)); b.Freeze(); return b; }
@@ -12661,37 +12974,64 @@ public class SpaceScene : Scene {
     }
     void Sky() {
         PresentationSource ps = PresentationSource.FromVisual(this); sky.CacheMode = new BitmapCache(ps == null || ps.CompositionTarget == null ? 1 : ps.CompositionTarget.TransformToDevice.M11);
-        double R = Fx.Clamp(w * 0.36, 340, 640), gx = w - 290, gy = 222; spot.X = gx; spot.Y = gy;
-        using (DrawingContext d = disc.Open()) if (Cosmos.Galaxy != null) d.DrawImage(Cosmos.Galaxy, new Rect(-R, -R, R * 2, R * 2));
-        // Darker behind the page titles, so they can be read while a bright arm passes.
-        LinearGradientBrush dim = new LinearGradientBrush(); dim.EndPoint = new Point(0, 1); dim.GradientStops.Add(new GradientStop(Fx.C("#B4050210"), 0)); dim.GradientStops.Add(new GradientStop(Fx.C("#96050210"), 0.68)); dim.GradientStops.Add(new GradientStop(Fx.C("#00050210"), 1)); dim.Freeze();
+        double R = Fx.Clamp(w * 0.36, 340, 640), gx = w - 290, gy = 222; spot.X = gx; spot.Y = gy; disc.RenderTransform = look == 0 ? (Transform)turn : free; BitmapSource back = Cosmos.Pic(look, 0); foreach (Layer l in more) { l.Open().Close(); l.Opacity = 1; } for (int i = 0; i < way.Length; i++) way[i].Matrix = Matrix.Identity;
+        using (DrawingContext d = disc.Open()) if (back != null) {
+            if (look == 0) d.DrawImage(Cosmos.Pic(0, 1), new Rect(-R, -R, R * 2, R * 2)); if (look == 2 && Cosmos.Pic(2, 2) != null) d.DrawImage(Cosmos.Pic(2, 2), new Rect(-130, -169.65, 260, 339.3)); if (look == 4) d.DrawImage(Cosmos.Pic(4, 1), new Rect(-550, -378, 1100, 420));
+        }
+        if (look == 1) for (int i = 0; i < 2; i++) using (DrawingContext d = more[i].Open()) Stars(d, 5 + i, 70 + 60 * i, 1.7 - 0.6 * i, 2);
+        if (look == 4 && back != null) { using (DrawingContext d = more[0].Open()) d.DrawImage(Cosmos.Pic(4, 2), new Rect(-550, -378, 1100, 420)); using (DrawingContext d = more[1].Open()) d.DrawImage(Cosmos.Pic(4, 1), new Rect(-550, -378, 1100, 420)); }
+        // Darker behind the page titles, so they can be read while something bright passes. The other themes keep the right side clear.
+        LinearGradientBrush dim = new LinearGradientBrush(); if (look == 0) { dim.EndPoint = new Point(0, 1); dim.GradientStops.Add(new GradientStop(Fx.C("#B4050210"), 0)); dim.GradientStops.Add(new GradientStop(Fx.C("#96050210"), 0.68)); dim.GradientStops.Add(new GradientStop(Fx.C("#00050210"), 1)); }
+        else { dim.EndPoint = new Point(1, 0); dim.GradientStops.Add(new GradientStop(Fx.C("#B4050210"), 0)); dim.GradientStops.Add(new GradientStop(Fx.C("#A0050210"), 0.56)); dim.GradientStops.Add(new GradientStop(Fx.C("#20050210"), 0.78)); } dim.Freeze();
+        LinearGradientBrush fall = new LinearGradientBrush(Colors.White, Color.FromArgb(0, 255, 255, 255), 90); fall.GradientStops.Insert(1, new GradientStop(Color.FromArgb(210, 255, 255, 255), 0.68)); fall.Freeze(); shade.OpacityMask = look == 0 ? null : fall;
         using (DrawingContext d = shade.Open()) d.DrawRectangle(dim, null, new Rect(0, 0, w, 205));
         using (DrawingContext d = sky.Open()) {
-            d.DrawRectangle(Fx.B("#07030F"), null, new Rect(0, 0, w, h)); if (Cosmos.Clouds != null) d.DrawImage(Cosmos.Clouds, new Rect(0, 0, Math.Max(w, h * 1.6), Math.Max(h, w / 1.6)));
-            d.DrawEllipse(Glow("#60A02CF0", "#285B1FC8", "#00240A60", 0.45), null, new Point(gx, gy), R * 1.3, R * 0.95);
+            // The ground of the ocean and of the mountains stands on the lower edge of the window.
+            double bw = Math.Max(w, h * 1.6), bh = Math.Max(h, w / 1.6); d.DrawRectangle(Fx.B("#07030F"), null, new Rect(0, 0, w, h)); if (back != null) d.DrawImage(back, new Rect(look > 2 ? w - bw : 0, look == 4 ? h - bh : 0, bw, bh));
+            if (look == 3) return;
+            if (look == 0) d.DrawEllipse(Glow("#60A02CF0", "#285B1FC8", "#00240A60", 0.45), null, new Point(gx, gy), R * 1.3, R * 0.95);
+            if (look == 4) { d.PushClip(new RectangleGeometry(new Rect(0, 0, w, h - bh * 0.45))); }
             // Small stars. One drawing per colour and brightness: a drawing per star takes seconds on a weak PC.
-            Random r = new Random(11); int n = (int)Fx.Clamp(w * h / 1900, 300, 1500), kinds = Tint.Length * 3; StreamGeometry[] g = new StreamGeometry[kinds]; StreamGeometryContext[] gc = new StreamGeometryContext[kinds];
-            for (int k = 0; k < kinds; k++) { g[k] = new StreamGeometry(); gc[k] = g[k].Open(); }
-            for (int i = 0; i < n; i++) {
-                double x = r.NextDouble() * w, y = r.NextDouble() * h, s = 0.35 + r.NextDouble() * r.NextDouble() * 0.85;
-                StreamGeometryContext c = gc[r.Next(kinds)]; c.BeginFigure(new Point(x - s, y), true, true); c.LineTo(new Point(x, y - s), false, false); c.LineTo(new Point(x + s, y), false, false); c.LineTo(new Point(x, y + s), false, false);
-            }
-            for (int k = 0; k < kinds; k++) { gc[k].Close(); g[k].Freeze(); d.DrawGeometry(Light(k / 3, 0.3 + 0.25 * (k % 3)), null, g[k]); }
+            Stars(d, 11, (int)Fx.Clamp(w * h / (look == 1 ? 1000 : 1900), 300, 2200), 0.85, 1);
             for (int i = 0; i < bx.Length; i++) Star(d, i, 0.55, 3);
+            if (look == 2 && back != null) d.DrawImage(Cosmos.Pic(2, 1), new Rect(w - 430, -120, 620, 620)); if (look == 4) d.Pop();
+        }
+    }
+    void Stars(DrawingContext d, int seed, int n, double big, int copies) {
+        Random r = new Random(seed); int kinds = Tint.Length * 3; StreamGeometry[] g = new StreamGeometry[kinds]; StreamGeometryContext[] gc = new StreamGeometryContext[kinds];
+        for (int k = 0; k < kinds; k++) { g[k] = new StreamGeometry(); gc[k] = g[k].Open(); }
+        for (int i = 0; i < n; i++) {
+            double x = r.NextDouble() * w, y = r.NextDouble() * h, s = 0.35 + r.NextDouble() * r.NextDouble() * big; StreamGeometryContext c = gc[r.Next(kinds)];
+            for (int j = 0; j < copies; j++, x += w) { c.BeginFigure(new Point(x - s, y), true, true); c.LineTo(new Point(x, y - s), false, false); c.LineTo(new Point(x + s, y), false, false); c.LineTo(new Point(x, y + s), false, false); }
+        }
+        for (int k = 0; k < kinds; k++) { gc[k].Close(); g[k].Freeze(); d.DrawGeometry(Light(k / 3, 0.3 + 0.25 * (k % 3)), null, g[k]); }
+    }
+    static Matrix At(double sx, double sy, double angle, double skew, double x, double y) { Matrix m = Matrix.Identity; m.Scale(sx, sy); m.Skew(skew, 0); m.Rotate(angle); m.Translate(x, y); return m; }
+    // What moves in the other themes.
+    void Play(double dt) {
+        if (look == 1) { way[0].Matrix = At(1, 1, 0, 0, -(T * 9 % w), 0); way[1].Matrix = At(1, 1, 0, 0, -(T * 4 % w), 0); using (DrawingContext d = more[2].Open()) signs.Draw(d, T, w, h); }
+        if (look == 2) free.Matrix = At(1, 1, -4 + 7 * Math.Sin(T * 0.31), 0, w - 432 + 16 * Math.Sin(T * 0.19 + 1), 212 + 13 * Math.Sin(T * 0.43));
+        if (look == 3) sea.Draw(more, T, dt, w, h);
+        if (look == 4) {
+            // One curtain high in the sky, where the pages leave it free, and one lower behind the mountains.
+            double bh = Math.Max(h, w / 1.6), size = Math.Max(w / 900, 1) * 1.05, tall = Math.Max(h * 0.44 / 400, 0.8), a = 0.72 + 0.28 * Math.Sin(T * 0.27), b = 0.62 + 0.38 * Math.Sin(T * 0.19 + 2);
+            free.Matrix = At(size * (1 + 0.05 * Math.Sin(T * 0.13)), tall * 0.92, 0, 5 * Math.Sin(T * 0.17), w * 0.66 + 46 * Math.Sin(T * 0.071), h * 0.33); way[0].Matrix = At(size * (1.06 + 0.06 * Math.Sin(T * 0.11 + 1)), tall, 0, -5 * Math.Sin(T * 0.14 + 0.7), w * 0.46 - 52 * Math.Sin(T * 0.059 + 1), h - bh * 0.46);
+            // the light in the lake
+            way[1].Matrix = At(size, -tall * 0.34, 0, 5 * Math.Sin(T * 0.17), w * 0.60 + 46 * Math.Sin(T * 0.071), h - bh * 0.17); more[0].Opacity = b; more[1].Opacity = 0.30 * a; if (disc.Opacity >= 0.44) disc.Opacity = a;
         }
     }
     protected override double StillTime { get { return 1; } }
     protected override void Tick(double dt) {
         if (w != ActualWidth || h != ActualHeight) { w = ActualWidth; h = ActualHeight; Sky(); wait = 1; }
         // The ends of the arms trail behind. One turn takes 50 seconds.
-        spin.Angle = -7.2 * T % 360; if (Cosmos.Galaxy != null && disc.Opacity < 1) disc.Opacity = dt > 0 ? Math.Min(1, disc.Opacity + dt) : 1;
-        foreach (Shot s in shots) s.Move(dt);
+        if (look == 0) spin.Angle = -7.2 * T % 360; if (Cosmos.Pic(look, look == 2 ? 2 : 0) != null && disc.Opacity < (look == 4 ? 0.44 : 1)) disc.Opacity = dt > 0 ? Math.Min(1, disc.Opacity + dt) : 1; if (look != 0) Play(dt);
+        foreach (Shot s in shots) s.Move(dt); if (look == 3) return;   // no stars under water
         // Twenty steps a second are enough for twinkling.
         wait += dt; if (dt > 0 && wait < 0.05) return; double step = wait; wait = 0;
         // Weak PCs get fewer shooting stars.
-        if (dt > 0 && (next -= step) < 0) { next = (MaxFps < 60 ? 3 : 0.3) + luck.NextDouble() * 2; foreach (Shot s in shots) if (s.Free) { s.Go(luck, w, h); break; } }
+        if (dt > 0 && (next -= step) < 0) { next = (MaxFps < 60 ? 3 : look == 1 ? 0.15 : look == 0 ? 0.3 : 4) + luck.NextDouble() * (look == 1 ? 1.2 : look == 0 ? 2 : 5); foreach (Shot s in shots) if (s.Free) { s.Go(luck, w, h); break; } }
         for (int i = 0; i < glow.Length && dt > 0; i++) {
-            on[i] += Math.Min(step, 0.1) * 0.7; if (on[i] > 1) { on[i] = 0; which[i] = luck.Next(10) * 4 + i; }
+            on[i] += Math.Min(step, 0.1) * 0.7; if (on[i] > 1) { on[i] = 0; which[i] = luck.Next(10) * 4 + i; if (look == 4 && by[which[i]] > 0.5) which[i] = i; }
             using (DrawingContext d = glow[i].Open()) Star(d, which[i], Math.Sin(Math.PI * on[i]), 3 + 3 * Math.Sin(Math.PI * on[i]));
         }
     }
@@ -12704,9 +13044,10 @@ public class StarDust {
     static Brush[] Fill() { Brush[] r = new Brush[tint.Length * Dim]; for (int i = 0; i < r.Length; i++) r[i] = SpaceScene.Light(tint[i / Dim], (i % Dim + 1.0) / Dim); return r; }
     readonly List<Spark> all = new List<Spark>(); public int Count { get { return all.Count; } } public void Clear() { all.Clear(); }
     public void Add(Random r, double x, double y, double fast) { Spark s = new Spark(); s.X = x; s.Y = y; double a = r.NextDouble() * 6.28, f = fast * (0.25 + r.NextDouble()); s.Vx = Math.Cos(a) * f; s.Vy = Math.Sin(a) * f; s.Life = 0.45 + r.NextDouble() * 0.75; s.S = 1.1 + r.NextDouble() * r.NextDouble() * 3; s.C = r.Next(tint.Length); all.Add(s); }
-    public void Move(double dt) { for (int i = all.Count - 1; i >= 0; i--) { Spark s = all[i]; s.Age += dt; s.X += s.Vx * dt; s.Y += s.Vy * dt; s.Vy += 45 * dt; if (s.Age > s.Life) all.RemoveAt(i); } }
+    public void Move(double dt) { for (int i = all.Count - 1; i >= 0; i--) { Spark s = all[i]; s.Age += dt; s.X += s.Vx * dt; s.Y += s.Vy * dt; s.Vy += (Cosmos.Look == 3 ? -110 : 45) * dt; if (s.Age > s.Life) all.RemoveAt(i); } }
     // One drawing per colour and brightness. An own layer for each spark would be slow.
     public void Draw(DrawingContext d) {
+        if (Cosmos.Look == 3) { foreach (Spark s in all) Sea.Bubble(d, s.X, s.Y, s.S * (0.8 + s.Age)); return; }
         StreamGeometry[] g = new StreamGeometry[fill.Length]; StreamGeometryContext[] c = new StreamGeometryContext[fill.Length];
         foreach (Spark s in all) {
             double k = Fx.Clamp(1 - s.Age / s.Life, 0, 1), f = s.S * (0.6 + k), n = f * 0.26; int b = s.C * Dim + Math.Min(Dim - 1, (int)(k * Dim)); if (c[b] == null) { g[b] = new StreamGeometry(); g[b].FillRule = FillRule.Nonzero; c[b] = g[b].Open(); }
@@ -13706,7 +14047,7 @@ function Add-STPageTools($pg, [switch]$NoApply) {
     if (-not $NoApply) {
         $b = New-STButton 'Apply recommended' 'Primary' { try { Show-STApplyPage $this.Tag } catch { Show-STError $_ } } $pg.Name ([string][char]0xE945)
         $pg.ApplyBtn = $b
-        $pp = New-STPanel -Margin '0,0,20,0'; $pp.Width = 160; $pp.VerticalAlignment = 'Center'
+        $pp = New-STPanel; $pp.Width = 148
         $pg.DoneText = New-STText '' 12 'Muted'; $pg.DoneText.HorizontalAlignment = 'Right'
         $track = New-Object System.Windows.Controls.Border
         $track.Height = 5; $track.CornerRadius = '2.5'; $track.Margin = '0,7,0,0'; $track.Background = Get-STBrush '#2A2038'
@@ -13714,8 +14055,8 @@ function Add-STPageTools($pg, [switch]$NoApply) {
         $pg.DoneBar.CornerRadius = '2.5'; $pg.DoneBar.HorizontalAlignment = 'Left'; $pg.DoneBar.Width = 0
         $track.Child = $pg.DoneBar
         [void]$pp.Children.Add($pg.DoneText); [void]$pp.Children.Add($track)
-        $pg.DoneBox = $pp
-        [void]$pg.Actions.Children.Add($pp)
+        $pg.DoneBox = New-Object System.Windows.Controls.Border; $pg.DoneBox.Child = $pp; $pg.DoneBox.CornerRadius = '10'; $pg.DoneBox.Padding = '8,6,8,9'; $pg.DoneBox.Margin = '0,0,12,0'; $pg.DoneBox.VerticalAlignment = 'Center'; $pg.DoneBox.Background = Get-STBrush '#A00B0616'
+        [void]$pg.Actions.Children.Add($pg.DoneBox)
         [void]$pg.Actions.Children.Add($b)
     }
 }
@@ -15433,6 +15774,12 @@ function Invoke-STCodeGenerator([string]$For = '') {
 #  Update log: every update with its day, the newest first
 # ---------------------------------------------------------------------------
 $Global:STNews = @(
+    @('5.0', 'Dec 29, 2026', @(
+        'Five themes: Galaxy, Stars, Astronaut, Ocean and Aurora. Click the small round button at the bottom left and pick one. It changes at once.'
+        'Stars: the Milky Way with real constellations that draw themselves. Astronaut: floats in front of a planet with rings.'
+        'Ocean: light from the surface, jellyfish, a school of fish and bubbles, also behind your mouse pointer. Aurora: northern lights over snowy mountains and a lake.'
+        'Every theme works in all four colours: purple, blue, red and green.'
+        'The switch at the bottom left is called "Moving theme" now. Off is still the lightest choice for weak PCs.')),
     @('4.9', 'Dec 29, 2026', @(
         'Shadow Booster finds the server of your match: press "Find the server of my match" while you play. After the match, press Boost: every route is measured to that server.'
         'Shadow Booster tries both Cloudflare tunnels, WireGuard and MASQUE, and keeps the faster one. When you stop, your own setting comes back.'
@@ -17171,7 +17518,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/4.9";
+    public string Agent = "ShadowTweaks/5.0";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -20220,6 +20567,18 @@ function Save-STUiPref([hashtable]$P) {
 }
 # The colours of the app, in the order of Palette.Theme in the drawing code.
 $Global:STColors = [ordered]@{ Purple = '#C43CF0'; Blue = '#3C7BFF'; Red = '#FF3B4E'; Green = '#2FC97E' }
+# The themes, in the order of Cosmos.Look in the drawing code.
+$Global:STThemes = 'Galaxy', 'Stars', 'Astronaut', 'Ocean', 'Aurora'
+# Works at once: the new picture is drawn beside the old one and takes its place.
+function Set-STTheme([int]$No) {
+    if (-not $UI.SpaceSwitch.IsChecked) { $UI.SpaceSwitch.IsChecked = $true; Set-STSpace $true }
+    Save-STUiPref @{ Look = $Global:STThemes[$No]; Space = $true }
+    [ShadowFx.Cosmos]::Choose($No, $UI.Win.Dispatcher)
+    Show-STThemePick; Set-STStatus "Theme: $($Global:STThemes[$No])"
+}
+function Show-STThemePick {
+    foreach ($b in $UI.ThemePicks.Children) { $on = $b.Tag -eq [ShadowFx.Cosmos]::Look -and $UI.SpaceSwitch.IsChecked; $b.BorderBrush = Get-STBrush $(if ($on) { '#FFFFFF' } else { '#33264A' }) }
+}
 # Pictures, pens and styles get their colour when they are made, so the app opens a second time in the new one and this window goes when that one is there.
 function Set-STColorTheme([string]$Name) {
     $UI.ColorPop.IsOpen = $false
@@ -20262,7 +20621,7 @@ function Initialize-STWindow {
     $win = [Windows.Markup.XamlReader]::Parse($x)
     $UI.Win = $win
     foreach ($n in 'Root', 'Nav', 'Pages', 'Side', 'SideSky', 'SideFoot', 'LiveCard', 'LiteSwitch', 'SpaceSwitch', 'Sky', 'HwCard', 'HwTier', 'HwLine', 'TierChip', 'TierText', 'BtnLog', 'BtnRestore', 'BtnUndoAll', 'BtnMin', 'BtnMax', 'BtnClose',
-                   'Spinner', 'SpinRot', 'BtnColor', 'ColorPop', 'ColorDots', 'StatusText', 'AdminText', 'VersionText', 'Loading', 'LoadHost', 'LoadText',
+                   'Spinner', 'SpinRot', 'BtnColor', 'ColorPop', 'ColorDots', 'ThemePicks', 'StatusText', 'AdminText', 'VersionText', 'Loading', 'LoadHost', 'LoadText',
                    'Modal', 'ModalBox', 'ModalTitle', 'ModalText', 'ModalList', 'ModalScroll', 'ModalOk', 'ModalCancel') { $UI[$n] = $win.FindName($n) }
     $ico = Join-Path $Global:STScriptDir 'shadow.ico'
     if (Test-Path -LiteralPath $ico) { try { $win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri $ico)) } catch { } }
@@ -20276,6 +20635,7 @@ function Initialize-STWindow {
     [ShadowFx.Scene]::SetLite($lite)
     $UI.LiteSwitch.IsChecked = $lite
     $UI.LiteSwitch.Add_Click({ $on = [bool]$this.IsChecked; [ShadowFx.Scene]::SetLite($on); Save-STUiPref @{ Lite = $on } })
+    [ShadowFx.Cosmos]::Look = [Math]::Max(0, [Array]::IndexOf($Global:STThemes, [string]$pref.Look))
     $UI.SpaceScene = New-Object ShadowFx.SpaceScene
     [void]$UI.Sky.Children.Add($UI.SpaceScene)
     # Added last, so the star trail behind the pointer is on top of everything.
@@ -20294,7 +20654,14 @@ function Initialize-STWindow {
         $d.Add_Click({ try { Set-STColorTheme ([string]$this.Tag) } catch { Show-STError $_ } })
         [void]$UI.ColorDots.Children.Add($d)
     }
-    $UI.BtnColor.Add_Click({ $UI.ColorPop.IsOpen = $true })
+    for ($i = 0; $i -lt $Global:STThemes.Count; $i++) {
+        $s = New-STPanel; [void]$s.Children.Add((New-Object ShadowFx.ThemePic $i)); $n = New-STText $Global:STThemes[$i] 11.5 'Text'; $n.HorizontalAlignment = 'Center'; $n.Margin = '0,5,0,0'; [void]$s.Children.Add($n)
+        $b = New-Object System.Windows.Controls.Button; $b.Style = Get-STRes 'Ghost'; $b.Padding = '6,6,6,5'; $b.Margin = '3,0,3,0'; $b.Tag = $i; $b.Content = $s
+        [System.Windows.Automation.AutomationProperties]::SetName($b, "Theme $($Global:STThemes[$i])")
+        $b.Add_Click({ try { Set-STTheme $this.Tag } catch { Show-STError $_ } })
+        [void]$UI.ThemePicks.Children.Add($b)
+    }
+    $UI.BtnColor.Add_Click({ Show-STThemePick; $UI.ColorPop.IsOpen = $true })
     $UI.LiveMini = New-Object ShadowFx.MiniLive
     $UI.LiveCard.Child = $UI.LiveMini
     $UI.LoadCore = New-Object ShadowFx.CoreScene
