@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 5.2
+    Shadow Tweaks 5.4
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -694,7 +694,8 @@ public static class ShadowNative
 }
 
 // Counts raw input reports per second for mice (type 0) and game controllers (type 2).
-// Only report counts are kept; nothing that was pressed or moved is read.
+// Only report counts are kept; nothing that was pressed or moved is read. Two tests ask for more, each only while it runs
+// and only for its own kind of device: Keys times the reports of keyboards, Travel adds up how far the mouse moved.
 public class ShadowRawRate : NativeWindow, IDisposable
 {
     [StructLayout(LayoutKind.Sequential)] struct RAWINPUTDEVICE { public ushort usUsagePage, usUsage; public uint dwFlags; public IntPtr hwndTarget; }
@@ -706,26 +707,65 @@ public class ShadowRawRate : NativeWindow, IDisposable
     readonly Queue<long>[] seen = { new Queue<long>(), new Queue<long>(), new Queue<long>() };
     public readonly int[] Peak = new int[3];
     public readonly long[] Total = new long[3];
-    public bool Running;
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    public bool Running, Keys, Travel, Absolute;
+    public long MoveX, MoveY, KeyReports;
+    // The waits between two keyboard reports, in milliseconds: only those under 100 ms, from fingers that hit keys together.
+    public readonly List<double> Waits = new List<double>();
+    System.Threading.Thread own;
+    // The keyboard test reads on a thread of its own. On the window's thread, the app's own work for a key press sits
+    // between two reports and looks like a wait of the keyboard: a 125 Hz keyboard then reads as 1000 Hz.
+    public static ShadowRawRate KeyTest() {
+        ShadowRawRate r = new ShadowRawRate(); r.Keys = true;
+        System.Threading.ManualResetEvent ready = new System.Threading.ManualResetEvent(false);
+        r.own = new System.Threading.Thread(delegate() {
+            try { r.Start(); } catch { } finally { ready.Set(); }
+            if (r.Running) Application.Run();
+        });
+        r.own.IsBackground = true; r.own.Priority = System.Threading.ThreadPriority.AboveNormal;
+        r.own.Start(); ready.WaitOne(5000);
+        return r;
+    }
+    // A keyboard only answers when Windows asks, so its reports lie on the ticks of that clock: every wait is a multiple of
+    // 8 ms at 125 Hz, of 4 ms at 250 Hz, of 2 ms at 500 Hz. The slowest clock that 4 of 5 waits fit is the rate, so a few
+    // reports that the PC handed over late do not decide. 0 = too few waits to tell. 1000 = that fast or faster.
+    public int KeyHz() {
+        lock (seen) {
+            if (Waits.Count < 20) return 0;
+            foreach (int p in new int[] { 8, 4, 2 }) {
+                int fit = 0;
+                foreach (double w in Waits) { double k = Math.Round(w / p); if (k >= 1 && Math.Abs(w - k * p) <= p * 0.2) fit++; }
+                if (fit * 5 >= Waits.Count * 4) return 1000 / p;
+            }
+            return 1000;
+        }
+    }
+    readonly bool[] held = new bool[512];
+    long lastKey;
 
     RAWINPUTDEVICE Dev(ushort page, ushort usage, uint flags, IntPtr target) {
         RAWINPUTDEVICE d = new RAWINPUTDEVICE(); d.usUsagePage = page; d.usUsage = usage; d.dwFlags = flags; d.hwndTarget = target; return d;
     }
     RAWINPUTDEVICE[] All(uint flags, IntPtr target) {
+        if (Keys) return new RAWINPUTDEVICE[] { Dev(1, 6, flags, target) };
+        if (Travel) return new RAWINPUTDEVICE[] { Dev(1, 2, flags, target) };
         return new RAWINPUTDEVICE[] { Dev(1, 2, flags, target), Dev(1, 4, flags, target), Dev(1, 5, flags, target) };
     }
     public bool Start() {
         if (Running) return true;
         if (Handle == IntPtr.Zero) { CreateParams cp = new CreateParams(); cp.Parent = new IntPtr(-3); CreateHandle(cp); }
-        Running = RegisterRawInputDevices(All(0x100, Handle), 3, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
+        RAWINPUTDEVICE[] d = All(0x100, Handle);
+        Running = RegisterRawInputDevices(d, (uint)d.Length, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
         return Running;
     }
     public void Stop() {
         if (!Running) return;
-        RegisterRawInputDevices(All(0x1, IntPtr.Zero), 3, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
+        RAWINPUTDEVICE[] d = All(0x1, IntPtr.Zero);
+        RegisterRawInputDevices(d, (uint)d.Length, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
         Running = false;
     }
     protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x8001) { Stop(); DestroyHandle(); Application.ExitThread(); return; }   // only Dispose sends this, to the test's own thread
         if (m.Msg == 0x00FF) {
             uint hs = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER)), size = hs;
             IntPtr buf = Marshal.AllocHGlobal((int)hs);
@@ -733,10 +773,38 @@ public class ShadowRawRate : NativeWindow, IDisposable
                 if (GetRawInputData(m.LParam, 0x10000005, buf, ref size, hs) != uint.MaxValue) {
                     RAWINPUTHEADER h = (RAWINPUTHEADER)Marshal.PtrToStructure(buf, typeof(RAWINPUTHEADER));
                     if (h.dwType == 0 || h.dwType == 2) { lock (seen) { seen[h.dwType].Enqueue(clock.ElapsedTicks); Total[h.dwType]++; } }
+                    if ((h.dwType == 0 && Travel) || (h.dwType == 1 && Keys)) Whole(m.LParam, h.dwType, hs);
                 }
             } finally { Marshal.FreeHGlobal(buf); }
         }
         base.WndProc(ref m);
+    }
+    // The whole report, for the two tests. Mouse: flags at 0 (bit 0 = a position, not a movement), X at 12, Y at 16.
+    // Keyboard: the key's place at 0, its flags at 2.
+    void Whole(IntPtr input, uint type, uint hs) {
+        uint size = 64; IntPtr buf = Marshal.AllocHGlobal(64);
+        try {
+            if (GetRawInputData(input, 0x10000003, buf, ref size, hs) == uint.MaxValue) return;
+            int at = (int)hs;
+            if (type == 1) { Key(Marshal.ReadInt16(buf, at), Marshal.ReadInt16(buf, at + 2), clock.ElapsedTicks); return; }
+            if ((Marshal.ReadInt16(buf, at) & 1) != 0) Absolute = true;
+            else { MoveX += Marshal.ReadInt32(buf, at + 12); MoveY += Marshal.ReadInt32(buf, at + 16); }
+        } finally { Marshal.FreeHGlobal(buf); }
+    }
+    // One keyboard event at a moment (in ticks of the clock). A key that is held repeats by a timer of Windows, not by a report
+    // of the keyboard, so repeats are left out. The key's place only tells a repeat from a press: it is not kept after the test.
+    public void Key(int code, int flags, long now) {
+        int i = (code & 255) | ((flags & 2) != 0 ? 256 : 0);
+        bool up = (flags & 1) != 0;
+        if (!up && held[i]) return;
+        held[i] = !up;
+        double ms = (now - lastKey) * 1000.0 / Stopwatch.Frequency;
+        lock (seen) {
+            KeyReports++;
+            // Under half a millisecond is one report with two keys in it, or the PC catching up after a pause.
+            if (lastKey != 0 && ms >= 0.5 && ms < 100 && Waits.Count < 4096) Waits.Add(ms);
+        }
+        lastKey = now;
     }
     // Reports per second over the last quarter second.
     public int Rate(int type) {
@@ -750,7 +818,13 @@ public class ShadowRawRate : NativeWindow, IDisposable
         }
     }
     public void Reset() { lock (seen) { for (int i = 0; i < 3; i++) { seen[i].Clear(); Peak[i] = 0; Total[i] = 0; } } }
-    public void Dispose() { Stop(); if (Handle != IntPtr.Zero) DestroyHandle(); }
+    public void Dispose() {
+        if (own != null && own != System.Threading.Thread.CurrentThread) {
+            if (Handle != IntPtr.Zero) PostMessage(Handle, 0x8001, IntPtr.Zero, IntPtr.Zero);
+            own.Join(2000); own = null; return;
+        }
+        Stop(); if (Handle != IntPtr.Zero) DestroyHandle();
+    }
 }
 '@ + "`n" + $Global:STSoundCode)
 }
@@ -1021,7 +1095,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.2'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.4'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -8799,12 +8873,16 @@ function Test-STUncap([int]$Hz) { return (-not (Test-STWeakGfx) -and (Get-STTopH
 $Global:STGfx = @(
     @{ Name = ''; Form = 'ini'; Needs = '[ScalabilityGroups]'   # every game made with Unreal Engine 4 or 5
        Files = { param($u, $libs) "$($u.Local)\*\Saved\Config\Win*\GameUserSettings.ini"; "$($u.Local)\*\*\Saved\Config\Win*\GameUserSettings.ini"; "$($u.Docs)\My Games\*\Saved\Config\Win*\GameUserSettings.ini"; foreach ($l in $libs) { "$l\steamapps\common\*\*\Saved\Config\Win*\GameUserSettings.ini" } }
+       # Potato: what the lowest graphics leave alone because it costs the most picture. The game is drawn with fewer pixels and stretched, and textures, view distance and edge smoothing go to their lowest.
+       Potato = @(@('sg.ResolutionQuality', '<=60'), @('sg.ViewDistanceQuality', '<=0'), @('sg.AntiAliasingQuality', '<=0'), @('sg.TextureQuality', '<=0'))
        Set = @(@('sg.ShadowQuality', '<=0'), @('sg.GlobalIlluminationQuality', '<=0'), @('sg.ReflectionQuality', '<=0'), @('sg.PostProcessQuality', '<=0'), @('sg.EffectsQuality', '<=0'), @('sg.FoliageQuality', '<=0'),
             @('sg.ShadingQuality', '<=0'), @('sg.LandscapeQuality', '<=0'), @('sg.ViewDistanceQuality', '<=1'), @('sg.AntiAliasingQuality', '<=1'), @('sg.TextureQuality', { if ($ST.Hw.Vram -lt 6) { '<=1' } }), @('sg.ResolutionQuality', { if (Test-STWeakGfx) { '<=75' } }),
             @('bUseVSync', 'False', 'True', 'both'), @('FrameRateLimit', { if (Test-STUncap 60) { '0.000000' } }, '(30|60)(\.0+)?', 'both'), @('LatencyTweak2', { if (Test-STGpuVendor 'NVIDIA') { if ($ST.Hw.IsLaptop) { '1' } else { '2' } } }, '0', 'both'), @('bNvidiaReflex', { if (Test-STGpuVendor 'NVIDIA') { 'True' } }, 'False', 'both'),
             @('bEnableDLSSFrameGeneration', 'False', 'True', 'lag'), @('bDlssFrameGeneration', 'False', 'True', 'lag'), @('bFSRFrameGeneration', 'False', 'True', 'lag'), @('bXeFrameGeneration', 'False', 'True', 'lag'), @('bMotionBlur', 'False', 'True'), @('bShowGrass', 'False', 'True')) },
     @{ Name = 'Counter-Strike 2'; Form = 'vdf'; Run = '^cs2$'
        Files = { param($u, $libs) foreach ($l in $libs) { "$l\userdata\*\730\local\cfg\cs2_video.txt" } }
+       # FidelityFX Super Resolution on Performance draws fewer pixels, like the resolution quality of the Unreal games.
+       Potato = @(@('setting.videocfg_fsr_detail', '4', '[0-3]'), @('setting.msaa_samples', '<=0'), @('setting.videocfg_texture_detail', '<=0'))
        # shadows stay at Medium, because you see other players' shadows
        Set = @(@('setting.mat_vsync', '<=0', '', 'both'), @('setting.r_low_latency', '1', '0', 'both'), @('setting.videocfg_shadow_quality', '<=1'), @('setting.shaderquality', '<=0'), @('setting.videocfg_particle_detail', '<=0'), @('setting.videocfg_ao_detail', '<=0'), @('setting.msaa_samples', '<=4'),
             @('setting.videocfg_texture_detail', { if ($ST.Hw.Vram -lt 6) { '<=1' } })) },
@@ -8836,6 +8914,7 @@ $Global:STFnFull = { param($t) $x = [regex]::Match($t, '(?im)^[ \t]*ResolutionSi
     if ($x.Success -and $y.Success -and @($ST.Hw.Displays | Where-Object { [int]$_.W -eq [int]$x.Groups[1].Value -and [int]$_.H -eq [int]$y.Groups[1].Value }).Count) { '0' } }
 $Global:STGfx = @(@{ Name = 'Fortnite'; Form = 'ini'; Needs = '[ScalabilityGroups]'; Run = '^FortniteClient'
     Files = { param($u, $libs) "$($u.Local)\FortniteGame\Saved\Config\WindowsClient\GameUserSettings.ini" }
+    Potato = $Global:STGfx[0].Potato
     # Feature level es31 is the Performance rendering mode. Reflex: On + Boost on desktops, as Epic advises; laptops keep On, because Boost holds the clocks up.
     Set = @(@('FullscreenMode', $Global:STFnFull, '1|2', 'both'), @('LastConfirmedFullscreenMode', $Global:STFnFull, '1|2', 'both'), @('PreferredFullscreenMode', $Global:STFnFull, '1', 'both'),
         @('LatencyTweak2', { if ((Test-STGpuVendor 'NVIDIA') -and -not $ST.Hw.IsLaptop) { '2' } }, '0|1', 'both'),
@@ -8872,9 +8951,11 @@ function Write-STGfxFile([string]$Path, $File, [string]$Text) {
 }
 function Test-STGfxRunning([string]$Run) { return [bool]($Run -and @(Get-Process | Where-Object { $_.ProcessName -match $Run }).Count) }
 # The new text of one file, and the old and new value of every line that changes.
-function Get-STGfxPlan($Def, [string]$Text, [bool]$Lag) {
+function Get-STGfxPlan($Def, [string]$Text, [bool]$Lag, [bool]$Potato) {
     $vals = @{}
-    foreach ($s in $Def.Set) {
+    # Potato lines come first: what they lowered already, the lowest graphics after them leave alone.
+    $set = $Def.Set; if ($Potato -and $Def.Potato) { $set = @($Def.Potato) + @($Def.Set) }
+    foreach ($s in $set) {
         if ($Lag) { if (-not $s[3]) { continue } } elseif ($s[3] -eq 'lag') { continue }
         $want = $s[1]; if ($want -is [scriptblock]) { $want = & $want $Text }; $want = [string]$want
         if (-not $want) { continue }
@@ -8913,23 +8994,23 @@ function Get-STGfx {
                 $text = (Read-STGfxFile $f.FullName).Text
                 if ($d.Needs -and $text.IndexOf($d.Needs, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
                 $b = Get-STBackup "gfx|$($f.FullName)"; $low = 0; if ($b -is [hashtable]) { $low = $b.Vals.Count }
-                @{ Path = $f.FullName; Game = $name; Run = $run; Def = $d; Names = @((Get-STGfxPlan $d $text).Vals.Keys | Sort-Object); Lag = @((Get-STGfxPlan $d $text $true).Vals.Keys | Sort-Object); Lowered = $low }
+                @{ Path = $f.FullName; Game = $name; Run = $run; Def = $d; Names = @((Get-STGfxPlan $d $text).Vals.Keys | Sort-Object); Lag = @((Get-STGfxPlan $d $text $true).Vals.Keys | Sort-Object); Potato = @(if ($d.Potato) { (Get-STGfxPlan $d $text $false $true).Vals.Keys | Sort-Object }); Lowered = $low }
             } catch { Write-STLog "gfx $($f.FullName): $(Get-STWhy $_)" }
         }
     }
 }
-function Set-STGfx([string[]]$Paths, [bool]$Lag) {
+function Set-STGfx([string[]]$Paths, [bool]$Lag, [bool]$Potato) {
     $games = 0; $lines = 0; $errors = New-Object System.Collections.ArrayList
     foreach ($f in @(Get-STGfx | Where-Object { $Paths -contains $_.Path })) {
         try {
             if (Test-STGfxRunning $f.Run) { throw 'the game is open. Close it first, because it writes its settings again when it closes.' }
             $file = Read-STGfxFile $f.Path
-            $plan = Get-STGfxPlan $f.Def $file.Text $Lag
+            $plan = Get-STGfxPlan $f.Def $file.Text $Lag $Potato
             if (-not $plan.Vals.Count) { continue }
             $key = "gfx|$($f.Path)"; $had = Test-STBackup $key
             Save-STBackup $key @{ Form = $f.Def.Form; Game = $f.Game; Run = $f.Run; Vals = @{} }
             $b = Get-STBackup $key; $before = $b.Vals.Clone()
-            foreach ($k in $plan.Vals.Keys) { $b.Vals[$k] = $plan.Vals[$k] }
+            foreach ($k in $plan.Vals.Keys) { if ($b.Vals.ContainsKey($k) -and [string]@($b.Vals[$k])[1] -eq ([string]$plan.Vals[$k][0]).Trim()) { $b.Vals[$k] = @(@($b.Vals[$k])[0], $plan.Vals[$k][1]) } else { $b.Vals[$k] = $plan.Vals[$k] } }
             Save-STStore
             try { Write-STGfxFile $f.Path $file $plan.Text } catch { if ($had) { $b.Vals = $before } else { Remove-STBackup $key }; Save-STStore; throw }
             Write-STLog "GFX  $($f.Path): $($plan.Vals.Count) lines"
@@ -9602,6 +9683,38 @@ function Set-STFilterPref([int]$Delay, [int]$Repeat) {
     if ($Delay -lt 50 -or $Delay -gt 2000 -or $Repeat -lt 1 -or $Repeat -gt 500) { throw 'These key repeat times are out of range.' }
     $ST.Store.filter = @{ Delay = $Delay; Repeat = $Repeat }
     Save-STStore
+}
+# ----- Polling rate driver: the free hidusbf by SweetLow (public domain), fetched from its own page -----
+# Windows has no setting for how often it asks a USB device. This driver is the known way, and its own Setup does the work.
+# Only the exact package below is unpacked and started: anything else is refused, so nothing unknown runs with administrator rights.
+# shortcut: pinned by SHA-256, so a new package from its author makes the button fail safely; update both hashes then.
+$Global:STRateTool = @{ Url = 'https://raw.githubusercontent.com/LordOfMice/hidusbf/master/hidusbf.zip'
+    Zip = 'f895c5935c6363afa00b20557b6096cef2b29daa97c1b399dceb85e5af855229'; Setup = 'b8be2152d9e22d68fc4996320b861d96764d3d073bb308a3a2fa02872aff185e' }
+function Get-STSha256([byte[]]$Bytes) { $h = [Security.Cryptography.SHA256]::Create(); try { return ([BitConverter]::ToString($h.ComputeHash($Bytes)) -replace '-', '').ToLower() } finally { $h.Dispose() } }
+# Gives back the path of the driver's Setup.exe, ready to start. It lands under Program Files, where only administrators can write,
+# so no other program can swap a file between the check and the start.
+function Get-STRateTool {
+    if (-not $ST.Hw.IsAdmin) { throw 'Open Shadow Tweaks as administrator first.' }
+    $dir = Join-Path $env:ProgramFiles 'Shadow Tweaks\hidusbf'; $exe = Join-Path $dir 'DRIVER\Setup.exe'
+    if (-not ((Test-Path -LiteralPath $exe) -and (Get-STSha256 ([IO.File]::ReadAllBytes($exe))) -eq $Global:STRateTool.Setup)) {
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+        $web = New-Object Net.WebClient
+        try { $b = $web.DownloadData([string]$Global:STRateTool.Url) } catch { throw "The download did not work: $(Get-STWhy $_)" } finally { $web.Dispose() }
+        if ((Get-STSha256 $b) -ne $Global:STRateTool.Zip) { throw 'The package on its page is not the one Shadow Tweaks knows. Its author may have published a new one. Nothing was unpacked or started. Use "Open the hidusbf page" and follow the steps on the card.' }
+        Add-Type -AssemblyName System.IO.Compression
+        $zip = New-Object IO.Compression.ZipArchive((New-Object IO.MemoryStream(, $b)))
+        try {
+            foreach ($entry in $zip.Entries) {
+                if (-not $entry.Name) { continue }
+                $to = Join-Path $dir $entry.FullName.Replace('/', '\'); [void][IO.Directory]::CreateDirectory((Split-Path $to))
+                $in = $entry.Open(); $out = [IO.File]::Create($to)
+                try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    }
+    # What nopatch.cmd of the package does: this version changes nothing in Windows' own USB drivers and loads with Memory integrity on.
+    foreach ($a in 'NTX86', 'AMD64', 'NTX86_AS', 'AMD64_AS') { Copy-Item -LiteralPath "$dir\DRIVER\$a\NoPatch\hidusbf.sys" -Destination "$dir\DRIVER\$a\hidusbf.sys" -Force }
+    return $exe
 }
 function Get-STQueueNow {
     $m = Get-STReg 'HKLM:\SYSTEM\CurrentControlSet\Services\mouclass\Parameters' 'MouseDataQueueSize'
@@ -13143,6 +13256,37 @@ public static class Looks {
         return Done(z, w, h, false);
     }
 
+    // ----- Small pictures that are laid side by side and slide: dust between the stars, snow, and what floats in the sea.
+    // Soft round dots, most of them small. A dot that crosses an edge goes on at the other side, so no seam shows.
+    public static BitmapSource Specks(int n, int count, int seed, double small, double big, double light, int kind) {
+        float[] f = new float[n * n * 4]; Random k = new Random(seed);
+        for (int i = 0; i < count; i++) {
+            double x = k.NextDouble() * n, y = k.NextDouble() * n, q = k.NextDouble(), r = small + (big - small) * q * q * q, a = light * (0.35 + 0.65 * k.NextDouble()); int c = k.Next(3), reach = (int)(r * 2.5) + 1;
+            // 0 stars: white, pink and blue. 1 snow: white. 2 sea: pale blue.
+            double cr = kind == 1 ? 1 : kind == 2 ? 0.74 : c == 2 ? 0.80 : 1, cg = kind == 1 ? 1 : kind == 2 ? 0.82 : c == 1 ? 0.78 : 0.88;
+            for (int dy = -reach; dy <= reach; dy++) for (int dx = -reach; dx <= reach; dx++) {
+                double px = (int)x + dx + 0.5 - x, py = (int)y + dy + 0.5 - y, far = (px * px + py * py) / (r * r); if (far > 6) continue;
+                double v = a * Math.Exp(-far * 1.4); int o = ((((int)y + dy) % n + n) % n * n + (((int)x + dx) % n + n) % n) * 4;
+                f[o] += (float)(v * cr); f[o + 1] += (float)(v * cg); f[o + 2] += (float)v; f[o + 3] += (float)v;
+            }
+        }
+        byte[] z = new byte[n * n * 4]; for (int o = 0; o < z.Length; o += 4) { double a = Math.Min(1, f[o + 3]); Put(z, o, Math.Min(a, f[o]), Math.Min(a, f[o + 1]), Math.Min(a, f[o + 2]), a); }
+        return Done(z, n, n, true);
+    }
+    // 0 and 1 dust, 2 to 4 snow from far to near, 5 and 6 sea.
+    public static BitmapSource[] Tiles() {
+        return new BitmapSource[] { Specks(512, 230, 31, 0.45, 1.5, 0.85, 0), Specks(512, 120, 32, 0.5, 2.2, 0.9, 0), Specks(256, 100, 33, 0.6, 1.2, 0.7, 1), Specks(512, 150, 34, 0.9, 1.9, 0.8, 1), Specks(512, 44, 35, 1.6, 3.4, 0.85, 1), Specks(512, 200, 36, 0.5, 1.3, 0.5, 2), Specks(512, 70, 37, 0.9, 2.6, 0.55, 2) };
+    }
+    // ----- Astronaut: a small moon with dark plains, lit from the same side as the planet
+    public static BitmapSource Moon(int n) {
+        byte[] z = new byte[n * n * 4]; const double Rad = 0.92, lx = -0.62, ly = 0.50, lz = 0.605;
+        for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
+            double u = (x + 0.5) / n * 2 - 1, v = 1 - (y + 0.5) / n * 2, r = Math.Sqrt(u * u + v * v) / Rad; if (r >= 1.03) continue;
+            double pz = Math.Sqrt(Math.Max(0, 1 - r * r)), day = Step(-0.08, 0.9, (u / Rad) * lx + (v / Rad) * ly + pz * lz), land = Hills(u * 3.1 + 5, v * 3.1 + 9, 5), plain = Step(0.52, 0.64, Hills(u * 1.9 + 30, v * 1.9 + 12, 3)), t = (0.62 + 0.5 * land) * (1 - 0.38 * plain), a = Step(1.03, 0.97, r);
+            Put(z, (y * n + x) * 4, (0.66 * t * day + 0.02) * a, (0.56 * t * day + 0.012) * a, (0.84 * t * day + 0.05) * a, a);
+        }
+        return Done(z, n, n, true);
+    }
     // ----- Astronaut: a planet with rings
     public static BitmapSource Planet(int n) {
         byte[] z = new byte[n * n * 4]; const double Rad = 0.50, flat = 0.27; double ca = Math.Cos(-0.36), sa = Math.Sin(-0.36), lx = -0.62, ly = 0.50, lz = 0.605;
@@ -13342,6 +13486,23 @@ public class Sea {
     static Brush Bell() { RadialGradientBrush b = new RadialGradientBrush(); b.Center = new Point(0.5, 0.85); b.GradientOrigin = new Point(0.5, 1); b.RadiusX = 0.62; b.RadiusY = 0.95; b.GradientStops.Add(new GradientStop(Fx.C("#50FFD0FF"), 0)); b.GradientStops.Add(new GradientStop(Fx.C("#5AC060FF"), 0.45)); b.GradientStops.Add(new GradientStop(Fx.C("#8CB05CFF"), 0.8)); b.GradientStops.Add(new GradientStop(Fx.C("#C8F0B4FF"), 1)); b.Freeze(); return b; }
     public static void Bubble(DrawingContext d, double x, double y, double r) { d.DrawEllipse(ball, ring, new Point(x, y), r, r); if (r > 2) d.DrawEllipse(dot, null, new Point(x - r * 0.35, y - r * 0.38), r * 0.2, r * 0.2); }
 
+    // A whale far away, seen from the side: one shape that is drawn once and then only moved. It looks to the right, and 0,0 is its middle.
+    public static readonly Geometry Whale = MakeWhale(); public static readonly Brush WhaleFill = WhaleBrush();
+    static Brush WhaleBrush() { LinearGradientBrush b = new LinearGradientBrush(Fx.C("#7A3A2C9C"), Fx.C("#9A0A0624"), 90); b.Freeze(); return b; }
+    static Geometry MakeWhale() {
+        StreamGeometry g = new StreamGeometry(); g.FillRule = FillRule.Nonzero;
+        using (StreamGeometryContext c = g.Open()) {
+            c.BeginFigure(new Point(150, 6), true, true);
+            c.BezierTo(new Point(126, -30), new Point(44, -42), new Point(-22, -35), false, true); c.LineTo(new Point(-48, -33), false, true); c.QuadraticBezierTo(new Point(-60, -47), new Point(-70, -44), false, true); c.QuadraticBezierTo(new Point(-66, -36), new Point(-72, -30), false, true);
+            c.BezierTo(new Point(-108, -22), new Point(-134, -11), new Point(-152, -7), false, true);
+            // the fluke
+            c.QuadraticBezierTo(new Point(-172, -28), new Point(-196, -34), false, true); c.QuadraticBezierTo(new Point(-180, -10), new Point(-176, 0), false, true); c.QuadraticBezierTo(new Point(-180, 12), new Point(-196, 30), false, true); c.QuadraticBezierTo(new Point(-170, 24), new Point(-152, 6), false, true);
+            c.BezierTo(new Point(-112, 15), new Point(-44, 40), new Point(28, 42), false, true); c.BezierTo(new Point(92, 44), new Point(142, 32), new Point(150, 6), false, true);
+            // the long fin of a humpback
+            c.BeginFigure(new Point(66, 32), true, true); c.QuadraticBezierTo(new Point(44, 70), new Point(2, 90), false, true); c.QuadraticBezierTo(new Point(30, 54), new Point(32, 38), false, true);
+        }
+        g.Freeze(); return g;
+    }
     readonly double[] ux = new double[26], uy = new double[26], us = new double[26], fx = new double[34], fy = new double[34], fs = new double[34];
     public Sea() { Random r = new Random(4); for (int i = 0; i < ux.Length; i++) { ux[i] = r.NextDouble(); uy[i] = r.NextDouble(); us[i] = 1.5 + r.NextDouble() * r.NextDouble() * 6; } for (int i = 0; i < fx.Length; i++) { fx[i] = (r.NextDouble() + r.NextDouble() - 1) * 170; fy[i] = (r.NextDouble() + r.NextDouble() - 1) * 62; fs[i] = 5 + r.NextDouble() * 5; } }
     public void Draw(Layer[] l, double t, double dt, double w, double h) {
@@ -13418,13 +13579,18 @@ public static class Cosmos {
     // 0 is the picture behind everything, the others are what moves in front of it.
     public static BitmapSource Pic(int look, int i) { return pics[look] == null ? null : pics[look][i]; }
     static readonly float[] cell = new float[65536];
+    // The small pictures that slide over a theme (see Looks.Tiles). Made once, together with the first theme.
+    static BitmapSource[] tiles; static readonly object gate = new object();
+    public static BitmapSource Tile(int i) { return tiles == null ? null : tiles[i]; }
     // Tells everybody on the window's thread when the pictures of this theme are there.
     public static void Choose(int look, System.Windows.Threading.Dispatcher ui) {
         Look = look; if (pics[look] != null) { if (Changed != null) Changed(); return; } if (busy[look]) return; busy[look] = true;
         System.Threading.Thread th = new System.Threading.Thread(delegate() {
             try {
+                // Only a PC that shows the moving extras needs the tiles: a weak one saves the memory and the work.
+                if (Scene.MaxFps >= 60) lock (gate) if (tiles == null) tiles = Looks.Tiles();
                 // The astronaut takes longest: sky and planet are there first, and the astronaut fades in.
-                BitmapSource[] p; if (look == 2) { p = new BitmapSource[] { MakeClouds(960, 600), Looks.Planet(840), null }; Show(look, p, ui); p = new BitmapSource[] { p[0], p[1], Looks.Astronaut(400, 522) }; } else p = Draw(look); Show(look, p, ui);
+                BitmapSource[] p; if (look == 2) { p = new BitmapSource[] { MakeClouds(960, 600), Looks.Planet(840), null, Looks.Moon(64) }; Show(look, p, ui); p = new BitmapSource[] { p[0], p[1], Looks.Astronaut(400, 522), p[3] }; } else p = Draw(look); Show(look, p, ui);
             } catch { busy[look] = false; }
         }); th.IsBackground = true; th.Priority = System.Threading.ThreadPriority.BelowNormal; th.Start();
     }
@@ -13516,11 +13682,17 @@ public class SpaceScene : Scene {
     // As many pictures a second as the screen shows (120 and more on fast ones). Without a real graphics card 30.
     public static double SkyGap = RenderCapability.Tier >> 16 < 2 ? 0.030 : 0;
     int look; readonly Layer sky = new Layer(), disc = new Layer(), shade = new Layer(); readonly Layer[] more = { new Layer(), new Layer(), new Layer() }; readonly MatrixTransform free = new MatrixTransform(); readonly MatrixTransform[] way = { new MatrixTransform(), new MatrixTransform(), new MatrixTransform() }; readonly TransformGroup turn = new TransformGroup(); readonly Sea sea = new Sea(); readonly Signs signs = new Signs(); readonly Layer[] glow = new Layer[4]; readonly Shot[] shots = { new Shot(), new Shot(), new Shot(), new Shot() }; readonly RotateTransform spin = new RotateTransform(); readonly TranslateTransform spot = new TranslateTransform();
+    // On a PC with a real graphics card there is more to see: finished pictures that the card slides, turns and fades, which costs the window almost nothing.
+    bool rich; double mx, my; readonly Layer under = new Layer(), extra = new Layer(), orb = new Layer(); readonly Layer[] dust = { new Layer(), new Layer(), new Layer() }, aura = { new Layer(), new Layer() }, moon = { new Layer(), new Layer() };
+    readonly ImageBrush[] tile = new ImageBrush[3]; readonly TranslateTransform[] slide = { new TranslateTransform(), new TranslateTransform(), new TranslateTransform() }; readonly MatrixTransform loose = new MatrixTransform(), lead = new MatrixTransform(), roll = new MatrixTransform(), ride = new MatrixTransform();
     readonly double[] on = { 0, 0.3, 0.55, 0.8 }; readonly int[] which = { 0, 1, 2, 3 }; double w, h, wait, next = 1; readonly Random luck = new Random();
     readonly double[] bx = new double[42], by = new double[42], bs = new double[42]; readonly int[] bc = new int[42];
     static readonly string[] Tint = { "#FFFFFF", "#D9CCFF", "#F7C9FF", "#BBA8FF", "#FF9DF0" };
     public SpaceScene() {
-        IsHitTestVisible = false; Children.Add(sky); for (int i = 0; i < more.Length; i++) { more[i].RenderTransform = way[i]; Children.Add(more[i]); } Children.Add(disc); Children.Add(shade); foreach (Shot s in shots) Children.Add(s); for (int i = 0; i < glow.Length; i++) { glow[i] = new Layer(); Children.Add(glow[i]); }
+        IsHitTestVisible = false; under.RenderTransform = loose; extra.RenderTransform = lead; orb.RenderTransform = roll; moon[0].RenderTransform = moon[1].RenderTransform = ride;
+        Children.Add(under); Children.Add(sky); Children.Add(extra); for (int i = 0; i < more.Length; i++) { more[i].RenderTransform = way[i]; Children.Add(more[i]); } Children.Add(moon[0]); Children.Add(orb); Children.Add(moon[1]); Children.Add(disc); foreach (Layer l in aura) Children.Add(l);
+        for (int i = 0; i < dust.Length; i++) { tile[i] = new ImageBrush(); tile[i].TileMode = TileMode.Tile; tile[i].ViewportUnits = BrushMappingMode.Absolute; tile[i].Transform = slide[i]; Children.Add(dust[i]); }
+        Children.Add(shade); foreach (Shot s in shots) Children.Add(s); for (int i = 0; i < glow.Length; i++) { glow[i] = new Layer(); Children.Add(glow[i]); }
         turn.Children.Add(spin); turn.Children.Add(new ScaleTransform(1, 0.52)); turn.Children.Add(new RotateTransform(-20)); turn.Children.Add(spot); disc.Opacity = 0; RenderOptions.SetBitmapScalingMode(disc, BitmapScalingMode.Linear);
         Random r = new Random(21); for (int i = 0; i < bx.Length; i++) { bx[i] = r.NextDouble(); by[i] = r.NextDouble(); bs[i] = 0.7 + r.NextDouble() * r.NextDouble() * 1.7; bc[i] = r.Next(Tint.Length); }
         look = Cosmos.Look; Cosmos.Changed += delegate {
@@ -13541,7 +13713,9 @@ public class SpaceScene : Scene {
     }
     void Sky() {
         PresentationSource ps = PresentationSource.FromVisual(this); sky.CacheMode = new BitmapCache(ps == null || ps.CompositionTarget == null ? 1 : ps.CompositionTarget.TransformToDevice.M11);
-        double R = Fx.Clamp(w * 0.36, 340, 640), gx = w - 290, gy = 222; spot.X = gx; spot.Y = gy; disc.RenderTransform = look == 0 ? (Transform)turn : free; BitmapSource back = Cosmos.Pic(look, 0); foreach (Layer l in more) { l.Open().Close(); l.Opacity = 1; } for (int i = 0; i < way.Length; i++) way[i].Matrix = Matrix.Identity;
+        double R = Fx.Clamp(w * 0.36, 340, 640), gx = w - 290, gy = 222; spot.X = gx; spot.Y = gy; disc.RenderTransform = look == 0 ? (Transform)turn : free; BitmapSource back = Cosmos.Pic(look, 0); rich = MaxFps >= 60; bool own = rich && look < 3; foreach (Layer l in more) { l.Open().Close(); l.Opacity = 1; } for (int i = 0; i < way.Length; i++) way[i].Matrix = Matrix.Identity;
+        foreach (Layer l in new Layer[] { under, extra, orb, moon[0], moon[1], aura[0], aura[1], dust[0], dust[1], dust[2] }) { l.Open().Close(); l.Opacity = 1; }
+        loose.Matrix = lead.Matrix = roll.Matrix = ride.Matrix = Matrix.Identity; aura[0].RenderTransform = aura[1].RenderTransform = look == 1 ? loose : null; if (rich) Extras(back, R, gx, gy);
         using (DrawingContext d = disc.Open()) if (back != null) {
             if (look == 0) d.DrawImage(Cosmos.Pic(0, 1), new Rect(-R, -R, R * 2, R * 2)); if (look == 2 && Cosmos.Pic(2, 2) != null) d.DrawImage(Cosmos.Pic(2, 2), new Rect(-130, -169.65, 260, 339.3)); if (look == 4) d.DrawImage(Cosmos.Pic(4, 1), new Rect(-550, -378, 1100, 420));
         }
@@ -13554,14 +13728,57 @@ public class SpaceScene : Scene {
         using (DrawingContext d = shade.Open()) d.DrawRectangle(dim, null, new Rect(0, 0, w, 205));
         using (DrawingContext d = sky.Open()) {
             // The ground of the ocean and of the mountains stands on the lower edge of the window.
-            double bw = Math.Max(w, h * 1.6), bh = Math.Max(h, w / 1.6); d.DrawRectangle(Fx.B("#07030F"), null, new Rect(0, 0, w, h)); if (back != null) d.DrawImage(back, new Rect(look > 2 ? w - bw : 0, look == 4 ? h - bh : 0, bw, bh));
+            double bw = Math.Max(w, h * 1.6), bh = Math.Max(h, w / 1.6); if (!own) { d.DrawRectangle(Fx.B("#07030F"), null, new Rect(0, 0, w, h)); if (back != null) d.DrawImage(back, new Rect(look > 2 ? w - bw : 0, look == 4 ? h - bh : 0, bw, bh)); }
             if (look == 3) return;
             if (look == 0) d.DrawEllipse(Glow("#60A02CF0", "#285B1FC8", "#00240A60", 0.45), null, new Point(gx, gy), R * 1.3, R * 0.95);
             if (look == 4) { d.PushClip(new RectangleGeometry(new Rect(0, 0, w, h - bh * 0.45))); }
             // Small stars. One drawing per colour and brightness: a drawing per star takes seconds on a weak PC.
             Stars(d, 11, (int)Fx.Clamp(w * h / (look == 1 ? 1000 : 1900), 300, 2200), 0.85, 1);
             for (int i = 0; i < bx.Length; i++) Star(d, i, 0.55, 3);
-            if (look == 2 && back != null) d.DrawImage(Cosmos.Pic(2, 1), new Rect(w - 430, -120, 620, 620)); if (look == 4) d.Pop();
+            if (look == 2 && back != null && !rich) d.DrawImage(Cosmos.Pic(2, 1), new Rect(w - 430, -120, 620, 620)); if (look == 4) d.Pop();
+        }
+    }
+    // Drawn once per window size. Drift only moves it.
+    void Extras(BitmapSource back, double R, double gx, double gy) {
+        double bw = Math.Max(w, h * 1.6), bh = Math.Max(h, w / 1.6);
+        if (look < 3) using (DrawingContext d = under.Open()) { d.DrawRectangle(Fx.B("#07030F"), null, new Rect(-w, -h, w * 3, h * 3)); if (back != null) d.DrawImage(back, new Rect(0, 0, bw, bh)); }
+        // Which small pictures slide over this theme, how big one is, and how bright.
+        int[] pick = look == 4 ? new int[] { 2, 3, 4 } : look == 3 ? new int[] { 5, 6 } : look == 1 ? new int[0] : new int[] { 0, 1 }; double[] size = look == 4 ? new double[] { 256, 420, 512 } : new double[] { 512, 640 }, show = look == 4 ? new double[] { 0.55, 0.7, 0.8 } : look == 3 ? new double[] { 0.6, 0.6 } : new double[] { 0.6, 0.45 };
+        for (int i = 0; i < pick.Length; i++) { BitmapSource t = Cosmos.Tile(pick[i]); if (t == null) continue; tile[i].ImageSource = t; tile[i].Viewport = new Rect(0, 0, size[i], size[i]); dust[i].Opacity = show[i]; using (DrawingContext d = dust[i].Open()) d.DrawRectangle(tile[i], null, new Rect(0, 0, w, h)); }
+        // Galaxy: the heart glows brighter and darker.
+        if (look == 0) using (DrawingContext d = aura[0].Open()) { d.PushTransform(new RotateTransform(-20, gx, gy)); d.DrawEllipse(Glow("#66FFE0FF", "#2CD060FF", "#009030F0", 0.3), null, new Point(gx, gy), R * 0.42, R * 0.25); d.Pop(); }
+        // Stars: two clouds of gas on the band, each at its own pace.
+        if (look == 1) { using (DrawingContext d = aura[0].Open()) d.DrawEllipse(Glow("#40F27BFF", "#1CB050F0", "#007030E0", 0.4), null, new Point(0.42 * bh, 0.75 * bh), 0.30 * bh, 0.22 * bh); using (DrawingContext d = aura[1].Open()) d.DrawEllipse(Glow("#3C8C8CFF", "#1A6058F0", "#004040E0", 0.4), null, new Point(1.18 * bh, 0.31 * bh), 0.34 * bh, 0.24 * bh); }
+        if (look == 2 && back != null) { using (DrawingContext d = orb.Open()) d.DrawImage(Cosmos.Pic(2, 1), new Rect(-310, -310, 620, 620)); foreach (Layer l in moon) using (DrawingContext d = l.Open()) d.DrawImage(Cosmos.Pic(2, 3), new Rect(-17, -17, 34, 34)); }
+        if (look == 3) using (DrawingContext d = extra.Open()) d.DrawGeometry(Sea.WhaleFill, null, Sea.Whale);
+        // Aurora: a third curtain on the left, the other way round.
+        if (look == 4 && back != null) using (DrawingContext d = extra.Open()) d.DrawImage(Cosmos.Pic(4, 2), new Rect(-550, -378, 1100, 420));
+    }
+    Matrix About(double zoom, double angle, double dx, double dy) { Matrix m = Matrix.Identity; m.Translate(-w / 2, -h / 2); m.Scale(zoom, zoom); m.Rotate(angle); m.Translate(w / 2 + dx, h / 2 + dy); return m; }
+    void Slide(int i, double x, double y) { double n = tile[i].Viewport.Width; if (n > 0) { slide[i].X = x % n; slide[i].Y = y % n; } }
+    // Moves what Extras drew. Near things follow the pointer further than far ones, which gives the picture depth.
+    void Drift(double dt) {
+        double k = Math.Min(1, dt * 2.5); mx += (StarTrail.PX - mx) * k; my += (StarTrail.PY - my) * k;
+        // The picture behind is a little bigger than the window, so no edge shows while it wanders.
+        if (look < 3) loose.Matrix = About(1.12, (look == 1 ? 1.2 : 0.8) * Math.Sin(T * 0.05), 26 * Math.Sin(T * 0.16) - mx * 8, 12 * Math.Sin(T * 0.11 + 1) - my * 5);
+        if (look == 0) aura[0].Opacity = 0.5 + 0.4 * Math.Sin(T * 0.9);
+        if (look == 1) { aura[0].Opacity = 0.5 + 0.45 * Math.Sin(T * 0.31); aura[1].Opacity = 0.5 + 0.45 * Math.Sin(T * 0.23 + 2); }
+        if (look == 0 || look == 2) { Slide(0, -T * 9 - mx * 18, T * 3 - my * 12); Slide(1, -T * 4 - mx * 30, T * 1.5 - my * 20); }
+        if (look == 2) {
+            roll.Matrix = At(1, 1, 2.2 * Math.Sin(T * 0.10), 0, w - 120 + 5 * Math.Sin(T * 0.07) - mx * 10, 190 + 4 * Math.Sin(T * 0.09) - my * 7);
+            // The moon goes round in the plane of the rings: half of the way in front of the planet, half behind it.
+            double a = T * 0.12 + 2.4, p = 400 * Math.Cos(a), q = 108 * Math.Sin(a), s = 1 - 0.16 * Math.Sin(a); ride.Matrix = At(s, s, 0, 0, roll.Matrix.OffsetX + p * 0.936 + q * 0.352, roll.Matrix.OffsetY + p * 0.352 - q * 0.936); moon[0].Opacity = q > 0 ? 1 : 0; moon[1].Opacity = q > 0 ? 0 : 1;
+        }
+        if (look == 3) {
+            Slide(0, 8 * Math.Sin(T * 0.2) - mx * 14, -T * 5 - my * 8); Slide(1, -T * 2 - mx * 24, -T * 9 - my * 14);
+            // The whale crosses in 95 seconds, far behind everything and high up where the pages leave room, and comes back the other way. Its body bends a little with each beat of the fluke.
+            double all = 95, p = (T + 60) / all, go = p - Math.Floor(p), dir = ((long)Math.Floor(p) & 1) == 0 ? 1 : -1, size = Math.Max(0.9, w / 1150), far = w + 520 * size, x = -260 * size + go * far, y = 150 + 26 * Math.Sin(go * 9), lean = Math.Atan(26 * 9 * Math.Cos(go * 9) / far) * 57.3;
+            if (dir < 0) x = w - x; Matrix m = Matrix.Identity; m.Skew(0, 3.5 * Math.Sin(T * 1.2)); m.Scale(dir * size, size); m.Rotate(dir * lean); m.Translate(x - mx * 6, y); lead.Matrix = m;
+        }
+        if (look == 4) {
+            // Snow at three distances: the near flakes are bigger, fall faster and swing further.
+            Slide(0, T * 6 + 8 * Math.Sin(T * 0.5) - mx * 6, T * 22); Slide(1, T * 11 + 12 * Math.Sin(T * 0.41 + 1) - mx * 12, T * 38); Slide(2, T * 18 + 18 * Math.Sin(T * 0.33 + 2) - mx * 22, T * 62);
+            double size = Math.Max(w / 900, 1), tall = Math.Max(h * 0.44 / 400, 0.8); lead.Matrix = At(-size * 0.85, tall * 0.8, 0, 4 * Math.Sin(T * 0.12 + 2), w * 0.22 - 40 * Math.Sin(T * 0.05 + 2), h * 0.38); extra.Opacity = 0.4 + 0.3 * Math.Sin(T * 0.23 + 4);
         }
     }
     void Stars(DrawingContext d, int seed, int n, double big, int copies) {
@@ -13577,7 +13794,7 @@ public class SpaceScene : Scene {
     // What moves in the other themes.
     void Play(double dt) {
         if (look == 1) { way[0].Matrix = At(1, 1, 0, 0, -(T * 9 % w), 0); way[1].Matrix = At(1, 1, 0, 0, -(T * 4 % w), 0); using (DrawingContext d = more[2].Open()) signs.Draw(d, T, w, h); }
-        if (look == 2) free.Matrix = At(1, 1, -4 + 7 * Math.Sin(T * 0.31), 0, w - 432 + 16 * Math.Sin(T * 0.19 + 1), 212 + 13 * Math.Sin(T * 0.43));
+        if (look == 2) { double k = rich ? 1.6 : 1, far = rich ? 1 + 0.04 * Math.Sin(T * 0.23) : 1; free.Matrix = At(far, far, -4 + 7 * k * Math.Sin(T * 0.31), 0, w - 432 + 16 * k * Math.Sin(T * 0.19 + 1) - mx * 22, 212 + 13 * k * Math.Sin(T * 0.43) - my * 14); }
         if (look == 3) sea.Draw(more, T, dt, w, h);
         if (look == 4) {
             // One curtain high in the sky, where the pages leave it free, and one lower behind the mountains.
@@ -13591,12 +13808,12 @@ public class SpaceScene : Scene {
     protected override void Tick(double dt) {
         if (w != ActualWidth || h != ActualHeight) { w = ActualWidth; h = ActualHeight; Sky(); wait = 1; }
         // The ends of the arms trail behind. One turn takes 50 seconds.
-        if (look == 0) spin.Angle = -7.2 * T % 360; if (Cosmos.Pic(look, look == 2 ? 2 : 0) != null && disc.Opacity < (look == 4 ? 0.44 : 1)) disc.Opacity = dt > 0 ? Math.Min(1, disc.Opacity + dt) : 1; if (look != 0) Play(dt);
+        if (look == 0) spin.Angle = -7.2 * T % 360; if (Cosmos.Pic(look, look == 2 ? 2 : 0) != null && disc.Opacity < (look == 4 ? 0.44 : 1)) disc.Opacity = dt > 0 ? Math.Min(1, disc.Opacity + dt) : 1; if (rich) Drift(dt); if (look != 0) Play(dt);
         foreach (Shot s in shots) s.Move(dt); if (look == 3) return;   // no stars under water
         // Twenty steps a second are enough for twinkling.
         wait += dt; if (dt > 0 && wait < 0.05) return; double step = wait; wait = 0;
         // Weak PCs get fewer shooting stars.
-        if (dt > 0 && (next -= step) < 0) { next = (MaxFps < 60 ? 3 : look == 1 ? 0.15 : look == 0 ? 0.3 : 4) + luck.NextDouble() * (look == 1 ? 1.2 : look == 0 ? 2 : 5); foreach (Shot s in shots) if (s.Free) { s.Go(luck, w, h); break; } }
+        if (dt > 0 && (next -= step) < 0) { next = (MaxFps < 60 ? 3 : look == 1 ? 0.15 : look == 0 ? 0.3 : 2.2) + luck.NextDouble() * (look == 1 ? 1.2 : look == 0 ? 2 : 3.5); foreach (Shot s in shots) if (s.Free) { s.Go(luck, w, h); break; } }
         for (int i = 0; i < glow.Length && dt > 0; i++) {
             on[i] += Math.Min(step, 0.1) * 0.7; if (on[i] > 1) { on[i] = 0; which[i] = luck.Next(10) * 4 + i; if (look == 4 && by[which[i]] > 0.5) which[i] = i; }
             using (DrawingContext d = glow[i].Open()) Star(d, which[i], Math.Sin(Math.PI * on[i]), 3 + 3 * Math.Sin(Math.PI * on[i]));
@@ -13662,11 +13879,13 @@ public class StarTrail : Scene {
         string[] c = { "#FFFFFF", "#FFB3F2", "#F25CFF", "#A855F7", "#6D4BFF", "#3E5BFF" }; Brush[] r = new Brush[Steps];
         for (int i = 0; i < Steps; i++) { double t = i / (Steps - 1.0), u = t * (c.Length - 1); int k = Math.Min((int)u, c.Length - 2); Color m = Fx.Mix(Fx.C(c[k]), Fx.C(c[k + 1]), u - k); m.A = (byte)(light * (1 - t) * (1 - 0.4 * t)); SolidColorBrush b = new SolidColorBrush(m); b.Freeze(); r[i] = b; } return r;
     }
+    public static double PX, PY;   // where the pointer is in the window, from -1 at the left and top to 1
     public StarTrail() { IsHitTestVisible = false; Children.Add(layer); }
     protected override double Gap { get { return SpaceScene.SkyGap; } }
     // Where the pointer is now, in this window.
     public void To(Point p) {
         if (p.X < 0 || p.Y < 0 || p.X > ActualWidth || p.Y > ActualHeight) return;
+        PX = p.X / ActualWidth * 2 - 1; PY = p.Y / ActualHeight * 2 - 1;
         double far = 0; if (pt.Count > 0) { Vector v = p - pt[pt.Count - 1]; far = v.Length; if (far < 1.5) return; if (far > 600) { pt.Clear(); at.Clear(); } }
         pt.Add(p); at.Add(0);
         for (double n = far / 22; n > 0 && dust.Count < 80; n--) if (luck.NextDouble() < n) dust.Add(luck, p.X, p.Y, 48);
@@ -15598,6 +15817,229 @@ function Stop-STPoll {
 }
 
 # ---------------------------------------------------------------------------
+#  Input: keyboard polling test, and the driver tool that changes a polling rate
+# ---------------------------------------------------------------------------
+function Get-STKeyRateWhy([int]$Hz) {
+    if ($Hz -gt 1000) { return "Only a keyboard built for it reads its keys this fast (sold as 2K, 4K or 8K): set $Hz Hz in the keyboard's own app. The driver can force more than 1000 Hz on other keyboards only with Memory integrity off, and their keys are still read no faster. Shadow Tweaks does not set that up." }
+    if ($Hz -eq 1000) { return 'The most a normal USB keyboard can answer, and what gaming keyboards use. Most of them are there already, so test first. In the tool choose 1000.' }
+    if ($Hz -eq 125) { return 'What Windows asks a plain keyboard for. In the tool choose 125 or Default to go back to it.' }
+    return "A step up for a keyboard that sits at 125 Hz. In the tool choose $Hz."
+}
+function New-STKeyRateCard {
+    $card = New-STCard 'Keyboard polling rate' 'How many times a second Windows asks your keyboard for its keys: at 125 Hz an answer every 8 ms, at 1000 Hz every 1 ms. Measure yours, then change it.' ([string][char]0xE765)
+    $g = New-Object System.Windows.Controls.Grid
+    $g.Margin = '0,12,0,0'
+    [void]$g.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition))
+    $c2 = New-Object System.Windows.Controls.ColumnDefinition; $c2.Width = 'Auto'; [void]$g.ColumnDefinitions.Add($c2)
+    $UI.KeyRead = New-STReadout 'KEYBOARD'
+    [void]$g.Children.Add($UI.KeyRead.Panel)
+    $UI.KeyBtn = New-STButton 'Start test' 'Primary' { try { Switch-STKeyTest } catch { Show-STError $_ } }
+    $UI.KeyBtn.VerticalAlignment = 'Center'; $UI.KeyBtn.MinWidth = 120
+    [System.Windows.Controls.Grid]::SetColumn($UI.KeyBtn, 1)
+    [void]$g.Children.Add($UI.KeyBtn)
+    [void]$card.Child.Children.Add($g)
+    [void]$card.Child.Children.Add((New-STText 'Press Start test, then press 3 or 4 letter keys at the same moment, again and again, for 8 seconds. Only the time between the reports is measured: which keys you pressed is not kept. While it runs, keys do nothing else in Shadow Tweaks.' 12 'Faint' -Wrap -Margin '0,10,0,0'))
+    [void]$card.Child.Children.Add((New-STText 'RATE I WANT' 10.5 'Faint' 'SemiBold' -Margin '0,12,0,4'))
+    $wp = New-STWrap
+    foreach ($hz in $Global:STHzSteps) {
+        $chip = New-Object System.Windows.Controls.RadioButton
+        $chip.Style = Get-STRes 'Chip'; $chip.GroupName = 'keyrate'; $chip.Content = "$hz Hz"; $chip.Margin = '0,0,6,6'; $chip.Tag = [int]$hz
+        if ($hz -eq 1000) { $chip.IsChecked = $true }
+        $chip.Add_Checked({ $UI.KeyRateText.Text = Get-STKeyRateWhy ([int]$this.Tag) })
+        [void]$wp.Children.Add($chip)
+    }
+    [void]$card.Child.Children.Add($wp)
+    $UI.KeyRateText = New-STText (Get-STKeyRateWhy 1000) 12.5 'Text' -Wrap -Margin '0,6,0,0'
+    [void]$card.Child.Children.Add($UI.KeyRateText)
+    $b = New-STButton 'Get the rate tool and open it' 'Primary' { try { Start-STRateTool } catch { Show-STError $_ } } $null ([string][char]0xE896) '0,12,0,0'
+    $b.HorizontalAlignment = 'Left'
+    [void]$card.Child.Children.Add($b)
+    [void]$card.Child.Children.Add((New-STText 'Windows itself has no setting for this. A keyboard with its own app (G HUB, Synapse, iCUE, Wootility and so on) is set there. For the others, the free driver hidusbf does it. A cheap office keyboard is often Low Speed USB and stays at 125 Hz with the safe version of that driver.' 11.5 'Faint' -Wrap -Margin '0,10,0,0'))
+    return $card
+}
+function Switch-STKeyTest {
+    if ($UI.KeyRaw) { Stop-STKeyTest; return }
+    $r = [ShadowRawRate]::KeyTest()
+    if (-not $r.Running) { $r.Dispose(); Show-STMessage 'Keyboard polling test' 'Windows did not allow the raw input test to start.'; return }
+    $UI.KeyRaw = $r; $UI.KeyEnd = (Get-Date).AddSeconds(8)
+    # While it runs, the keys you hammer must not press buttons in the app.
+    $UI.KeyEat = [System.Windows.Input.KeyEventHandler] { param($from, $ev) $ev.Handled = $true }
+    $UI.Win.Add_PreviewKeyDown($UI.KeyEat); $UI.Win.Add_PreviewKeyUp($UI.KeyEat)
+    $UI.KeyTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $UI.KeyTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+    $UI.KeyTimer.Add_Tick({ try { Update-STKeyTest } catch { Stop-STKeyTest } })
+    $UI.KeyTimer.Start()
+    $UI.KeyBtn.Content = 'Stop test'
+    $UI.KeyRead.Big.Text = '-'; $UI.KeyRead.Small.Text = 'press letter keys together...'
+}
+function Update-STKeyTest {
+    $r = $UI.KeyRaw; if (-not $r) { return }
+    $left = [int][Math]::Ceiling(($UI.KeyEnd - (Get-Date)).TotalSeconds)
+    if ($left -le 0) { Stop-STKeyTest; return }
+    $hz = $r.KeyHz()
+    if ($hz) { $UI.KeyRead.Big.Text = "$hz Hz" }
+    $UI.KeyRead.Small.Text = "$($r.KeyReports) key reports  |  $left s left"
+}
+function Stop-STKeyTest {
+    if ($UI.KeyTimer) { $UI.KeyTimer.Stop(); $UI.KeyTimer = $null }
+    if ($UI.KeyEat) { $UI.Win.Remove_PreviewKeyDown($UI.KeyEat); $UI.Win.Remove_PreviewKeyUp($UI.KeyEat); $UI.KeyEat = $null }
+    $r = $UI.KeyRaw; $UI.KeyRaw = $null
+    if ($UI.KeyBtn) { $UI.KeyBtn.Content = 'Start test' }
+    if (-not $r) { return }
+    try { $r.Dispose() } catch { }
+    $hz = $r.KeyHz(); $n = [long]$r.KeyReports
+    $big = '-'; if ($hz) { $big = "$hz Hz" }
+    if ($n -lt 6) { $small = 'No key presses seen. Press Start test, then press letter keys.' }
+    elseif (-not $hz) { $small = 'Too few presses close together to tell. Press 3 or 4 letter keys at the same moment, again and again.' }
+    elseif ($hz -lt 1000) { $small = "from $n key reports: they come $([int](1000 / $hz)) ms apart, or a multiple of that." }
+    else { $small = "or more, from $n key reports. A program cannot time a keyboard finer than this." }
+    $UI.KeyRead.Big.Text = $big; $UI.KeyRead.Small.Text = $small
+}
+# Fetches the driver package, then starts its own Setup. The clicks in that window stay with the person: it is their device.
+function Start-STRateTool {
+    if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Open Shadow Tweaks as administrator to use the polling rate driver.'; return }
+    Show-STModal -Title 'Get the polling rate tool?' -Text ("Windows has no setting for the polling rate. The free driver hidusbf by SweetLow can change it: it sits between Windows and one device and asks for the rate you pick there.`n`nShadow Tweaks downloads it (0.6 MB) from its own page on GitHub, checks that it is exactly the package it knows, switches it to the version that works with Memory integrity on, and opens its window. You pick the device and the rate in that window.`n`nIt is a driver from someone else. Some anti-cheats refuse to start a game while such a driver is loaded. Use it only for a device on a cable.") -Ok 'Get it and open it' -OnOk {
+        Invoke-STCall 'Get-STRateTool' @() 'Getting the polling rate tool...' {
+            param($r, $err)
+            if ($err) { Show-STMessage 'The tool was not opened' $err; return }
+            $exe = [string]$r.Result
+            try { Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) } catch { Show-STMessage 'The tool was not opened' (Get-STWhy $_); return }
+            Show-STMessage 'The rate tool is open' ("In its window:`n1. Press Install Service once. It is so fast that nothing seems to happen.`n2. Pick your device in the list. A keyboard or a controller only shows after you choose Keyboards or All for the list.`n3. Tick Filter On Device. The column Filter? must then say Yes.`n4. Choose the rate and press Restart. 1000 is the most for a normal device.`n5. Come back and measure again.`n`nTo undo: untick Filter On Device and press Restart. Do that BEFORE you ever uninstall the service, or the device stops working.")
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+#  Games: Fortnite aim. DPI finder and sensitivity
+# ---------------------------------------------------------------------------
+# Fortnite turns the view 0.005555 degrees for one step of the mouse at 1% sensitivity: the value sensitivity converters use,
+# and it fits measured turns (800 DPI at 5% is 41.2 cm for a full turn). The other games: degrees per step at sensitivity 1.
+$Global:STFnYaw = 0.005555
+$Global:STYaw = [ordered]@{ 'VALORANT' = 0.07; 'CS2 or Apex' = 0.022; 'Overwatch 2' = 0.0066 }
+# What a mouse can be set to. A measured value within 6% of one of these is that one: a hand is not more exact.
+$Global:STDpiSteps = @(400, 800, 1000, 1200, 1600, 2000, 2400, 3200, 4000, 4800, 6400, 8000, 12000, 16000)
+# The lengths for the DPI finder, in inches. A bank card is 85.6 mm long everywhere, a dollar bill 6.14 inches.
+$Global:STDpiRuns = @(@('Bank card, long side', 3.37), @('Dollar bill, long side', 6.14), @('Ruler: 4 inches', 4.0), @('Ruler: 10 cm', 3.937))
+function Get-STNum([string]$Text) { $n = 0.0; if ([double]::TryParse($Text.Trim().Replace(',', '.'), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }; return 0.0 }
+# DPI from one slide: the straight distance in steps, divided by the inches the mouse really moved.
+function Get-STDpi([double]$X, [double]$Y, [double]$Inches) { if ($Inches -le 0) { return 0 }; return [int][Math]::Round([Math]::Sqrt($X * $X + $Y * $Y) / $Inches) }
+function Get-STDpiStep([int]$Dpi) { foreach ($s in $Global:STDpiSteps) { if ([Math]::Abs($Dpi - $s) -le $s * 0.06) { return $s } }; return 0 }
+# eDPI as players write it (DPI times the percentage), and the mouse movement for a full turn.
+function Get-STSens([double]$Dpi, [double]$Pct) {
+    if ($Dpi -le 0 -or $Pct -le 0) { return $null }
+    $in = 360 / ($Global:STFnYaw * $Pct * $Dpi)
+    return @{ Edpi = [Math]::Round($Dpi * $Pct / 100, 1); Cm = [Math]::Round($in * 2.54, 1); In = [Math]::Round($in, 1) }
+}
+function Convert-STSens([string]$Game, [double]$Sens) { return [Math]::Round($Sens * $Global:STYaw[$Game] / $Global:STFnYaw, 1) }
+function Get-STAimDpi { $dpi = 0; [void][int]::TryParse(($UI.AimDpi.Text -replace '[^\d]', ''), [ref]$dpi); return $dpi }
+function Start-STDpiRun {
+    Stop-STPoll   # Windows gives the mouse to one reader per program, so the polling test stops first
+    if ($UI.DpiRaw) { try { $UI.DpiRaw.Dispose() } catch { } }
+    $r = New-Object ShadowRawRate; $r.Travel = $true
+    if (-not $r.Start()) { $r.Dispose(); $UI.DpiRaw = $null; $UI.DpiText.Text = 'Windows did not allow the raw input reading to start.'; return }
+    $UI.DpiRaw = $r; $UI.DpiText.Text = 'Measuring... slide in a straight line, then let go.'
+}
+function Stop-STDpiRun([switch]$Lost) {
+    $r = $UI.DpiRaw; if (-not $r) { return }
+    $UI.DpiRaw = $null
+    $x = [double]$r.MoveX; $y = [double]$r.MoveY; $abs = [bool]$r.Absolute
+    try { $r.Dispose() } catch { }
+    if ($Lost) { $UI.DpiText.Text = 'Interrupted. Hold the button on the bar, slide, then let go.'; return }
+    $steps = [Math]::Sqrt($x * $x + $y * $y)
+    if ($abs -and $steps -lt 150) { $UI.DpiText.Text = 'This pointer reports positions instead of movement (a tablet, a touch screen or a remote desktop), so its DPI cannot be measured.'; return }
+    if ($steps -lt 150) { $UI.DpiText.Text = 'That was too short to measure. Hold the button, slide the whole length, then let go.'; return }
+    $dpi = Get-STDpi $x $y $UI.DpiRun; $step = Get-STDpiStep $dpi
+    $t = "Measured: $dpi DPI ($([int]$steps) steps over $($UI.DpiRun) inches)."
+    if ($step) { $t += " Your mouse is set to $step DPI."; $dpi = $step } else { $t += ' That is not one of the usual settings: measure once more, slow and straight.' }
+    $UI.DpiText.Text = $t
+    if ($UI.AimDpi) { $UI.AimDpi.Text = [string]$dpi }
+}
+function Update-STSens {
+    if (-not $UI.AimText -or -not $UI.AimFrom -or -not $UI.AimOther) { return }
+    $r = Get-STSens (Get-STAimDpi) (Get-STNum $UI.AimPct.Text)
+    if ($r) { $UI.AimText.Text = "eDPI $($r.Edpi). A full turn takes $($r.Cm) cm ($($r.In) inches) of mouse movement." } else { $UI.AimText.Text = 'Type your DPI and your sensitivity.' }
+    $from = Get-STNum $UI.AimOther.Text
+    if ($from -gt 0) { $UI.AimFrom.Text = "The same turn in Fortnite, at the same DPI: $((Convert-STSens $UI.AimGame $from).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) %." } else { $UI.AimFrom.Text = 'Type your sensitivity in that game to get the same turn in Fortnite.' }
+}
+function New-STAimBox([string]$Key, [string]$Label, [string]$Text, [string]$Unit, $Row) {
+    $lab = New-STText $Label 12.5 'Muted' -Margin '0,0,8,8'; $lab.VerticalAlignment = 'Center'
+    $t = New-Object System.Windows.Controls.TextBox
+    $t.Style = Get-STRes 'Input'; $t.Width = 76; $t.Height = 34; $t.MaxLength = 7; $t.Text = $Text; $t.Margin = '0,0,6,8'; $t.TextAlignment = 'Center'
+    [System.Windows.Automation.AutomationProperties]::SetName($t, $Label)
+    $t.Add_TextChanged({ try { Update-STSens } catch { } })
+    $UI[$Key] = $t
+    $tail = New-STText $Unit 12.5 'Muted' -Margin '0,0,16,8'; $tail.VerticalAlignment = 'Center'   # not $unit: that is the parameter
+    foreach ($x in $lab, $t, $tail) { [void]$Row.Children.Add($x) }
+}
+function Add-STAim($pg) {
+    $sec = New-STSection $pg 'Fortnite aim: your DPI and your sensitivity' 'Measure what your mouse really reports, see how far you move it for a full turn, and bring your sensitivity over from another game. You type the result into Fortnite yourself: Shadow Tweaks does not change your controls.'
+    $sec.Wrap.Tag = 'half'
+    $c = New-STCard 'DPI finder' 'DPI is how many steps your mouse reports for one inch of movement. The number on the box or in its app is often a little off. Lay something with a known length next to the mouse and slide along it.' ([string][char]0xE962)
+    [void]$c.Child.Children.Add((New-STText 'I SLIDE ALONG' 10.5 'Faint' 'SemiBold' -Margin '0,12,0,4'))
+    $wp = New-STWrap
+    $UI.DpiRun = [double]$Global:STDpiRuns[0][1]
+    $first = $true
+    foreach ($x in $Global:STDpiRuns) {
+        $chip = New-Object System.Windows.Controls.RadioButton
+        $chip.Style = Get-STRes 'Chip'; $chip.GroupName = 'dpirun'; $chip.Content = [string]$x[0]; $chip.Margin = '0,0,6,6'; $chip.Tag = [double]$x[1]
+        if ($first) { $chip.IsChecked = $true; $first = $false }
+        $chip.Add_Checked({ $UI.DpiRun = [double]$this.Tag })
+        [void]$wp.Children.Add($chip)
+    }
+    [void]$c.Child.Children.Add($wp)
+    $UI.DpiPad = New-STButton 'Hold the mouse button here and slide' 'Ghost' $null $null ([string][char]0xE962) '0,10,0,0'
+    $UI.DpiPad.HorizontalAlignment = 'Stretch'; $UI.DpiPad.Height = 56
+    $UI.DpiPad.Add_PreviewMouseLeftButtonDown({ try { Start-STDpiRun } catch { Show-STError $_ } })
+    $UI.DpiPad.Add_PreviewMouseLeftButtonUp({ try { Stop-STDpiRun } catch { Show-STError $_ } })
+    $UI.DpiPad.Add_LostMouseCapture({ try { Stop-STDpiRun -Lost } catch { } })
+    [void]$c.Child.Children.Add($UI.DpiPad)
+    $UI.DpiText = New-STText 'Put the mouse at one end. Press and hold the left button on the bar above, slide the mouse in a straight line to the other end, and let go.' 13 'Text' -Wrap -Margin '0,10,0,0'
+    [void]$c.Child.Children.Add($UI.DpiText)
+    [void]$c.Child.Children.Add((New-STText 'Slow and straight gives the best number. Pointer speed and "Enhance pointer precision" in Windows do not change the result: the raw steps of the mouse are counted, and only while you hold the button.' 11.5 'Faint' -Wrap -Margin '0,8,0,0'))
+    [void]$sec.Wrap.Children.Add($c)
+
+    $s = New-STCard 'Fortnite sensitivity' 'What your numbers mean, and the same aim when you come from another game. X and Y Axis Sensitivity are in Fortnite under Settings > Mouse and Keyboard.' ([string][char]0xE7FC)
+    $row = New-STWrap -Margin '0,10,0,0'
+    New-STAimBox 'AimDpi' 'Mouse DPI' '800' '' $row
+    New-STAimBox 'AimPct' 'X-Axis sensitivity' '7.0' '%' $row
+    [void]$s.Child.Children.Add($row)
+    $UI.AimText = New-STText '' 13 'Text' 'SemiBold' -Wrap -Margin '0,2,0,0'
+    [void]$s.Child.Children.Add($UI.AimText)
+    $mid = New-STButton 'Start from the pros'' middle' 'Ghost' { $dpi = Get-STAimDpi; if ($dpi -gt 0) { $UI.AimPct.Text = (5520.0 / $dpi).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } } $null '' '0,10,0,0'
+    $mid.HorizontalAlignment = 'Left'
+    [void]$s.Child.Children.Add($mid)
+    [void]$s.Child.Children.Add((New-STText 'COMING FROM' 10.5 'Faint' 'SemiBold' -Margin '0,14,0,4'))
+    $row2 = New-STWrap
+    $UI.AimGame = [string]@($Global:STYaw.Keys)[0]
+    foreach ($k in $Global:STYaw.Keys) {
+        $chip = New-Object System.Windows.Controls.RadioButton
+        $chip.Style = Get-STRes 'Chip'; $chip.GroupName = 'aimgame'; $chip.Content = [string]$k; $chip.Margin = '0,0,6,8'; $chip.Tag = [string]$k
+        if ($k -eq $UI.AimGame) { $chip.IsChecked = $true }
+        $chip.Add_Checked({ $UI.AimGame = [string]$this.Tag; try { Update-STSens } catch { } })
+        [void]$row2.Children.Add($chip)
+    }
+    New-STAimBox 'AimOther' 'sensitivity there' '' '' $row2
+    [void]$s.Child.Children.Add($row2)
+    $UI.AimFrom = New-STText '' 13 'Text' 'SemiBold' -Wrap -Margin '0,2,0,0'
+    [void]$s.Child.Children.Add($UI.AimFrom)
+    [void]$s.Child.Children.Add((New-STText 'For comparison: the 87 Fortnite pros listed by ProSettings.net play at a middle eDPI of 55, and two out of three use 800 DPI (December 2026). There is no best value: lower is steadier for aim, higher turns faster for building. Keep X and Y the same. Targeting and Scope sensitivity scale this value while you aim.' 11.5 'Faint' -Wrap -Margin '0,10,0,0'))
+    [void]$sec.Wrap.Children.Add($s)
+    Update-STSens
+}
+# What "best" means in Fortnite on this PC, in the words of its video menu. Epic's own guide for competitive play names
+# Performance rendering mode, V-Sync off, Reflex On + Boost and no frame rate limit; the rest is what "Set up Fortnite" writes.
+function Get-STFortniteBest {
+    $x = @('Rendering Mode: Performance', 'Window Mode: Fullscreen', 'V-Sync: Off')
+    if (Test-STGpuVendor 'NVIDIA') { if ($ST.Hw.IsLaptop) { $x += 'NVIDIA Reflex: On' } else { $x += 'NVIDIA Reflex: On + Boost' } }
+    $x += 'Frame Rate Limit: Unlimited, or your screen''s refresh rate if the picture tears'
+    $x += 'Shadows: Off'; $x += 'Effects and Post Processing: Low'; $x += 'View Distance: Medium'
+    if ($ST.Hw.Vram -lt 6) { $x += 'Textures: Medium at most' }
+    if (Test-STWeakGfx) { $x += '3D Resolution: 75%' }
+    $x += 'Motion Blur: Off'
+    return ($x -join '  |  ')
+}
+
+# ---------------------------------------------------------------------------
 #  Graphics: driver guide for the card in this PC
 # ---------------------------------------------------------------------------
 $Global:STGpuGuide = @{
@@ -16186,12 +16628,20 @@ function Build-STGames {
     foreach ($b in $UI.GfxGo, $UI.GfxBack) { $b.IsEnabled = $false; [void]$gb.Children.Add($b) }
     [void]$gc.Child.Children.Add($gb)
     [void]$gs.Wrap.Children.Add($gc)
-    $fc = New-STCard 'Fortnite: lowest delay' 'One click for what decides the delay inside Fortnite: Performance rendering mode, real fullscreen, V-Sync off, NVIDIA Reflex and no generated frames. Zero delay does not exist on any PC. This is the lowest the game''s settings can give on yours.' ([string][char]0xE7FC)
+    $pc = New-STCard 'Potato graphics for weak PCs' 'One step below the lowest graphics, for a PC that still runs a game too slow. The game is drawn with far fewer pixels and stretched to your screen, with the lowest textures, the shortest view distance and no edge smoothing. It looks blurry and blocky. That is the price for the most FPS a weak graphics chip can give. For Unreal Engine games such as Fortnite, and for Counter-Strike 2.' ([string][char]0xE7FC)
+    $UI.PotText = New-STText 'Looking at your games...' 13 'Text' -Wrap -Margin '0,10,0,0'
+    $UI.PotGo = New-STButton 'Choose games' 'Primary' { try { Show-STGfxDialog $false $true } catch { Show-STError $_ } } $null ([string][char]0xE945) '0,12,0,0'
+    $UI.PotGo.HorizontalAlignment = 'Left'; $UI.PotGo.IsEnabled = $false
+    foreach ($x in $UI.PotText, $UI.PotGo) { [void]$pc.Child.Children.Add($x) }
+    [void]$gs.Wrap.Children.Add($pc)
+    $fc = New-STCard 'Fortnite: best settings for this PC' 'One click for the settings that decide FPS and delay inside Fortnite. Epic''s own guide for competitive play names Performance rendering mode, V-Sync off and NVIDIA Reflex On + Boost. Real fullscreen, no generated frames and low shadows and effects come on top. Zero delay does not exist on any PC. This is the best the game''s settings can give on yours.' ([string][char]0xE7FC)
+    [void]$fc.Child.Children.Add((New-STText ('Best on this PC: ' + (Get-STFortniteBest) + '.') 12 'Muted' -Wrap -Margin '0,8,0,0'))
     $UI.FnText = New-STText 'Looking for Fortnite...' 13 'Text' -Wrap -Margin '0,10,0,0'
     $UI.FnGo = New-STButton 'Set up Fortnite' 'Primary' { try { Show-STFortnite } catch { Show-STError $_ } } $null ([string][char]0xE945) '0,12,0,0'
     $UI.FnGo.HorizontalAlignment = 'Left'; $UI.FnGo.IsEnabled = $false
     foreach ($x in $UI.FnText, $UI.FnGo) { [void]$fc.Child.Children.Add($x) }
     $gs.Wrap.Children.Insert(0, $fc)   # first: the game most people here play
+    Add-STAim $pg
     $sec = New-STSection $pg 'What the options do'
     foreach ($o in $Global:STGameOpts) { [void]$sec.Wrap.Children.Add((New-STCard $o.Name $o.Desc)) }
     $sec2 = New-STSection $pg 'Your games' '' -Full
@@ -16223,6 +16673,11 @@ function Update-STGfx([string]$Ask) {
         $ft = 'Fortnite''s settings file is not on this PC yet. Start Fortnite once, close it, and open this page again.'
         if ($fn) { $n = @(Get-STFortniteWords $fn); if ($n.Count) { $ft = "$($n.Count) settings can change: $($n -join ', ')." } else { $ft = 'Fortnite''s settings file is set for the lowest delay. The button shows what to look at in the game''s own menu.' } }
         $UI.FnText.Text = $ft; $UI.FnGo.IsEnabled = [bool]$fn
+        $pot = @($UI.Gfx | Where-Object { @($_.Potato).Count })
+        $pt = 'Nothing to change: no game found here has potato settings left.'
+        if (-not $UI.Gfx.Count) { $pt = 'No settings file of a known game found on this PC yet. Start a game once, so that it has one.' } elseif ($pot.Count) { $pt = "Ready for: $(@($pot | ForEach-Object { $_.Game } | Sort-Object -Unique) -join ', ')." }
+        if (Test-STWeakGfx) { $pt += ' Your graphics are the kind this is made for.' } else { $pt += ' Your graphics card is strong: use this only for a game that still runs too slow.' }
+        $UI.PotText.Text = $pt; $UI.PotGo.IsEnabled = [bool]$pot.Count
         $UI.GfxGo.IsEnabled = [bool]$left.Count; $UI.GfxBack.IsEnabled = [bool]$low.Count
         Update-STCounts
         if ($ask -eq 'lag') { if ($lag.Count) { Show-STGfxDialog $true } else { Show-STMessage 'Delay inside your games' $lt } }
@@ -16238,13 +16693,15 @@ function Get-STGfxWord([string]$N) {
         '^bUseGPUCrashDebugging$'  { return 'GPU crash debugging off' }
         'vsync'                    { return 'V-Sync off' }
         '^LatencyTweak2$|Reflex'   { return 'NVIDIA Reflex on' }
+        'fsr_detail'               { return 'FidelityFX Super Resolution on Performance' }
         'low_?latency'             { return 'low latency mode on' }
         'FrameGeneration'          { return 'generated frames off' }
         '^FramerateCap$'           { return 'up to 240 FPS instead of 60' }
         '^(FrameRateLimit|maxFps)$' { return 'no FPS cap' }
+        '^DoF$'                    { return 'depth of field off' }
         '^SavedQualityLevel$'      { return 'graphics quality' }
     }
-    return [regex]::Replace(($N -replace '^(sg\.|setting\.(videocfg_|mat_|cl_|r_)?|graphics(?!Mode)|b(?=[A-Z]))', ''), '(?<=[a-z])(?=[A-Z])', ' ').Replace('_', ' ').ToLower()
+    return [regex]::Replace(($N -creplace '^(sg\.|setting\.(videocfg_|mat_|cl_|r_)?|graphics(?!Mode)|b(?=[A-Z]))', ''), '(?<=[a-z])(?=[A-Z])', ' ').Replace('_', ' ').ToLower()
 }
 function Get-STFortniteWords($Fn) { return @(@($Fn.Lag) + @($Fn.Names) | ForEach-Object { Get-STGfxWord $_ } | Select-Object -Unique) }
 # Fortnite: both lists of its file at once, and what only the game's own menu can set.
@@ -16253,14 +16710,14 @@ function Show-STFortnite {
     if (-not $fn) { return }
     $menu = "Then look at these once in Fortnite's own menu, because the game keeps some settings online:`n" + ((@($Global:STGameGuides | Where-Object { $_.Id -eq 'fortnite' })[0].Settings | ForEach-Object { "- $_" }) -join "`n")
     $n = @(Get-STFortniteWords $fn)
-    if (-not $n.Count) { Show-STMessage 'Fortnite: lowest delay' ("The settings file is already right.`n`n" + $menu); return }
-    Show-STModal -Title 'Fortnite: lowest delay' -Text ("This changes in Fortnite's settings file: $($n -join ', ').`n`nClose Fortnite first. `"Put the old settings back`" or Undo everything restores what you had.`n`n" + $menu) -Ok 'Set up Fortnite' -Data $fn.Path -OnOk {
+    if (-not $n.Count) { Show-STMessage 'Fortnite: best settings' ("The settings file is already right.`n`n" + $menu); return }
+    Show-STModal -Title 'Fortnite: best settings' -Text ("This changes in Fortnite's settings file: $($n -join ', ').`n`nClose Fortnite first. `"Put the old settings back`" or Undo everything restores what you had.`n`n" + $menu) -Ok 'Set up Fortnite' -Data $fn.Path -OnOk {
         param($d)
         Invoke-STCall 'Set-STFortnite' @([string]$d) 'Setting up Fortnite...' { param($r, $err) if ($err) { Show-STMessage 'Fortnite not changed' $err } else { $x = $r.Result; if (@($x.Errors).Count) { Show-STMessage 'Fortnite was left as it is' (@($x.Errors) -join "`n`n") } }; Update-STGfx }
     }
 }
-function Show-STGfxDialog([bool]$Lag) {
-    $list = 'Names'; if ($Lag) { $list = 'Lag' }
+function Show-STGfxDialog([bool]$Lag, [bool]$Potato) {
+    $list = 'Names'; if ($Lag) { $list = 'Lag' }; if ($Potato) { $list = 'Potato' }
     $items = @($UI.Gfx | Where-Object { @($_.$list).Count } | Sort-Object { $_.Game } | ForEach-Object {
         $n = @($_.$list | ForEach-Object { Get-STGfxWord $_ } | Select-Object -Unique)
         @{ Key = $_.Path; Label = "$($_.Game): $($n.Count) setting$(if ($n.Count -ne 1) { 's' })"; Sub = ($n -join ', ') } })
@@ -16269,6 +16726,14 @@ function Show-STGfxDialog([bool]$Lag) {
             param($d, $keys)
             if (-not $keys) { return }
             Invoke-STCall 'Set-STGfx' @([string[]]@($keys), $true) 'Setting the lowest delay...' { param($r, $err) if ($err) { Show-STMessage 'Games not changed' $err } else { $x = $r.Result; Set-STStatus "$($x.Lines) delay settings changed in $($x.Games) game(s)."; if (@($x.Errors).Count) { Show-STMessage 'Some games were left as they are' (@($x.Errors) -join "`n`n") } }; Update-STGfx }
+        }
+        return
+    }
+    if ($Potato) {
+        Show-STModal -Title 'Potato graphics in these games' -Text 'The ticked games are drawn at 60% of your resolution and stretched ("resolution quality"; Counter-Strike 2 uses FidelityFX Super Resolution on Performance for that), with the lowest textures and view distance. Blurry, and the most FPS on a weak graphics chip. It helps little when the processor is the limit. In Fortnite, also set Meshes to Low in its video settings. Close the games first. "Put the old settings back" or Undo everything restores what you had.' -Items $items -Ok 'Make it potato' -OnOk {
+            param($d, $keys)
+            if (-not $keys) { return }
+            Invoke-STCall 'Set-STGfx' @([string[]]@($keys), $false, $true) 'Setting potato graphics...' { param($r, $err) if ($err) { Show-STMessage 'Graphics not changed' $err } else { $x = $r.Result; Set-STStatus "$($x.Lines) settings changed for potato graphics in $($x.Games) game(s)."; if (@($x.Errors).Count) { Show-STMessage 'Some games were left as they are' (@($x.Errors) -join "`n`n") } }; Update-STGfx }
         }
         return
     }
@@ -16437,6 +16902,19 @@ function Invoke-STCodeGenerator([string]$For = '') {
 #  Update log: every update with its day, the newest first
 # ---------------------------------------------------------------------------
 $Global:STNews = @(
+    @('5.4', 'Dec 30, 2026', @(
+        'New on the Games page: "Fortnite aim". The DPI finder measures what your mouse really reports: slide it along a bank card, a dollar bill or a ruler. The sensitivity card shows your eDPI and how far you move the mouse for a full turn, and brings your sensitivity over from VALORANT, CS2, Apex or Overwatch 2.'
+        'New on the Keyboard and mouse page: "Keyboard polling rate". A test times your keyboard (125 to 1000 Hz and more), and you pick the rate you want, from 125 to 8000 Hz. One button fetches the free polling rate driver hidusbf, checks it, switches it to the version that works with Memory integrity on and opens it.'
+        'The card is honest about 8000 Hz: only a keyboard built for it reads its keys that fast, and it says for every rate what it takes.'
+        'The Fortnite card is now "Fortnite: best settings for this PC". It shows the best values for your hardware before you press the button.'
+        'The controller card and the mouse card got the same "Get the rate tool" button.')),
+    @('5.3', 'Dec 29, 2026', @(
+        'All five themes move more. Galaxy: star dust drifts past and the heart of the galaxy glows. Stars: the Milky Way wanders and its gas clouds light up and fade.'
+        'Astronaut: a moon circles the planet, behind it and in front of it, and the astronaut floats further. Ocean: a whale crosses far away and small lights rise. Aurora: snow falls at three distances and a third curtain of light joins.'
+        'The background follows your pointer a little, so the picture has depth. Shooting stars come by more often in Astronaut and Aurora.'
+        'The new movement is done by your graphics card, and the theme still stops the moment a game is in front. So it takes nothing from your game. PCs without a real graphics card keep the lighter picture.'
+        'New on the Games page: "Potato graphics for weak PCs". One step below the lowest graphics, for Unreal Engine games such as Fortnite and for Counter-Strike 2: the game is drawn at 60% of your resolution, with the lowest textures and view distance. Blurry, and the most FPS a weak graphics chip can give.'
+        '"Put the old settings back" also takes potato graphics back.')),
     @('5.2', 'Dec 29, 2026', @(
         'Shadow Booster shows the server of your match and your ping at the top of the screen while you play. It finds the server by itself while the match runs.'
         'Your games are in Shadow Booster. Pick one and only the server regions of that game are left.'
@@ -18102,24 +18580,25 @@ function Add-STInputOc($pg) {
         'Angle snapping, smoothing and acceleration: Off. Lift-off distance: Low.',
         'Keyboards with magnetic switches: Rapid Trigger on, first press at about 1 mm. Lower than 0.5 mm leads to presses by accident.',
         'Wireless: put the receiver on a cable close to the mouse, away from USB 3 drives.')) { [void]$c.Child.Children.Add((New-STBullet $t)) }
-    [void]$sec.Wrap.Children.Add($c); [void]$sec.Wrap.Children.Add((New-STPadOcCard -Mouse))
+    [void]$sec.Wrap.Children.Add((New-STKeyRateCard)); [void]$sec.Wrap.Children.Add($c); [void]$sec.Wrap.Children.Add((New-STPadOcCard -Mouse))
 }
 function New-STPadOcCard([switch]$Mouse) {
-    $what = 'controller'; $title = 'Up to 1000 Hz by cable'; $sub = 'Windows asks most controllers 125 or 250 times a second. The free driver hidusbf makes it ask more often. Shadow Tweaks does not install it for you, because it is a driver from someone else.'; $ico = 0xE7FC
-    if ($Mouse) { $what = 'mouse or keyboard'; $title = 'Older mouse or keyboard at 125 Hz'; $sub = 'Only for a device whose maker has no app with a polling rate. The free driver hidusbf makes Windows ask it up to 1000 times a second. Shadow Tweaks does not install it for you, because it is a driver from someone else.'; $ico = 0xE962 }
+    $what = 'controller'; $title = 'Up to 1000 Hz by cable'; $sub = 'Windows asks most controllers 125 or 250 times a second. The free driver hidusbf makes it ask more often. It is a driver from someone else, so you set it up in its own window. Shadow Tweaks can fetch and open it for you.'; $ico = 0xE7FC
+    if ($Mouse) { $what = 'mouse or keyboard'; $title = 'Older mouse or keyboard at 125 Hz'; $sub = 'Only for a device whose maker has no app with a polling rate. The free driver hidusbf makes Windows ask it up to 1000 times a second. It is a driver from someone else, so you set it up in its own window. Shadow Tweaks can fetch and open it for you.'; $ico = 0xE962 }
     $card = New-STCard $title $sub ([string][char]$ico)
     $sub = 'Not installed on this PC yet.'
     if (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\hidusbf') { $sub = 'The driver is installed on this PC.' }
     foreach ($t in @(
         $sub,
         '1. Measure your rate first with Start test at the top of this page.',
-        '2. Download hidusbf.zip from its page and unpack it. Run nopatch.cmd in the DRIVER folder: that version works with Memory integrity on.',
-        "3. Start Setup.exe, press Install Service once and pick your $what in the list. Tick Filter On Device, choose 1000 (or 500) and press Restart.",
+        '2. Press Get the rate tool. Shadow Tweaks downloads it, checks it, switches it to the version that works with Memory integrity on and opens it. By hand: download hidusbf.zip from its page, unpack it and run nopatch.cmd in the DRIVER folder.',
+        "3. In its window press Install Service once and pick your $what in the list (choose Keyboards or All for the list if it is not there). Tick Filter On Device, choose 1000 (or 500) and press Restart.",
         '4. Measure again. No change? Pull the cable out and plug it back in.')) { [void]$card.Child.Children.Add((New-STBullet $t)) }
     [void]$card.Child.Children.Add((New-STWarnBox "Only for a $what on a cable. Some anti-cheats refuse to start a game while such a driver is loaded. To undo it, untick Filter On Device and press Restart BEFORE you uninstall the service, or the $what stops working."))
-    $b = New-STButton 'Open the hidusbf page' 'Ghost' { Open-STUrl 'https://github.com/LordOfMice/hidusbf' } $null ([string][char]0xE8A7) '0,12,0,0'
-    $b.HorizontalAlignment = 'Left'
-    [void]$card.Child.Children.Add($b)
+    $w = New-STWrap -Margin '0,12,0,0'
+    [void]$w.Children.Add((New-STButton 'Get the rate tool' 'Primary' { try { Start-STRateTool } catch { Show-STError $_ } } $null ([string][char]0xE896) '0,0,10,8'))
+    [void]$w.Children.Add((New-STButton 'Open the hidusbf page' 'Ghost' { Open-STUrl 'https://github.com/LordOfMice/hidusbf' } $null ([string][char]0xE8A7) '0,0,10,8'))
+    [void]$card.Child.Children.Add($w)
     return $card
 }
 $Global:STPadApps = @(
@@ -18571,7 +19050,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/5.2";
+    public string Agent = "ShadowTweaks/5.4";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -21166,10 +21645,11 @@ $Global:STGameGuides = @(
        About = 'Unreal Engine 5. Performance mode runs on almost any PC; DirectX 12 looks better but needs a stronger one.'
        Settings = @(
         'Window Mode: Fullscreen.',
-        'Rendering Mode: Performance - Lower Graphical Fidelity for the most FPS and lowest delay on low and mid-range PCs. DirectX 12 on strong PCs.',
+        'Rendering Mode: Performance - Lower Graphical Fidelity. It gives the most FPS and the lowest delay on every PC. DirectX 12 looks better: only for a strong PC, when looks matter more to you.',
         'NVIDIA Reflex Low Latency: On + Boost.',
-        'Frame Rate Limit: your monitor''s refresh rate or higher.',
+        'Frame Rate Limit: Unlimited. If the picture tears, set it to your monitor''s refresh rate.',
         'View Distance: Medium or Far. Textures: to fit your video memory. Shadows, Effects and Post Processing: Low.',
+        '3D Resolution: 100%. If the FPS is still too low, go down 10% at a time, as Epic advises.',
         'Motion Blur: Off. Show FPS: On while you test.',
         'On DirectX 12, the first matches after an update stutter while shaders are built. Judge smoothness after that.')
        Key = @(, @('refresh', 'Fortnite in Performance mode can run far above 144 FPS.'))
