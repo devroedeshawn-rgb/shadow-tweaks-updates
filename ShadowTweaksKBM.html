@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shadow Tweaks KBM</title>
+<meta name="claude:search" content="A Fortnite keyboard and mouse setup app in the purple and black Shadow Tweaks style. Pick a profile for Build, Edit, Freebuild, Creative or Zero Build, assign keys, mouse buttons and scroll wheel, design a crosshair, test polling rate and input delay, then copy a bind sheet to enter in Fortnite. A keybind planner and settings panel.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0a070d;--panel:#130d1ee6;--panel2:#1f1829;--line:#3a2a55;--ink:#f6f1fa;--muted:#b3a9c4;--pink:#f036d8;--soft:#ff8aec;--violet:#8b2bff;--ok:#3ddc97;--warn:#f5c451;--bad:#ff8fa3;--mono:"Cascadia Mono",Consolas,ui-monospace,monospace;--grad:linear-gradient(90deg,var(--pink),var(--violet))}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;color-scheme:dark;color:var(--ink);background:var(--bg);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;height:100vh;height:100dvh;display:grid;grid-template:auto 1fr auto/268px 1fr;overflow:hidden}
+body::before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(38% 45% at 84% 12%,#5a1fb066,transparent),radial-gradient(30% 38% at 8% 72%,#8a1c8255,transparent),radial-gradient(45% 40% at 55% 105%,#4a148c66,transparent),radial-gradient(1px 1px at 22% 31%,#fff9,transparent),radial-gradient(1px 1px at 67% 18%,#fffb,transparent),radial-gradient(1px 1px at 91% 58%,#fff8,transparent),radial-gradient(1px 1px at 48% 77%,#fff9,transparent)}
+button,select,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--soft);outline-offset:2px}
+h1,h2,h3,p{margin:0}
+header{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 20px;border-bottom:1px solid var(--line);background:#0a070dcc}
+.logo{width:36px;height:36px;border-radius:11px;background:linear-gradient(135deg,var(--pink),var(--violet));display:grid;place-items:center;box-shadow:0 0 18px #f036d866}
+.brand{font-weight:800;font-size:18px;letter-spacing:.02em;margin-right:6px}.brand b{color:var(--pink)}
+.gap{flex:1}
+.btn{min-height:40px;padding:7px 15px;border-radius:11px;border:1px solid var(--line);background:var(--panel2);display:inline-flex;align-items:center;gap:8px}
+.btn:hover:not(:disabled){border-color:var(--pink)}.btn:disabled{opacity:.45;cursor:default}
+.btn.main{background:var(--grad);border-color:transparent;font-weight:700}
+select,input[type=text],textarea{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px 11px;min-height:40px;max-width:100%}
+nav{overflow-y:auto;padding:14px 12px;border-right:1px solid var(--line);background:#0d081499}
+nav h2{font:12px var(--mono);color:var(--muted);padding:12px 12px 5px}
+nav button{width:100%;display:flex;align-items:center;gap:11px;padding:7px 12px;min-height:36px;border:1px solid transparent;border-radius:9px;background:none;text-align:left;color:#dad0e4}
+nav button:hover{background:#ffffff0d}
+nav button[aria-current]{background:linear-gradient(90deg,#8b2bffaa,#f036d844);border-color:#f036d866;color:#fff;box-shadow:-3px 0 0 var(--pink)}
+nav .st{margin-left:auto;width:8px;height:8px;border-radius:50%;background:#4a4354}nav .st.on{background:var(--ok)}
+svg.i{width:18px;height:18px;flex:none;fill:none;stroke:var(--soft);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+main{overflow-y:auto;padding:26px clamp(16px,3vw,40px) 50px}
+main>*{max-width:1240px;margin-inline:auto}
+footer{grid-column:1/-1;display:flex;gap:10px;align-items:center;padding:8px 20px;border-top:1px solid var(--line);font-size:14px;color:#dad0e4;background:#0a070de6;min-height:40px}
+footer::before{content:"";width:13px;height:13px;border-radius:50%;background:var(--grad);flex:none}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px}
+.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));margin-top:16px;align-items:start}
+.wide{grid-column:1/-1}
+.card h3{font-size:17px;margin-bottom:9px}.card p+p{margin-top:9px}
+.muted{color:var(--muted)}.small{font-size:13.5px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:20px;align-items:center;border-color:#a855ff88;padding:32px;background:linear-gradient(100deg,#0a070df2 35%,#2a0f4ab0);overflow:hidden}
+.hero h1{font-size:clamp(32px,4vw,46px);line-height:1.1;font-weight:800}.hero h1 span{display:block;background:linear-gradient(90deg,#ff6ae6,#a855ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{margin:14px 0 18px;color:#dad0e4;max-width:50ch}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.stats{display:flex;flex-wrap:wrap;gap:12px 30px;margin-top:22px}.stats b{display:block;font:600 27px var(--mono);color:#f36be6}.stats span{font-size:13.5px;color:var(--muted)}
+.stage{position:relative;padding:34px 0 46px;perspective:1000px}
+.stage::before,.stage::after{content:"";position:absolute;left:4%;right:4%;top:36%;bottom:0;border:2px solid var(--pink);border-radius:50%;box-shadow:0 0 26px #f036d888,inset 0 0 40px #8b2bff55}
+.stage::after{left:-3%;right:-3%;top:28%;bottom:-6%;border:1px dashed #a855ff99;box-shadow:none}
+.stage .kb{transform:rotateX(42deg) rotateZ(-7deg);position:relative;z-index:1;box-shadow:0 16px 0 #160c24,0 30px 50px #000}
+.kb{display:grid;gap:4px;padding:10px;border-radius:12px;background:#1a1128;border:1px solid #6e3bb0}
+.kb div{display:flex;gap:4px}
+.kb span,.kb button{flex:var(--w,1) 1 0;height:clamp(22px,2.9vw,38px);display:grid;place-items:center;border-radius:6px;border:1px solid #3a2a55;background:#0f0a18;font-size:clamp(9px,1vw,13px);color:#8b7e98;padding:0;overflow:hidden;white-space:nowrap}
+.kb .hit{background:linear-gradient(160deg,var(--pink),var(--violet));color:#fff;border-color:#ff9cf0;box-shadow:0 0 12px #f036d877}
+.kb .clash{background:var(--warn);color:#160c24}
+.head{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:4px}.head h1{font-size:32px;line-height:1.1;font-weight:800}
+.head svg.i{width:30px;height:30px}
+.sw{display:inline-flex;align-items:center;gap:10px;cursor:pointer;min-height:40px}
+.sw input{appearance:none;width:50px;height:28px;border-radius:14px;background:#2a2038;border:1px solid #4a4354;position:relative;margin:0;flex:none;cursor:pointer}
+.sw input::after{content:"";position:absolute;width:20px;height:20px;border-radius:50%;left:3px;top:3px;background:#b3a9c4;transition:.15s}
+.sw input:checked{background:var(--grad);border-color:transparent}.sw input:checked::after{left:25px;background:#fff}
+fieldset{border:0;padding:0;margin:0}fieldset:disabled{opacity:.5}
+.opt{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px 16px;padding:10px 0;border-top:1px solid #2a2038}
+.opt>div:first-child{flex:1 1 190px}.opt small{display:block;color:var(--muted);font-size:13px}
+.opt input[type=range]{accent-color:var(--pink);width:150px}.opt output{font-family:var(--mono);min-width:3.5em;display:inline-block;text-align:right}
+.keys{display:flex;gap:7px}
+.key{min-width:94px;min-height:40px;padding:5px 11px;border-radius:9px;border:1px solid #6e3bb0;border-bottom-width:3px;background:#160e24;font:14px var(--mono)}
+.key:hover:not(:disabled){border-color:var(--pink)}.key.none{color:#8b8296;border-style:dashed}.key.listen{background:var(--pink);color:#160c24;border-color:#fff}
+.tag{display:inline-block;font-size:13px;padding:3px 10px;border-radius:20px;border:1px solid var(--line);background:var(--panel2)}.tag.ok{color:var(--ok)}.tag.warn{color:var(--warn)}
+.note{border:1px solid #f5c45166;background:#2a200c99;border-radius:12px;padding:12px 15px;margin-top:14px}
+ul{margin:0;padding-left:19px}li+li{margin-top:6px}
+.pad{min-height:190px;display:grid;place-items:center;text-align:center;border:1px dashed #a855ff;border-radius:14px;background:#0f0a18;width:100%;padding:14px;touch-action:none;user-select:none}
+.big{font:600 34px var(--mono);color:#f36be6}
+.bar{height:9px;border-radius:5px;background:#2a2038;overflow:hidden;margin-top:5px}.bar i{display:block;height:100%;background:var(--grad)}
+.scene{width:100%;border-radius:12px;display:block}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.6 var(--mono);margin:0}
+textarea{width:100%;min-height:110px;font:13px var(--mono)}
+.prof{display:flex;flex-direction:column;gap:10px}.prof.cur{border-color:var(--pink);box-shadow:0 0 20px #f036d833}.prof .row{margin-top:auto}
+@media(max-width:960px){.hero{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:760px){body{display:block;height:auto;overflow:auto;overflow-x:clip}nav{display:flex;overflow-x:auto;padding:8px;position:sticky;top:0;z-index:5;background:#0d0814;border:0;border-bottom:1px solid var(--line)}nav h2{display:none}nav button{width:auto;flex:none;min-height:44px}main{overflow:visible;padding-top:18px}.hero{padding:20px}footer{position:sticky;bottom:0}.gap{display:none}.btn,.key{min-height:44px}select,input[type=text]{font-size:16px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg></div>
+  <div class="brand">SHADOW <b>TWEAKS</b> KBM</div>
+  <label class="row">Profile <select id="profile"></select></label>
+  <div class="gap"></div>
+  <button class="btn" id="undo">Undo last change</button>
+  <button class="btn" id="reset">Reset this profile</button>
+</header>
+<nav aria-label="Pages"></nav>
+<main id="main"></main>
+<footer role="status" id="status">Ready.</footer>
+<script>
+{
+const $ = (s, r = document) => r.querySelector(s)
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
+
+// ---- Data -----------------------------------------------------------------
+// id: [name, where it works (c combat, b build, e edit), default keys]. The same key may do two jobs only where they never overlap.
+const ACTIONS = {
+  forward: ['Move forward', 'cbe', ['KeyW']], back: ['Move back', 'cbe', ['KeyS']], left: ['Move left', 'cbe', ['KeyA']], right: ['Move right', 'cbe', ['KeyD']],
+  jump: ['Jump / mantle', 'cbe', ['Space']], sprint: ['Sprint', 'cbe', ['ShiftLeft']], crouch: ['Crouch / slide', 'cbe', ['ControlLeft']],
+  use: ['Use / pick up', 'cb', ['KeyE']], fire: ['Fire', 'c', ['Mouse0']], aim: ['Aim down sights', 'c', ['Mouse2']], reload: ['Reload', 'c', ['KeyR']],
+  pickaxe: ['Harvesting tool', 'cbe', ['KeyF']], slot1: ['Item slot 1', 'cbe', ['Digit1']], slot2: ['Item slot 2', 'cbe', ['Digit2']], slot3: ['Item slot 3', 'cbe', ['Digit3']],
+  slot4: ['Item slot 4', 'cbe', ['Digit4']], slot5: ['Item slot 5', 'cbe', ['Digit5']],
+  inventory: ['Inventory', 'cbe', ['Tab']], map: ['Map', 'cbe', ['KeyM']],
+  wall: ['Wall', 'cbe', ['KeyZ']], floor: ['Floor', 'cbe', ['KeyX']], stairs: ['Stairs', 'cbe', ['KeyC']], roof: ['Roof', 'cbe', ['KeyV']], trap: ['Trap', 'cbe', ['KeyT']],
+  place: ['Place building', 'b', ['Mouse0']], rotate: ['Rotate building', 'b', ['KeyR']], material: ['Change material', 'b', ['Mouse2']],
+  edit: ['Building edit (open and confirm)', 'cbe', ['KeyG']], select: ['Select edit tile', 'e', ['Mouse0']], resetEdit: ['Reset building edit', 'e', ['Mouse2']]
+}
+const EDITS = ['edit', 'select', 'resetEdit']
+const RATES = ['125', '250', '500', '1000', '2000', '4000', '8000']
+const RULE = 'One press does one action. That is ordinary key remapping.'
+const LABEL = 'Setting names in Fortnite can change between seasons.'
+// Options: [id, name, type, default, choices or [min, max, unit], hint, true if it is a switch inside Fortnite]
+const F = {
+  single: { n: 'Single edit', g: 'Editing', build: 1, acts: EDITS, icon: 'M4 4h16v16H4zM4 12h16M12 4v16',
+    what: 'One edit on one piece: open the edit, select the tiles, confirm.', why: 'The base of every other edit. A comfortable edit key matters more here than any setting.',
+    opts: [['release', 'Confirm edit on release', 'on', true, 0, 'Letting go of Select confirms the edit.', 1], ['simple', 'Simple Edit', 'on', false, 0, 'Fortnite picks the tiles for you. Not available in competitive modes.', 1]],
+    kbm: ['Edit key next to your movement fingers: F, E, C or a thumb button.', 'Select stays on left click.'], compat: ['Every mode with building.', LABEL] },
+  double: { n: 'Double edit', g: 'Editing', build: 1, acts: EDITS, icon: 'M3 3h11v11H3zM10 10h11v11H10z',
+    what: 'Two edits in a row on two pieces, such as a wall and then a stair.', why: 'Opens a path through two layers before the other player can react. Put a second key on Edit, so two fingers can take turns.',
+    opts: [['order', 'Pieces to practice', 'pick', 'Wall, then stairs', ['Wall, then stairs', 'Wall, then floor', 'Stairs, then roof']]],
+    kbm: ['First Edit key on the keyboard, second on a thumb button.', 'Each edit is its own press.'], compat: ['Every mode with building.', 'A keyboard feature that sends two actions from one press, such as DKS or a macro, is not allowed.'] },
+  triple: { n: 'Triple edit', g: 'Editing', build: 1, acts: EDITS, icon: 'M3 3h8v8H3zM8 8h8v8H8zM13 13h8v8h-8z',
+    what: 'Three edits in a row on three pieces, all by hand.', why: 'Gets you through a full box. It is timing and practice, not a setting.',
+    opts: [['order', 'Pieces to practice', 'pick', 'Wall, floor, stairs', ['Wall, floor, stairs', 'Wall, stairs, roof', 'Floor, stairs, wall']]],
+    kbm: ['Take turns between both Edit keys.', 'Lower the mouse edit sensitivity a little if you overshoot tiles.'], compat: ['Every mode with building.', 'Running a triple edit from one key is a macro and can get an account banned.'] },
+  drag: { n: 'Drag edit', g: 'Editing', build: 1, acts: ['edit', 'select'], icon: 'M4 4h6v6H4zM14 14h6v6h-6zM10 10l4 4',
+    what: 'Hold Select and sweep over several tiles in one movement.', why: 'Faster than clicking each tile, and smoother for arches, doors and stairs.',
+    opts: [['sens', 'Edit sensitivity', 'num', 100, [10, 200, '%'], 'Your target for the mouse edit sensitivity in Fortnite.', 1]],
+    kbm: ['Select on left click, so the same hand holds and drags.', 'Works best with Confirm edit on release.'], compat: ['Every mode with building.', LABEL] },
+  editreset: { n: 'Edit reset', g: 'Editing', build: 1, acts: ['edit', 'resetEdit'], icon: 'M4 12a8 8 0 1 0 3-6.2M4 4v5h5',
+    what: 'Puts an edited piece back to a full piece.', why: 'Closes your wall again after a shot.',
+    opts: [],
+    kbm: ['Right click is the default.', 'Scroll wheel up or down also works: give it Reset only.'], compat: ['Every mode with building.', 'Some guides put Edit and Reset on the same scroll direction. That is two actions from one input, so this app keeps them apart.'] },
+  infinite: { n: 'Infinite edit', g: 'Editing', build: 1, acts: EDITS, icon: 'M7 8c-5 0-5 8 0 8 4 0 6-8 10-8 5 0 5 8 0 8-4 0-6-8-10-8z',
+    what: 'A practice drill: edit, confirm, reset and confirm the same piece again and again.', why: 'Builds speed and clean timing. Player slang, not a Fortnite setting.',
+    opts: [['reps', 'Repeats per set', 'num', 20, [5, 100, '']], ['rest', 'Rest between sets', 'num', 30, [10, 120, ' s']]],
+    kbm: ['Use exactly the keys you use in a match.'], compat: ['Best in Creative.', 'Done by hand only. A key that repeats the loop for you is a macro.'] },
+  sprint: { n: 'Auto sprint', g: 'Movement and building', acts: ['forward', 'sprint'], icon: 'M13 4l-7 9h5l-1 7 8-10h-5z',
+    what: 'Uses Fortnite\u2019s own sprint setting, so you do not hold the key all the time.', why: 'Frees your little finger for crouch and builds.',
+    opts: [['auto', 'Auto sprint in Fortnite', 'on', true, 0, 'Look for it in the movement part of the Game tab.', 1]],
+    kbm: ['Left Shift, or a key your little finger rests on.'], compat: ['All modes.', LABEL, 'Only the setting inside Fortnite. This app never holds a key down for you.'] },
+  mantle: { n: 'Zen mantle', g: 'Movement and building', acts: ['jump', 'sprint', 'forward'], icon: 'M3 20h8v-7h10M7 9l4-4 4 4M11 5v6',
+    what: 'A smooth manual mantle: run at a ledge, jump, and press Jump again to pull yourself up.', why: 'Keeps your speed when you climb. Player slang, not an official Fortnite setting.',
+    opts: [['key', 'Jump finger', 'pick', 'Thumb on Space', ['Thumb on Space', 'Thumb on a mouse button', 'Scroll wheel']]],
+    kbm: ['Keep Jump on Space, and add a second key if your thumb is busy.'], compat: ['All modes.', 'No Cronus Zen or similar device: Fortnite bans those.'] },
+  instant: { n: 'Instant build', g: 'Movement and building', build: 1, acts: ['wall', 'floor', 'stairs', 'roof', 'trap', 'place', 'rotate', 'material'], icon: 'M4 20V10l8-6 8 6v10zM9 20v-6h6v6',
+    what: 'One key for each piece, so you never cycle through them. Turbo Building keeps placing while you hold Place.', why: 'Fewer presses between seeing a shot and having a wall up.',
+    opts: [['turbo', 'Turbo Building', 'on', true, 0, 'Fortnite\u2019s own setting. Hold Place to keep building.', 1], ['choice', 'Reset building choice', 'on', true, 0, 'Always starts on a wall.', 1], ['preedit', 'Disable pre-edit option', 'on', true, 0, 'Stops edits on pieces you have not placed yet.', 1]],
+    kbm: ['Wall and stairs on your two easiest inputs.', 'Thumb buttons suit pieces well.'], compat: ['Every mode with building.', LABEL] },
+  pickup: { n: 'Pickup controls', g: 'Movement and building', acts: ['use'], icon: 'M4 14v5h16v-5M12 4v10M8 10l4 4 4-4',
+    what: 'The key for picking up loot, opening chests and doors.', why: 'A key you can reach while moving means less standing still.',
+    opts: [['auto', 'Auto pick up weapons', 'on', true, 0, 'Fills empty slots as you walk over weapons.', 1], ['sort', 'Auto sort consumables', 'on', true, 0, 'Healing items go to the right side.', 1]],
+    kbm: ['E is the default and works well.'], compat: ['All modes.', LABEL, 'Rapid pickup from one held key is a macro. Press it yourself.'] },
+  kb: { n: 'Keyboard binds', g: 'Binds', icon: 'M2 6h20v12H2zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10',
+    what: 'Every action and its keys. Each has two places, like in Fortnite.', why: 'All binds in one view, with a warning when a key would do two things at once.',
+    opts: [], kbm: ['Keep your fingers on W, A and D while you build and edit.', 'Off means: Fortnite\u2019s default keys.'], compat: ['Any keyboard.', 'Turn off Snap Tap, SOCD, DKS and macros in your keyboard\u2019s app before competitive play, unless the event rules allow them.'] },
+  mouse: { n: 'Mouse binds', g: 'Binds', icon: 'M12 3a6 6 0 0 0-6 6v6a6 6 0 0 0 12 0V9a6 6 0 0 0-6-6zM12 3v7M6 10h12',
+    what: 'What the middle and thumb buttons do.', why: 'Your thumb is free while you aim, so it can place a piece or open an edit.',
+    opts: [['dpi', 'DPI', 'num', 800, [400, 3200, ''], 'Set this in your mouse maker\u2019s app.']], kbm: ['Two thumb buttons are enough: one piece and one Edit.', 'Off means: Fortnite\u2019s default buttons.'],
+    compat: ['Mice with thumb buttons. Leave them on Back and Forward in the mouse maker\u2019s app.', 'No macros saved in the mouse\u2019s memory.'] },
+  wheel: { n: 'Scroll wheel', g: 'Binds', icon: 'M9 3h6v18H9zM12 8v5M10 6l2-2 2 2M10 18l2 2 2-2',
+    what: 'One action for scrolling up and one for scrolling down.', why: 'Popular for Reset, because a scroll is quicker than a click.',
+    opts: [], kbm: ['Up: Reset. Down: free, or Use.', 'A wheel with clear steps works better than a free-spinning one.', 'Off means: the wheel has no custom action.'], compat: ['Any mouse with a wheel.', 'One action for each direction.'] },
+  cross: { n: 'Custom crosshair', g: 'Tools', icon: 'M12 3v6M12 15v6M3 12h6M15 12h6',
+    what: 'Design a crosshair and see it on light and dark ground.', why: 'Find a colour and size your eyes pick up fast.',
+    opts: [['color', 'Colour', 'color', '#ff6ae6'], ['size', 'Line length', 'num', 10, [0, 30, ' px']], ['gap', 'Gap', 'num', 5, [0, 20, ' px']], ['thick', 'Thickness', 'num', 2, [1, 8, ' px']], ['dot', 'Centre dot', 'on', true], ['outline', 'Black outline', 'on', true]],
+    kbm: ['Bright pink, cyan or green stands out on most maps.'], compat: ['Fortnite cannot load a crosshair file, so this is a design and preview tool.', 'It never draws over the game. For that, use the crosshair in your monitor\u2019s own menu.'] },
+  kbrate: { n: 'Keyboard polling rate', g: 'Tools', icon: 'M3 17h4l3-10 4 13 3-8h4',
+    what: 'How often the keyboard reports to the PC. 1000 Hz means every 1 ms.', why: 'A higher rate means less waiting before a press is seen.',
+    opts: [['hz', 'Your target', 'pick', '1000', RATES, 'Set it in your keyboard maker\u2019s app.']], kbm: ['1000 Hz is enough. Above that the gain is under half a millisecond.'],
+    compat: ['A basic keyboard often runs at 125 Hz.', 'The test shows a lowest possible value and can confirm rates up to about 1000 Hz.'] },
+  mrate: { n: 'Mouse polling rate', g: 'Tools', icon: 'M4 18a8 8 0 1 1 16 0M12 18l4-6',
+    what: 'How often the mouse reports its movement.', why: 'More reports make fast aim smoother.',
+    opts: [['hz', 'Your target', 'pick', '1000', RATES, 'Set it in your mouse maker\u2019s app.']], kbm: ['1000 Hz suits nearly every PC. 4000 and 8000 Hz load the processor and can cost FPS.'],
+    compat: ['Bluetooth mice usually stay near 125 Hz.', 'Use the tester in the main Shadow Tweaks app for an exact reading: it uses raw input.'] },
+  delay: { n: 'Input latency', g: 'Tools', icon: 'M12 6v6l4 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z',
+    what: 'Adds up where the delay between your press and the picture comes from.', why: 'Shows which part is worth improving first.',
+    opts: [['fps', 'FPS in Fortnite', 'num', 144, [30, 500, '']], ['hz', 'Monitor refresh rate', 'num', 144, [60, 540, ' Hz']]],
+    kbm: ['Keep FPS steady at or above the refresh rate.', 'Turn V-Sync off in Fortnite.'], compat: ['The bars are an average worked out from your numbers, not a measurement of Fortnite.', 'The live test measures this app only.'] }
+}
+const optDefaults = id => Object.fromEntries(F[id].opts.map(o => [o[0], o[3]]))
+const CUSTOM = { wall: ['KeyQ'], floor: ['Mouse4'], stairs: ['Mouse3'], roof: ['KeyC'], edit: ['KeyF'], pickaxe: ['KeyX'], resetEdit: ['Mouse2', 'WheelUp'] }
+const PRESETS = {
+  build: { name: 'Build Mode', text: 'Fast walls and ramps. Thumb buttons place the floor and stairs.', binds: CUSTOM },
+  edit: { name: 'Edit Mode', text: 'Two Edit keys to take turns with, and Reset on the wheel.', binds: { ...CUSTOM, stairs: ['KeyV'], edit: ['KeyF', 'Mouse3'] }, opts: { drag: { sens: 90 } } },
+  free: { name: 'Freebuild', text: 'For building practice: every piece on its own easy key, with a second Jump key.', binds: { ...CUSTOM, jump: ['Space', 'WheelDown'], trap: [] } },
+  creative: { name: 'Creative', text: 'For maps and drills, with longer practice sets.', binds: CUSTOM, opts: { infinite: { reps: 40 } } },
+  zero: { name: 'Zero Build', text: 'No building or editing. Thumb buttons go to items and pickup.', off: Object.keys(F).filter(k => F[k].build), binds: { use: ['KeyE', 'Mouse3'], pickaxe: ['KeyF', 'Mouse4'] } }
+}
+const NAV = { Overview: [['home', 'Home', 'M4 11l8-7 8 7v9h-5v-6H9v6H4z'], ['profiles', 'Profiles', 'M12 3l9 5-9 5-9-5zM3 13l9 5 9-5'], ['sheet', 'Bind sheet', 'M6 3h12v18H6zM9 8h6M9 12h6M9 16h4']] }
+for (const [id, f] of Object.entries(F)) (NAV[f.g] ||= []).push([id, f.n, f.icon])
+
+// ---- State ----------------------------------------------------------------
+const clone = o => JSON.parse(JSON.stringify(o))
+const make = (base, name) => {
+  const p = PRESETS[base]
+  return { base, name: name || p.name,
+    on: Object.fromEntries(Object.keys(F).map(k => [k, !p.off?.includes(k)])),
+    opts: Object.fromEntries(Object.keys(F).map(k => [k, { ...optDefaults(k), ...p.opts?.[k] }])),
+    binds: Object.fromEntries(Object.keys(ACTIONS).map(a => [a, [...(p.binds[a] || ACTIONS[a][2])]])) }
+}
+const okKey = k => typeof k === 'string' && /^[A-Za-z][A-Za-z0-9]{0,24}$/.test(k)
+const okOpt = (o, v) => o[2] === 'on' ? typeof v === 'boolean' : o[2] === 'pick' ? o[4].includes(v) : o[2] === 'color' ? /^#[0-9a-f]{6}$/i.test(v) : typeof v === 'number' && v >= o[4][0] && v <= o[4][1]
+// Saved or pasted profiles are not trusted: anything unknown falls back to the preset.
+const clean = raw => {
+  if (!raw || typeof raw !== 'object' || !Object.hasOwn(PRESETS, raw.base)) return null
+  const p = make(raw.base, String(raw.name || PRESETS[raw.base].name).slice(0, 40))
+  for (const k in F) {
+    if (typeof raw.on?.[k] === 'boolean') p.on[k] = raw.on[k]
+    for (const o of F[k].opts) if (okOpt(o, raw.opts?.[k]?.[o[0]])) p.opts[k][o[0]] = raw.opts[k][o[0]]
+  }
+  for (const a in ACTIONS) if (Array.isArray(raw.binds?.[a])) p.binds[a] = [...new Set(raw.binds[a].filter(okKey))].slice(0, 2)
+  return p
+}
+const STORE = 'shadowtweaks-kbm'
+const fresh = () => ({ cur: 'build', list: Object.fromEntries(Object.keys(PRESETS).map(k => [k, make(k)])) })
+const load = raw => {
+  const s = fresh()
+  for (const [id, p] of Object.entries(raw?.list || {})) { const c = /^\w{1,20}$/.test(id) && clean(p); if (c) s.list[id] = c }
+  if (Object.hasOwn(s.list, raw?.cur)) s.cur = raw.cur
+  return s
+}
+let S = fresh(), page = 'home', past = []
+try { S = load(JSON.parse(localStorage.getItem(STORE))) } catch { }
+const P = () => S.list[S.cur]
+const say = t => { $('#status').textContent = t }
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(S)) } catch { say('This browser does not allow saving. Copy your profile from the Profiles page to keep it.') } }
+const change = (text, fn) => { past.push(JSON.stringify(S)); if (past.length > 50) past.shift(); fn(); say(text); save(); draw() }
+
+// ---- Binds ----------------------------------------------------------------
+const dev = k => k.startsWith('Mouse') ? 'mouse' : k.startsWith('Wheel') ? 'wheel' : 'kb'
+const NAMES = { Mouse0: 'Left click', Mouse1: 'Middle click', Mouse2: 'Right click', Mouse3: 'Mouse 4', Mouse4: 'Mouse 5', WheelUp: 'Wheel up', WheelDown: 'Wheel down', ShiftLeft: 'L Shift', ShiftRight: 'R Shift', ControlLeft: 'L Ctrl', ControlRight: 'R Ctrl', AltLeft: 'L Alt', AltRight: 'R Alt', CapsLock: 'Caps', Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/' }
+const label = k => NAMES[k] || k.replace(/^(Key|Digit)/, '').replace(/^Arrow/, 'Arrow ').replace(/^Numpad/, 'Num ')
+// An action is in use unless every feature that needs it is off.
+const inUse = (a, p = P()) => { const own = Object.keys(F).filter(k => F[k].acts?.includes(a)); return !own.length || own.some(k => p.on[k]) || !F[own[0]].build }
+// With a device's custom binds off, that device uses Fortnite's defaults.
+const keysOf = (a, p = P()) => [...new Set([...ACTIONS[a][2].filter(k => !p.on[dev(k)]), ...p.binds[a].filter(k => p.on[dev(k)])])]
+const overlap = (a, b) => [...ACTIONS[a][1]].some(c => ACTIONS[b][1].includes(c))
+const clashes = (p = P()) => {
+  const ids = Object.keys(ACTIONS).filter(a => inUse(a, p)), out = []
+  ids.forEach((a, i) => ids.slice(i + 1).forEach(b => { if (overlap(a, b)) for (const k of keysOf(a, p)) if (keysOf(b, p).includes(k)) out.push([k, a, b]) }))
+  return out
+}
+const actionsOn = k => Object.keys(ACTIONS).filter(a => inUse(a) && keysOf(a).includes(k))
+// One input, one action: the key leaves any action it would overlap with.
+const assign = (a, slot, key) => {
+  const p = P(), lost = Object.keys(ACTIONS).filter(b => b !== a && inUse(b, p) && overlap(a, b) && p.binds[b].includes(key))
+  change(`${ACTIONS[a][0]}: ${label(key)}.` + (lost.length ? ` Removed from ${lost.map(b => ACTIONS[b][0]).join(', ')}: one input does one action.` : ''), () => {
+    for (const b of lost) p.binds[b] = p.binds[b].filter(k => k !== key)
+    const l = p.binds[a].filter((k, i) => k !== key || i === slot)
+    l[Math.min(slot, l.length)] = key
+    p.binds[a] = l
+    p.on[dev(key)] = true
+  })
+}
+let hear = null
+const stopHear = text => { hear = null; if (text) say(text); draw() }
+const heard = key => { const h = hear; hear = null; assign(h.a, h.slot, key) }
+addEventListener('keydown', e => {
+  if (!hear) return
+  e.preventDefault(); e.stopPropagation()
+  if (e.code === 'Escape') return stopHear('Nothing changed.')
+  if (e.code === 'Backspace' || e.code === 'Delete') {
+    const h = hear; hear = null
+    return change(`${ACTIONS[h.a][0]}: key removed.`, () => P().binds[h.a].splice(h.slot, 1))
+  }
+  if (/^(Meta|OS)/.test(e.code) || !okKey(e.code)) return say('That key cannot be used. Press another one.')
+  heard(e.code)
+}, true)
+addEventListener('mousedown', e => { if (!hear) return; e.preventDefault(); e.stopPropagation(); swallow = true; heard('Mouse' + e.button) }, true)
+let swallow = false
+// The click that set a bind must not also press a button, open a menu or go back a page.
+for (const t of ['mouseup', 'click', 'auxclick', 'contextmenu']) addEventListener(t, e => {
+  if (swallow || (t === 'mouseup' && e.button > 2)) { e.preventDefault(); e.stopPropagation() }
+  if (t === 'mouseup') setTimeout(() => { swallow = false }, 60)
+}, true)
+addEventListener('wheel', e => { if (hear && e.deltaY) { e.preventDefault(); heard(e.deltaY < 0 ? 'WheelUp' : 'WheelDown') } }, { capture: true, passive: false })
+addEventListener('blur', () => { if (hear) stopHear('Nothing changed.') })
+
+// ---- Pieces of a page -----------------------------------------------------
+const icon = d => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`
+const keyBtns = a => `<div class="keys">${[0, 1].map(i => {
+  const k = P().binds[a][i], on = hear?.a === a && hear.slot === i
+  return `<button class="key ${on ? 'listen' : k ? '' : 'none'}" data-key="${a}" data-slot="${i}" aria-label="${esc(ACTIONS[a][0])}, key ${i + 1}: ${k ? esc(label(k)) : 'none'}">${on ? 'Press...' : k ? esc(label(k)) : 'Add key'}</button>` }).join('')}</div>`
+const bindRow = a => `<div class="opt"><div>${ACTIONS[a][0]}${inUse(a) ? '' : '<small>Not used in this profile</small>'}</div>${keyBtns(a)}</div>`
+const optRow = (f, [id, name, type, , c, hint]) => {
+  const v = P().opts[f][id], at = `id="o-${f}-${id}" data-opt="${id}"`
+  const ctl = type === 'on' ? `<span class="sw"><input type="checkbox" ${at} ${v ? 'checked' : ''}></span>`
+    : type === 'pick' ? `<select ${at}>${c.map(x => `<option ${x === v ? 'selected' : ''}>${x}</option>`).join('')}</select>`
+    : type === 'color' ? `<input type="color" ${at} value="${v}">`
+    : `<span class="row"><input type="range" ${at} min="${c[0]}" max="${c[1]}" value="${v}"><output>${v}${c[2]}</output></span>`
+  return `<div class="opt"><div><label for="o-${f}-${id}">${name}</label>${hint ? `<small>${hint}</small>` : ''}</div>${ctl}</div>`
+}
+const list = l => `<ul>${l.map(x => `<li>${x}</li>`).join('')}</ul>`
+const LAYOUT = [
+  ['Escape:Esc', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus', 'Equal', 'Backspace:Back:2'],
+  ['Tab:Tab:1.5', ...[...'QWERTYUIOP'].map(c => 'Key' + c), 'BracketLeft', 'BracketRight', 'Backslash:\\:1.5'],
+  ['CapsLock:Caps:1.8', ...[...'ASDFGHJKL'].map(c => 'Key' + c), 'Semicolon', 'Quote', 'Enter:Enter:2.2'],
+  ['ShiftLeft:Shift:2.3', ...[...'ZXCVBNM'].map(c => 'Key' + c), 'Comma', 'Period', 'Slash', 'ShiftRight:Shift:2.7'],
+  ['ControlLeft:Ctrl:1.4', 'MetaLeft:Win:1.2', 'AltLeft:Alt:1.2', 'Space: :6.4', 'AltRight:Alt:1.2', 'ControlRight:Ctrl:1.4']]
+const board = live => {
+  const bad = new Set(clashes().map(c => c[0]))
+  return `<div class="kb" ${live ? '' : 'aria-hidden="true"'}>${LAYOUT.map(r => `<div>${r.map(x => {
+    const [k, t, w] = x.split(':'), acts = actionsOn(k), cls = bad.has(k) ? 'clash' : acts.length ? 'hit' : '', tip = acts.map(a => ACTIONS[a][0]).join(', ') || 'Free'
+    const tag = live ? 'button' : 'span'
+    return `<${tag} class="${cls}" style="--w:${w || 1}" ${live ? `data-tell="${esc(label(k))}: ${esc(tip)}" title="${esc(tip)}"` : ''}>${esc(t ?? label(k))}</${tag}>` }).join('')}</div>`).join('')}</div>`
+}
+const clashNote = () => { const c = clashes(); return c.length ? `<div class="note"><b>One input, two actions</b>${list(c.map(([k, a, b]) => `${esc(label(k))}: ${ACTIONS[a][0]} and ${ACTIONS[b][0]}`))}</div>` : '' }
+// The wheel and extra buttons take one action each.
+const pickAction = k => `<div class="opt"><div><label for="b-${k}">${label(k)}</label></div><select id="b-${k}" data-input="${k}"><option value="">Nothing</option>${Object.keys(ACTIONS).map(a => `<option value="${a}" ${P().binds[a].includes(k) ? 'selected' : ''}>${ACTIONS[a][0]}</option>`).join('')}</select></div>`
+const crossSvg = o => {
+  const s = o.size, g = o.gap, t = o.thick, r = (x, y, w, h) => `<rect x="${x}" y="${y}" width="${w}" height="${h}"/>`
+  const parts = (s ? r(-t / 2, -g - s, t, s) + r(-t / 2, g, t, s) + r(-g - s, -t / 2, s, t) + r(g, -t / 2, s, t) : '') + (o.dot ? r(-t / 2, -t / 2, t, t) : '')
+  return (o.outline ? `<g fill="#000" stroke="#000" stroke-width="2">${parts}</g>` : '') + `<g fill="${o.color}">${parts}</g>`
+}
+const delayParts = () => { const o = P().opts; return [['Keyboard report', 500 / o.kbrate.hz], ['Mouse report', 500 / o.mrate.hz], ['Game frame', 1500 / o.delay.fps], ['Monitor refresh', 500 / o.delay.hz]] }
+
+const TOOL = {
+  kb: () => `<section class="card wide"><h3>Your keyboard</h3>${board(true)}<p class="small muted">Pink keys are in use. Click one to see its action.</p>${clashNote()}</section>
+    <section class="card wide"><h3>All actions</h3><div class="grid" style="margin:0;column-gap:34px;row-gap:0">${Object.keys(ACTIONS).map(bindRow).join('')}</div></section>`,
+  mouse: () => `<section class="card"><h3>Buttons</h3>${['Mouse1', 'Mouse3', 'Mouse4'].map(pickAction).join('')}
+    ${['Mouse0', 'Mouse2'].map(k => `<div class="opt"><div>${label(k)}<small>${actionsOn(k).map(a => ACTIONS[a][0]).join(', ') || 'Nothing'}</small></div></div>`).join('')}
+    <p class="small muted">Left and right click change with combat, build and edit. Set them on the Keyboard binds page.</p></section>`,
+  wheel: () => `<section class="card"><h3>Directions</h3>${['WheelUp', 'WheelDown'].map(pickAction).join('')}</section>`,
+  cross: () => `<section class="card"><h3>Preview</h3><svg class="scene" id="scene" viewBox="0 0 320 200" role="img" aria-label="Crosshair on a dark and a light background"><path fill="#1c2b4a" d="M0 0h160v200H0z"/><path fill="#cfe3f2" d="M160 0h160v200H160z"/><path fill="#26402f" d="M0 150l60-22 100 12v60H0z"/><path fill="#8fbf7a" d="M160 140l90-16 70 22v54H160z"/><g transform="translate(80 100)">${crossSvg(P().opts.cross)}</g><g transform="translate(240 100)">${crossSvg(P().opts.cross)}</g></svg></section>`,
+  kbrate: () => `<section class="card"><h3>Test</h3><button class="pad" data-test="kb"><span><span class="big" id="kbout">Click here</span><br><span id="kbtext">Then roll your fingers over many keys at once, as fast as you can.</span></span></button></section>`,
+  mrate: () => `<section class="card"><h3>Test</h3><div class="pad" id="mpad"><span><span class="big" id="mout">Move here</span><br><span id="mtext">Move your mouse in fast circles inside this box.</span></span></div></section>`,
+  delay: () => { const d = delayParts(), sum = d[0][1] + d[2][1] + d[3][1], max = Math.max(...d.map(x => x[1]))
+    return `<section class="card"><h3>Average wait</h3><div class="big">${sum.toFixed(1)} ms</div><p class="small muted">For a key press. The parts of the PC and game that cannot be known from here come on top.</p>${d.map(([n, v]) => `<div style="margin-top:11px"><div class="row" style="justify-content:space-between"><span>${n}</span><span>${v.toFixed(2)} ms</span></div><div class="bar"><i style="width:${v / max * 100}%"></i></div></div>`).join('')}</section>
+    <section class="card"><h3>Live test</h3><button class="pad" data-test="delay"><span><span class="big" id="dout">Click or press a key</span><br><span id="dtext">Shows how long this app waits for your input and the next picture.</span></span></button></section>` }
+}
+const featurePage = id => {
+  const f = F[id], p = P(), idle = f.build && p.base === 'zero'
+  return `<div class="head">${icon(f.icon)}<h1>${f.n}</h1><label class="sw"><input type="checkbox" id="on" ${p.on[id] ? 'checked' : ''}> <span>${p.on[id] ? 'On' : 'Off'} in ${esc(p.name)}</span></label></div>
+  ${idle ? '<div class="note">Zero Build has no building or editing, so this does nothing there.</div>' : ''}
+  <fieldset ${p.on[id] ? '' : 'disabled'}><div class="grid">
+    <section class="card"><h3>What it does</h3><p>${f.what}</p><p class="muted">${f.why}</p></section>
+    ${TOOL[id]?.() || ''}
+    ${f.opts.length ? `<section class="card"><h3>Options</h3>${f.opts.map(o => optRow(id, o)).join('')}</section>` : ''}
+    ${f.acts ? `<section class="card"><h3>Keys</h3>${f.acts.map(bindRow).join('')}<p class="small muted">Click a key, then press a key, mouse button or scroll. Esc cancels, Backspace removes.</p></section>` : ''}
+    <section class="card"><h3>Good keyboard and mouse settings</h3>${list(f.kbm)}</section>
+    <section class="card"><h3>Compatibility</h3>${list(f.compat)}${f.g !== 'Tools' ? `<p class="small" style="color:var(--ok)">${RULE}</p>` : ''}</section>
+  </div></fieldset>`
+}
+const sheet = () => {
+  const p = P(), out = [`SHADOW TWEAKS KBM: ${p.name}`, '', 'KEYS (Fortnite > Settings > Keyboard Controls)']
+  for (const a in ACTIONS) if (inUse(a)) out.push(`${ACTIONS[a][0]}: ${keysOf(a).map(label).join(' or ') || 'none'}`)
+  out.push('', 'SETTINGS (Fortnite > Settings)')
+  for (const k in F) if (p.on[k]) for (const o of F[k].opts) if (o[6]) { const v = p.opts[k][o[0]]; out.push(`${o[1]}: ${v === true ? 'On' : v === false ? 'Off' : v + (o[4][2] || '')}`) }
+  out.push('', 'MOUSE AND KEYBOARD APP')
+  if (p.on.mouse) out.push(`DPI: ${p.opts.mouse.dpi}`)
+  if (p.on.kbrate) out.push(`Keyboard polling rate: ${p.opts.kbrate.hz} Hz`)
+  if (p.on.mrate) out.push(`Mouse polling rate: ${p.opts.mrate.hz} Hz`)
+  return out.join('\n')
+}
+const PAGES = {
+  home: () => { const p = P(), on = Object.values(p.on).filter(Boolean).length, c = clashes().length
+    return `<section class="card hero"><div><h1>Your keys.<span>Your edits.</span></h1><p>${esc(p.name)}: ${esc(PRESETS[p.base].text)} Every press is yours: one input, one action.</p>
+      <div class="row"><button class="btn main" data-go="sheet">Open bind sheet</button><button class="btn" data-go="kb">Change keys</button><button class="btn" data-go="profiles">Pick a profile</button></div>
+      <div class="stats"><div><b>${on}</b><span>features on</span></div><div><b>${Object.keys(ACTIONS).filter(a => inUse(a) && keysOf(a).length).length}</b><span>actions with a key</span></div><div><b>${c}</b><span>key conflicts</span></div></div></div>
+      <div class="stage">${board(false)}</div></section>${clashNote()}
+      <div class="grid">${Object.entries(NAV).slice(1).map(([g, l]) => `<section class="card"><h3>${g}</h3>${l.map(([id, n]) => `<div class="opt"><button class="btn" style="flex:1" data-go="${id}">${icon(F[id].icon)}${n}</button><label class="sw"><input type="checkbox" data-on="${id}" aria-label="${n}" ${p.on[id] ? 'checked' : ''}></label></div>`).join('')}</section>`).join('')}</div>` },
+  profiles: () => `<div class="head"><h1>Profiles</h1></div><p class="muted">Each profile keeps its own keys, switches and settings.</p>
+    <div class="grid">${Object.entries(S.list).map(([id, p]) => `<section class="card prof ${id === S.cur ? 'cur' : ''}"><h3 style="margin:0">${esc(p.name)}</h3><p class="muted">${PRESETS[id] ? PRESETS[id].text : 'Your own, based on ' + PRESETS[p.base].name + '.'}</p><div class="row">${id === S.cur ? '<span class="tag ok">In use</span>' : `<button class="btn main" data-use="${id}">Use</button>`}${PRESETS[id] ? '' : `<button class="btn" data-del="${id}">Delete</button>`}</div></section>`).join('')}</div>
+    <div class="grid"><section class="card"><h3>New profile</h3><p class="muted">Starts as a copy of ${esc(P().name)}.</p><div class="row" style="margin-top:12px"><input type="text" id="newname" maxlength="40" placeholder="Name" aria-label="Name of the new profile"><button class="btn main" id="add">Create</button></div></section>
+    <section class="card"><h3>Move to another PC</h3><p class="muted">Copy this profile as text, or paste one here.</p><textarea id="io" aria-label="Profile text" spellcheck="false"></textarea><div class="row" style="margin-top:10px"><button class="btn" id="export">Copy this profile</button><button class="btn" id="import">Add pasted profile</button></div></section></div>`,
+  sheet: () => `<div class="head"><h1>Bind sheet</h1><button class="btn main" id="copysheet">Copy</button></div><p class="muted">This app does not touch Fortnite. Enter these once in Fortnite\u2019s settings.</p>${clashNote()}<section class="card" style="margin-top:16px"><pre>${esc(sheet())}</pre></section>`
+}
+
+// ---- Drawing and clicks ---------------------------------------------------
+const focusKey = e => e?.id ? '#' + CSS.escape(e.id) : e?.dataset?.key ? `[data-key="${e.dataset.key}"][data-slot="${e.dataset.slot}"]` : e?.dataset?.on ? `[data-on="${e.dataset.on}"]` : e?.dataset?.go ? `[data-go="${e.dataset.go}"]` : null
+function draw(top) {
+  const f = focusKey(document.activeElement), y = $('main').scrollTop, nx = $('nav').scrollLeft
+  $('#profile').innerHTML = Object.entries(S.list).map(([id, p]) => `<option value="${id}" ${id === S.cur ? 'selected' : ''}>${esc(p.name)}</option>`).join('')
+  $('#undo').disabled = !past.length
+  $('nav').innerHTML = Object.entries(NAV).map(([g, l]) => `<h2>${g}</h2>` + l.map(([id, n, d]) => `<button data-go="${id}" ${id === page ? 'aria-current="page"' : ''}>${icon(d)}${n}${F[id] ? `<span class="st ${P().on[id] ? 'on' : ''}"></span>` : ''}</button>`).join('')).join('')
+  $('main').innerHTML = F[page] ? featurePage(page) : PAGES[page]()
+  $('main').scrollTop = top ? 0 : y; $('nav').scrollLeft = nx
+  if (f) $(f)?.focus({ preventScroll: true })
+  if (page === 'mrate') mouseTest()
+}
+const copy = (text, done) => navigator.clipboard.writeText(text).then(() => say(done), () => say('Copying was blocked. Select the text and press Ctrl+C.'))
+const go = id => { page = id; test = null; draw(true); if (innerWidth <= 760) scrollTo(0, 0) }
+let test = null, times = [], gaps = [], sumDelay = []
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return
+  const d = b.dataset
+  if (d.go) go(d.go)
+  else if (d.key) { hear = { a: d.key, slot: +d.slot }; say(`${ACTIONS[d.key][0]}: press a key, mouse button or scroll. Esc cancels, Backspace removes.`); draw() }
+  else if (d.tell) say(d.tell)
+  else if (d.use) change(`${S.list[d.use].name} is in use.`, () => { S.cur = d.use })
+  else if (d.del) change(`${S.list[d.del].name} deleted. "Undo last change" brings it back.`, () => { delete S.list[d.del]; if (S.cur === d.del) S.cur = 'build' })
+  else if (d.test) { if (test !== d.test) { test = d.test; times = []; gaps = []; sumDelay = [] } if (test === 'delay') measure(e) }
+  else if (b.id === 'undo') { S = JSON.parse(past.pop()); say('Last change undone.'); save(); draw() }
+  else if (b.id === 'reset') change(`${P().name} is back to its start settings. "Undo last change" brings yours back.`, () => { S.list[S.cur] = make(P().base, P().name) })
+  else if (b.id === 'add') { const n = $('#newname').value.trim(); if (!n) return say('Type a name first.'); addProfile({ ...clone(P()), name: n }) }
+  else if (b.id === 'export') { const t = JSON.stringify(P()); $('#io').value = t; copy(t, 'Profile copied.') }
+  else if (b.id === 'import') { let p = null; try { p = clean(JSON.parse($('#io').value)) } catch { } p ? addProfile(p) : say('That is not a Shadow Tweaks KBM profile.') }
+  else if (b.id === 'copysheet') copy(sheet(), 'Bind sheet copied.')
+})
+const addProfile = p => change(`${p.name} added and in use.`, () => { const id = 'c' + Date.now(); S.list[id] = p; S.cur = id })
+document.addEventListener('change', e => {
+  const t = e.target
+  if (t.id === 'profile') change(`${S.list[t.value].name} is in use.`, () => { S.cur = t.value })
+  else if (t.id === 'on' || t.dataset.on) { const id = t.dataset.on || page; change(`${F[id].n} is ${t.checked ? 'on' : 'off'}.`, () => { P().on[id] = t.checked }) }
+  else if (t.dataset.opt) { const o = F[page].opts.find(x => x[0] === t.dataset.opt), v = o[2] === 'on' ? t.checked : o[2] === 'num' ? +t.value : t.value; change(`${o[1]} changed.`, () => { P().opts[page][o[0]] = v }) }
+  else if (t.dataset.input) {
+    const k = t.dataset.input, a = t.value
+    if (a) { const others = Object.keys(ACTIONS).filter(b => b !== a && P().binds[b].includes(k)); change(`${label(k)}: ${ACTIONS[a][0]}.`, () => { for (const b of others) P().binds[b] = P().binds[b].filter(x => x !== k); if (!P().binds[a].includes(k)) P().binds[a] = [...P().binds[a].slice(0, 1), k] }) }
+    else change(`${label(k)}: nothing.`, () => { for (const b in ACTIONS) P().binds[b] = P().binds[b].filter(x => x !== k) })
+  }
+})
+document.addEventListener('input', e => {
+  const t = e.target; if (t.type !== 'range' && t.type !== 'color') return
+  const o = F[page].opts.find(x => x[0] === t.dataset.opt)
+  if (t.type === 'range') t.nextElementSibling.textContent = t.value + o[4][2]
+  if (page === 'cross') { const c = { ...P().opts.cross, [o[0]]: t.type === 'range' ? +t.value : t.value }; document.querySelectorAll('#scene>g').forEach(g => { g.innerHTML = crossSvg(c) }) }
+})
+
+// ---- Tests ----------------------------------------------------------------
+const rateFrom = gap => RATES.map(Number).filter(r => r <= 1000 && 1000 / r >= gap * .8).pop() || 125
+function kbEvent(e) {
+  if (test !== 'kb' || page !== 'kbrate' || e.repeat) return
+  if (e.code === 'Tab' && !times.length) return
+  e.preventDefault()
+  const last = times.at(-1); times.push(e.timeStamp)
+  // Gaps under 0.5 ms are two keys from the same report, so they say nothing about the rate.
+  if (last !== undefined && e.timeStamp - last >= .5) gaps.push(e.timeStamp - last)
+  if (gaps.length < 10) { $('#kbout').textContent = '...'; return }
+  const g = Math.min(...gaps)
+  $('#kbout').textContent = `${rateFrom(g)} Hz or more`
+  $('#kbtext').textContent = `Shortest time between two reports: ${g.toFixed(1)} ms, from ${gaps.length} key changes. Keep rolling: it can only go up.`
+}
+addEventListener('keydown', kbEvent); addEventListener('keyup', kbEvent)
+function mouseTest() {
+  const pad = $('#mpad'); let t = [], peak = 0, shown = 0
+  pad.onpointermove = e => {
+    if (e.pointerType !== 'mouse') { $('#mtext').textContent = 'This test needs a mouse.'; return }
+    if (!P().on.mrate) return
+    const now = e.timeStamp
+    for (const c of e.getCoalescedEvents?.() || [e]) t.push(c.timeStamp)
+    t = t.filter(x => now - x < 500)
+    if (now - shown < 150 || now - t[0] < 300) return
+    shown = now
+    const hz = Math.round((t.length - 1) * 1000 / (t.at(-1) - t[0])); peak = Math.max(peak, hz)
+    $('#mout').textContent = `${hz} Hz`; $('#mtext').textContent = `Highest: ${peak} Hz. Keep moving fast.`
+  }
+}
+function measure(e) {
+  const at = e.timeStamp, got = performance.now()
+  requestAnimationFrame(() => setTimeout(() => {
+    if (!$('#dout')) return
+    sumDelay.push(performance.now() - at); if (sumDelay.length > 50) sumDelay.shift()
+    $('#dout').textContent = `${(sumDelay.reduce((a, b) => a + b) / sumDelay.length).toFixed(1)} ms`
+    $('#dtext').textContent = `Average of ${sumDelay.length}. Last input reached the app in ${(got - at).toFixed(1)} ms.`
+  }))
+}
+addEventListener('keydown', e => { if (test === 'delay' && page === 'delay' && !e.repeat && !['Tab', 'Enter', 'Space'].includes(e.code)) measure(e) })
+
+window.KBM = { clashes, make, clean, sheet, PRESETS, F, get state() { return S } }
+draw()
+}
+</script>
+</body>
+</html>
