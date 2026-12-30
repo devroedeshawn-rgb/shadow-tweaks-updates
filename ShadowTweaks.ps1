@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 5.4
+    Shadow Tweaks 5.8
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -12,6 +12,8 @@ param(
     [switch]$UndoAll         # put everything back without opening the window (used by the uninstaller)
 )
 Set-StrictMode -Off
+# On Turkish Windows "INTEL" is not like "intel", and every I fell out of a key. So the whole app, with all its threads, compares and writes numbers the English way.
+$en = [Globalization.CultureInfo]::GetCultureInfo('en-US'); [Globalization.CultureInfo]::DefaultThreadCurrentCulture = $en; [Threading.Thread]::CurrentThread.CurrentCulture = $en
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -52,12 +54,14 @@ $Global:STUpdateCode = {
 
     if ([Text.Encoding]::ASCII.GetString((Read-STWeb "${Url}update.txt" 4096)) -notmatch '^(\d+(?:\.\d+)+)\s+([0-9a-f]{64})\s+([A-Za-z0-9+/=]+)\s*$') { throw 'The update list cannot be read.' }
     $v = $Matches[1]; $hash = $Matches[2]; $sign = [Convert]::FromBase64String($Matches[3])
-    if ([version]$v -le (Get-STScriptVersion ([IO.File]::ReadAllText($File)))) { return }
+    function Get-STSum([byte[]]$Bytes) { $sha = [Security.Cryptography.SHA256]::Create(); try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '' } finally { $sha.Dispose() } }
+    $own = [IO.File]::ReadAllBytes($File); $have = Get-STScriptVersion ([Text.Encoding]::UTF8.GetString($own).TrimStart([char]0xFEFF))
+    # The same version with other content is a damaged or changed file: the original goes back in its place.
+    if ([version]$v -lt $have -or ([version]$v -eq $have -and (Get-STSum $own) -eq $hash)) { return }
     $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
     try { $rsa.FromXmlString($Public); if (-not $rsa.VerifyData([Text.Encoding]::ASCII.GetBytes("ShadowTweaksUpdate|$v|$hash"), 'SHA256', $sign)) { throw 'The update is not signed with the right key.' } } finally { $rsa.Dispose() }
     $b = Read-STWeb "${Url}ShadowTweaks.ps1" 20971520
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { if (([BitConverter]::ToString($sha.ComputeHash($b)) -replace '-', '') -ne $hash) { throw 'The download is not complete or not the right file.' } } finally { $sha.Dispose() }
+    if ((Get-STSum $b) -ne $hash) { throw 'The download is not complete or not the right file.' }
     # Both would make an app that cannot start or that updates again at every start.
     $text = [Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF); $bad = $null
     if ((Get-STScriptVersion $text) -ne [version]$v) { throw 'The new file has another version than the update list.' }
@@ -70,6 +74,7 @@ $Global:STUpdateCode = {
     # The list of installed apps in Windows shows the version too.
     $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ShadowTweaks'
     try { if ([string](Get-ItemProperty -LiteralPath $k -ErrorAction Stop).InstallLocation -eq (Split-Path $File)) { Set-ItemProperty -LiteralPath $k -Name DisplayVersion -Value $v -ErrorAction Stop } } catch { }
+    if ([version]$v -eq $have) { return "repair of $v" }
     return $v
 }
 function Start-STUpdate {
@@ -262,15 +267,22 @@ public static class ShadowPc
 // way there and back, also on a route where something in between opens the connection by itself.
 public class ShadowRoute {
     string host; int port; byte[] ask; readonly byte[] buf = new byte[8192]; System.Net.Sockets.Socket s; System.IO.Stream io; bool single; volatile bool moved;
-    System.Net.IPAddress ip; volatile bool run; readonly object gate = new object(); readonly List<double> last = new List<double>(); int count, lost, spikes; double sum;
+    System.Net.IPAddress ip; volatile bool run; readonly object gate = new object(); readonly List<double> last = new List<double>(); int count, lost, spikes, pairs; double sum, shake, before = -1;
     // The router of the home network. Empty: it is not watched.
     public volatile string Home = ""; readonly List<double> home = new List<double>(); int hLost, hAll, atHome, atPc;
     System.Net.NetworkInformation.NetworkInterface[] nics; long rx = -1, tx; readonly Stopwatch tick = new Stopwatch();
     public ShadowRoute(string toHost, int toPort) { host = toHost; port = toPort; ask = System.Text.Encoding.ASCII.GetBytes("GET /ping HTTP/1.1\r\nHost: " + host + "\r\nConnection: keep-alive\r\n\r\n"); }
     void Drop() { if (io != null) { try { io.Close(); } catch { } io = null; } if (s != null) { try { s.Close(); } catch { } s = null; } }
     // Goes on with another server, for example when this one is switched off.
-    public void Move(string toHost, int toPort) { ShadowRoute n = new ShadowRoute(toHost, toPort); lock (gate) { host = n.host; port = n.port; ask = n.ask; last.Clear(); moved = true; } }
-    static System.Net.IPAddress Find(string h) { System.Net.IPAddress a = Array.Find(System.Net.Dns.GetHostAddresses(h), delegate(System.Net.IPAddress x) { return x.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork; }); if (a == null) throw new System.IO.IOException("no address"); return a; }
+    public void Move(string toHost, int toPort) { ShadowRoute n = new ShadowRoute(toHost, toPort); lock (gate) { host = n.host; port = n.port; ask = n.ask; last.Clear(); moved = true; before = -1; } }
+    // Several names with a comma between them: the next one counts when nobody knows the one before.
+    public static System.Net.IPAddress Find(string h) {
+        string[] all = h.Split(',');
+        for (int i = 0; ; i++) {
+            try { System.Net.IPAddress a = Array.Find(System.Net.Dns.GetHostAddresses(all[i]), delegate(System.Net.IPAddress x) { return x.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork; }); if (a == null) throw new System.IO.IOException("no address"); return a; }
+            catch { if (i == all.Length - 1) throw; }
+        }
+    }
     // Port 0 is a server that answers a normal ping, like the ones Epic Games has for Fortnite.
     static double Pinged(System.Net.IPAddress a, int ms) {
         using (System.Net.NetworkInformation.Ping p = new System.Net.NetworkInformation.Ping()) {
@@ -302,6 +314,24 @@ public class ShadowRoute {
         string[] o = new string[ips.Length]; List<System.Threading.Thread> all = new List<System.Threading.Thread>(); Stopwatch w = Stopwatch.StartNew();
         for (int i = 0; i < ips.Length; i++) { int me = i; o[i] = ""; if (ips[i] == "") continue; System.Threading.Thread t = new System.Threading.Thread(delegate() { try { string n = System.Net.Dns.GetHostEntry(ips[me]).HostName; if (n != ips[me]) o[me] = n; } catch { } }); t.IsBackground = true; all.Add(t); t.Start(); }
         foreach (System.Threading.Thread t in all) t.Join((int)Math.Max(0, ms - w.ElapsedMilliseconds)); return (string[])o.Clone();
+    }
+    // Every station on the way is asked in rounds, like WinMTR does. Three numbers for each: percent without an answer (-1: it never answers), average and highest time.
+    public static double[] Loss(string host, int stations, int rounds, int gap) {
+        System.Net.IPAddress to = Find(host); double[] o = new double[stations * 3]; for (int i = 0; i < o.Length; i++) o[i] = -1;
+        List<System.Threading.Thread> all = new List<System.Threading.Thread>(); Stopwatch total = Stopwatch.StartNew();
+        for (int i = 0; i < stations; i++) {
+            int me = i; System.Threading.Thread t = new System.Threading.Thread(delegate() {
+                int no = 0, n = 0; double sum = 0, top = -1;
+                using (System.Net.NetworkInformation.Ping p = new System.Net.NetworkInformation.Ping()) for (; n < rounds && !(no == 6 && n == 6); n++) {
+                    Stopwatch w = Stopwatch.StartNew(); bool ok = false;
+                    try { System.Net.NetworkInformation.IPStatus s = p.Send(to, 1000, new byte[32], new System.Net.NetworkInformation.PingOptions(me + 1, true)).Status; ok = s == System.Net.NetworkInformation.IPStatus.Success || s == System.Net.NetworkInformation.IPStatus.TtlExpired || s == System.Net.NetworkInformation.IPStatus.TimeExceeded; } catch { }
+                    double ms = w.Elapsed.TotalMilliseconds; if (ok) { sum += ms; if (ms > top) top = ms; } else no++;
+                    if (ms < gap) System.Threading.Thread.Sleep((int)(gap - ms));
+                }
+                if (n > no) lock (o) { o[me * 3] = 100.0 * no / n; o[me * 3 + 1] = sum / (n - no); o[me * 3 + 2] = top; }
+            }); t.IsBackground = true; all.Add(t); t.Start();
+        }
+        foreach (System.Threading.Thread t in all) t.Join((int)Math.Max(0, 45000 - total.ElapsedMilliseconds)); lock (o) return (double[])o.Clone();
     }
     static System.Net.Sockets.Socket Open(System.Net.IPAddress a, int p, int ms) {
         System.Net.Sockets.Socket c = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
@@ -391,7 +421,7 @@ public class ShadowRoute {
     double[] Load() {
         double[] o = new double[2];
         try {
-            if (nics == null) nics = Array.FindAll(System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces(), delegate(System.Net.NetworkInformation.NetworkInterface n) { return n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Tunnel && n.GetIPProperties().GatewayAddresses.Count > 0; });
+            if (nics == null || nics.Length == 0) { rx = -1; nics = Array.FindAll(System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces(), delegate(System.Net.NetworkInformation.NetworkInterface n) { return n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Tunnel && n.GetIPProperties().GatewayAddresses.Count > 0; }); }
             long a = 0, b = 0; foreach (System.Net.NetworkInformation.NetworkInterface n in nics) { System.Net.NetworkInformation.IPv4InterfaceStatistics s = n.GetIPv4Statistics(); a += s.BytesReceived; b += s.BytesSent; }
             double sec = tick.Elapsed.TotalSeconds; if (rx >= 0 && sec > 0.1) { o[0] = (a - rx) * 8e-6 / sec; o[1] = (b - tx) * 8e-6 / sec; }
             rx = a; tx = b; tick.Reset(); tick.Start();
@@ -409,7 +439,7 @@ public class ShadowRoute {
                 double[] load = Load(); if (!run) break;
                 lock (gate) {
                     double mid = Middle(last.FindAll(delegate(double v) { return v >= 0; })); count++; bool bad = ms < 0;
-                    if (ms < 0) lost++; else { sum += ms; if (last.Count >= 10 && mid >= 0 && ms > mid + Math.Max(20, mid * 0.5)) { spikes++; bad = true; } }
+                    if (ms < 0) lost++; else { sum += ms; if (before >= 0) { shake += Math.Abs(ms - before); pairs++; } before = ms; if (last.Count >= 10 && mid >= 0 && ms > mid + Math.Max(20, mid * 0.5)) { spikes++; bad = true; } }
                     if (bad) { int w = Where(hv, Middle(home), home.Count, hLost, hAll, load[0], load[1]); if (w == 1) atHome++; else if (w == 2) atPc++; }
                     if (hv > -2) { hAll++; if (hv < 0) hLost++; else { home.Add(hv); if (home.Count > 60) home.RemoveAt(0); } if (hAll >= 5 && home.Count == 0) Home = ""; }
                     last.Add(ms); if (last.Count > 60) last.RemoveAt(0);
@@ -423,7 +453,42 @@ public class ShadowRoute {
     public int Count { get { lock (gate) return count; } } public int Lost { get { lock (gate) return lost; } } public int Spikes { get { lock (gate) return spikes; } }
     public int AtHome { get { lock (gate) return atHome; } } public int AtPc { get { lock (gate) return atPc; } }
     public double Average { get { lock (gate) return count > lost ? sum / (count - lost) : -1; } }
+    // For the numbers of one match, the difference of two looks: checks, lost ones, sum of the pings, spikes, sum of the changes from one answer to the next, and how many changes
+    public double[] Totals { get { lock (gate) return new double[] { count, lost, sum, spikes, shake, pairs }; } }
     public double Jitter { get { lock (gate) return Shake(last.FindAll(delegate(double v) { return v >= 0; })); } }
+}
+// Two routes at once: every packet of the tunnel goes out over both, and the answers come back over both. The copy that arrives first counts: WireGuard itself throws
+// the second one away. The 8 bytes in front tell the relay which copies belong together.
+public sealed class ShadowTwin {
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool SetThreadPriority(IntPtr t, int p);
+    readonly System.Net.Sockets.Socket near; readonly System.Net.Sockets.Socket[] far; volatile System.Net.EndPoint own; volatile bool run = true; string last; readonly long[] got = new long[2];
+    static System.Net.Sockets.Socket Make() {
+        System.Net.Sockets.Socket s = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp);
+        // Windows would end the next receive with an error when a packet before could not be delivered.
+        try { s.IOControl(unchecked((int)0x9800000C), new byte[4], null); } catch { } return s;
+    }
+    public ShadowTwin(string a, int aPort, string b, int bPort) {
+        near = Make(); near.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0)); far = new System.Net.Sockets.Socket[] { Make(), Make() };
+        far[0].Connect(System.Net.IPAddress.Parse(a), aPort); far[1].Connect(System.Net.IPAddress.Parse(b), bPort); Go(Out); Go(delegate { In(0); }); Go(delegate { In(1); });
+    }
+    // The game can use the whole processor. A packet must not wait for it, and there are only a hundred small ones a second.
+    static void Go(System.Threading.ThreadStart f) { System.Threading.Thread t = new System.Threading.Thread(delegate() { try { SetThreadPriority(GetCurrentThread(), 15); } catch { } f(); }); t.IsBackground = true; t.Start(); }
+    void Out() {
+        byte[] b = new byte[65536], id = Guid.NewGuid().ToByteArray(); Array.Copy(id, b, 8); System.Net.EndPoint from = new System.Net.IPEndPoint(System.Net.IPAddress.Any, 0);
+        while (run) try { int n = near.ReceiveFrom(b, 8, b.Length - 8, System.Net.Sockets.SocketFlags.None, ref from); own = from; foreach (System.Net.Sockets.Socket f in far) try { f.Send(b, n + 8, System.Net.Sockets.SocketFlags.None); } catch (System.Net.Sockets.SocketException) { } } catch { if (run) System.Threading.Thread.Sleep(1); }
+    }
+    void In(int i) {
+        byte[] b = new byte[65536];
+        while (run) try { int n = far[i].Receive(b); got[i]++;
+            // The start of a tunnel may reach WireGuard only once, or both sides end up with different keys.
+            if (b[0] != 4) { string s = BitConverter.ToString(b, 0, n); lock (far) { if (s == last) continue; last = s; } }
+            System.Net.EndPoint to = own; if (to != null) near.SendTo(b, n, System.Net.Sockets.SocketFlags.None, to); } catch { if (run) System.Threading.Thread.Sleep(1); }
+    }
+    public int Port { get { return ((System.Net.IPEndPoint)near.LocalEndPoint).Port; } }
+    // How many answers came back over each of the two routes
+    public long[] Got { get { return (long[])got.Clone(); } }
+    public void Stop() { run = false; near.Close(); far[0].Close(); far[1].Close(); }
 }
 public static class ShadowNative
 {
@@ -1095,7 +1160,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.4'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.8'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -1142,13 +1207,19 @@ function ConvertTo-STHash($o) {
 
 function Import-STStore {
     $f = Join-Path $ST.Data 'store.json'
-    $s = $null
-    if (Test-Path -LiteralPath $f) {
-        try { $s = ConvertTo-STHash (Get-Content -LiteralPath $f -Raw | ConvertFrom-Json) }
-        catch { Copy-Item -LiteralPath $f -Destination "$f.bad" -Force; $s = $null }
+    $s = $null; $admin = [bool]($ST.Hw -and $ST.Hw.IsAdmin)
+    # store.json.last is the list before the last change. It counts when the newest one is damaged.
+    foreach ($p in $f, "$f.last") {
+        if ($s -is [hashtable] -or -not (Test-Path -LiteralPath $p)) { continue }
+        # A virus scanner or a backup program can hold the file for a moment. Without administrator rights nobody may read it, and nothing is saved then.
+        $txt = $null; $why = $null
+        for ($i = 0; $i -lt 10 -and $null -eq $txt; $i++) { if ($i) { Start-Sleep -Milliseconds 300 }; try { $txt = [IO.File]::ReadAllText($p) } catch { $why = $_; if (-not $admin) { break } } }
+        if ($null -eq $txt) { if ($admin) { throw "The list of your changes cannot be read right now, so nothing was done: $(Get-STWhy $why)" }; continue }
+        try { $s = ConvertTo-STHash ($txt | ConvertFrom-Json -ErrorAction Stop) } catch { $s = $null }
+        if ($s -isnot [hashtable]) { try { Copy-Item -LiteralPath $p -Destination "$p.bad" -Force -ErrorAction Stop } catch { }; Write-STLog "STORE damaged: $p" }
     }
     if ($s -isnot [hashtable]) { $s = @{} }
-    foreach ($k in 'backups', 'startup', 'games', 'dns', 'refused', 'words', 'vers', 'failed', 'kept', 'boost') { if ($s[$k] -isnot [hashtable]) { $s[$k] = @{} } }
+    foreach ($k in 'backups', 'startup', 'games', 'dns', 'refused', 'words', 'vers', 'failed', 'kept', 'boost', 'routes') { if ($s[$k] -isnot [hashtable]) { $s[$k] = @{} } }
     if ($s['applied'] -isnot [System.Collections.ArrayList]) {
         $a = New-Object System.Collections.ArrayList
         foreach ($i in @($s['applied'])) { if ($i) { [void]$a.Add([string]$i) } }
@@ -1162,10 +1233,13 @@ function Import-STStore {
 }
 
 function Save-STStore {
-    $f = Join-Path $ST.Data 'store.json'
-    $tmp = "$f.tmp"
-    ($ST.Store | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $tmp -Encoding UTF8
-    Move-Item -LiteralPath $tmp -Destination $f -Force
+    $f = Join-Path $ST.Data 'store.json'; $tmp = "$f.tmp"; $enc = New-Object Text.UTF8Encoding $true
+    $b = $enc.GetPreamble() + $enc.GetBytes(($ST.Store | ConvertTo-Json -Depth 10))
+    try {
+        # Written through to the drive before it takes the old one's place, so after a power cut there is the old list or the new one, never an empty file.
+        $w = [IO.File]::Create($tmp); try { $w.Write($b, 0, $b.Length); $w.Flush($true) } finally { $w.Dispose() }
+        try { [IO.File]::Replace($tmp, $f, "$f.last") } catch { Move-Item -LiteralPath $tmp -Destination $f -Force -ErrorAction Stop }
+    } catch { if ($ST.Hw -and -not $ST.Hw.IsAdmin) { return }; throw "The list of your changes could not be saved: $(Get-STWhy $_)" }
     Set-STLineCount
 }
 # Every backup is one changed setting, except for a game's settings file, which holds several.
@@ -1174,7 +1248,7 @@ function Set-STLineCount { if (-not $Global:Sync) { return }; $n = 0; foreach ($
 # Network adapter and device lists are slow to read, so they survive a reset unless -All.
 function Reset-STCache([switch]$All) {
     $keep = @{}
-    if (-not $All) { foreach ($k in @($ST.Cache.Keys)) { if ($k -in 'Nics', 'NvDrs', 'NvOc', 'NvPower', 'Adlx', 'Igcl', 'Mp', 'GameSrc' -or $k -like 'Dev:*') { $keep[$k] = $ST.Cache[$k] } } }
+    if (-not $All) { foreach ($k in @($ST.Cache.Keys)) { if ($k -in 'Nics', 'NvDrs', 'NvOc', 'Curve', 'NvPower', 'Adlx', 'Igcl', 'Mp', 'GameSrc' -or $k -like 'Dev:*') { $keep[$k] = $ST.Cache[$k] } } }
     $ST.Cache = $keep
 }
 function Test-STBackup([string]$Key) { $ST.Store.backups.ContainsKey($Key) }
@@ -1571,11 +1645,14 @@ function Get-STCpuTune {
     }
     return @{ Min = 100; Epp = 0; Boost = 2 }
 }
-function Disable-STPowerPart($Entries) {
+function Disable-STPowerPart($Entries, [string]$Id) {
     $active = [ShadowNative]::ActiveScheme()
+    # What other tweaks that are on set too stays. The last one of them puts the old value back.
+    $held = @($ST.Tweaks | Where-Object { $_.Power -and $_.Id -ne $Id -and $ST.Store.applied -contains $_.Id } | ForEach-Object { $_.Power })
     foreach ($e in $Entries) {
         foreach ($ac in $true, $false) {
             if ($null -eq (Get-STPowerWant $e $ac)) { continue }
+            if (@($held | Where-Object { $_.Sub -eq $e.Sub -and $_.Set -eq $e.Set -and $null -ne (Get-STPowerWant $_ $ac) }).Count) { continue }
             $suffix = "|$($e.Sub)|$($e.Set)|" + $(if ($ac) { 'ac' } else { 'dc' })
             $keys = @($ST.Store.backups.Keys | Where-Object { $_.StartsWith('pwr|') -and $_.EndsWith($suffix) })
             if ($keys.Count) {
@@ -1730,10 +1807,12 @@ function Enable-STNetPart($Entries) {
     }
 }
 function Disable-STNetPart($Entries) {
-    $bad = New-Object System.Collections.ArrayList
+    $bad = New-Object System.Collections.ArrayList; $done = @{}
     foreach ($e in $Entries) {
         foreach ($x in @(Get-STNicTargets $e)) {
             $key = "net|$($x.Nic.Guid)|$($x.Kw)"
+            # Two entries can find the same setting, one by its keyword and one by its name. Its saved value is put back once.
+            if ($done[$key]) { continue }; $done[$key] = $true
             $want = $null
             if (Test-STBackup $key) { $want = [string](Get-STBackup $key) } elseif ($e.ContainsKey('Off')) { $want = [string]$e.Off } elseif ([string]$x.Def) { $want = [string]$x.Def }
             try { if ($null -ne $want -and $want -ne $x.Cur) { Set-STNicValue $x $want }; Remove-STBackup $key; Clear-STSkip $key }
@@ -1810,13 +1889,14 @@ function Enable-STDevPart($Classes) {
         if ($x -and $x.On -and -not $ST.Store.refused.ContainsKey("dev|$($x.Id)")) { Add-STProblem "dev|$($x.Id)" $x.Name 'the driver keeps this switch on.' }
     }
 }
-function Disable-STDevPart($Classes) {
+# Late: only devices that were not plugged in when their tweak was turned off.
+function Disable-STDevPart($Classes, [switch]$Late) {
     foreach ($x in @(Get-STDevPower $Classes)) {
         if (-not $x) { continue }
         $key = "dev|$($x.Id)"
         $want = $true
-        if (Test-STBackup $key) { $want = [bool](Get-STBackup $key) }
-        if ($x.On -ne $want) { try { Set-CimInstance -InputObject $x.Inst -Property @{ Enable = $want } -ErrorAction Stop } catch { Write-STLog "  device $($x.Name): $($_.Exception.Message)" } }
+        if (Test-STBackup $key) { $want = [bool](Get-STBackup $key) } elseif ($Late) { continue }
+        if ($x.On -ne $want) { try { Set-CimInstance -InputObject $x.Inst -Property @{ Enable = $want } -ErrorAction Stop } catch { Write-STLog "  device $($x.Name): $($_.Exception.Message)"; continue } }
         Remove-STBackup $key; Clear-STSkip $key
     }
     $ST.Cache.Remove('Dev:' + ($Classes -join ','))
@@ -1898,7 +1978,7 @@ function Disable-STTweak($t) {
     $steps = @(
         @{ K = 'Off'; F = { & $t.Off } }, @{ K = 'Dev'; F = { Disable-STDevPart $t.Dev } },
         @{ K = 'Net'; F = { Disable-STNetPart $t.Net } }, @{ K = 'Bcd'; F = { Disable-STBcdPart $t.Bcd } },
-        @{ K = 'Power'; F = { Disable-STPowerPart $t.Power } }, @{ K = 'Task'; F = { Disable-STTaskPart $t.Task } },
+        @{ K = 'Power'; F = { Disable-STPowerPart $t.Power $t.Id } }, @{ K = 'Task'; F = { Disable-STTaskPart $t.Task } },
         @{ K = 'Svc'; F = { Disable-STSvcPart $t.Svc } }, @{ K = 'Reg'; F = { Disable-STRegPart $t.Reg } }
     )
     foreach ($s in $steps) {
@@ -1955,7 +2035,7 @@ function Get-STGpus {
                 # Built-in graphics can report a big shared memory size, so go by model name.
                 $dedicated = ($vendor -eq 'NVIDIA') -or
                     ($vendor -eq 'Intel' -and $name -match 'Arc(\(TM\))? [AB]\d{3}') -or
-                    ($vendor -eq 'AMD' -and $name -match 'RX\s?\d{3,4}|Radeon Pro|R9 |R7 \d{3}|FirePro') -or
+                    ($vendor -eq 'AMD' -and $name -match 'RX\s?\d{3,4}|RX Vega\s*$|Vega (56|64)|Radeon VII|HD 7[789]\d\d|Radeon Pro|R9 |R7 \d{3}|FirePro') -or
                     ($vendor -eq 'Other' -and $vram -ge 3.5)
                 $date = $null
                 try { $date = [datetime]::ParseExact([string]$s.GetValue('DriverDate'), 'M-d-yyyy', [Globalization.CultureInfo]::InvariantCulture) } catch { }
@@ -2064,6 +2144,9 @@ function Get-STHardware {
             if (@($n.GetIPProperties().GatewayAddresses | Where-Object { [string]$_.Address -notin '0.0.0.0', '::' }).Count) { $hw.Cable = $true; break }
         }
     } catch { }
+    # Several access points with the name and band of the own network: a mesh, or a house with extenders.
+    $hw.ManyAp = $false
+    if (-not $hw.Cable) { foreach ($i in @(Get-STWlanIfs | Where-Object { $_.State -eq 1 } | Select-Object -First 1)) { $w = Get-STWifiInfo $i.Guid; if ($w) { $hw.ManyAp = $w.Aps -gt 1 } } }
 
     $hw.Displays = @(Get-STDisplays)
     $hw.User = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -2522,7 +2605,7 @@ Add-STTweak @{
     Id = 'memintegrity'; Page = 'Advanced'; Group = 'Core isolation and security'; Name = 'Turn off Core isolation: Memory integrity'
     Desc = 'Turns off Core isolation > Memory integrity (HVCI). Some games run a few percent faster, mostly on older processors.'
     Info = 'Microsoft lists this as a gaming performance option. Only turn it off if you need the frames. Never part of a profile.'
-    Warn = 'Lowers security: Windows loses its protection against malicious and vulnerable drivers. Some anti-cheat systems and company-managed PCs require it on. Turn it back on here or in Windows Security > Device security > Core isolation.'
+    Warn = 'Lowers security: Windows loses its protection against malicious and vulnerable drivers. Some anti-cheats need it on: FACEIT asks for it, and Riot Vanguard needs it for its newer mode that only runs while you play. Company PCs often require it too. Turn it back on here or in Windows Security > Device security > Core isolation.'
     Ev = 'Measured'; Risk = 'High'; Note = 'Restart'
     Confirm = 'Memory integrity protects Windows from malicious and vulnerable drivers. Turning it off lowers your security. Turn it off anyway?'
     Reg = @((New-STReg 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 0 $null))
@@ -2607,7 +2690,11 @@ Add-STTweak @{
     }
     Off = {
         $b = Get-STBackup 'x|refresh'
-        if ($b -is [hashtable]) { foreach ($k in @($b.Keys)) { [void][ShadowNative]::SetRefresh($k, [int]$b[$k]) } }
+        if ($b -is [hashtable]) {
+            foreach ($k in @($b.Keys)) { [void][ShadowNative]::SetRefresh($k, [int]$b[$k]) }
+            # The tweak that lowers the resolution remembers the refresh rate too. It brings back the old one later, not the one of this tweak.
+            $l = Get-STBackup 'x|lowres'; if ($l -is [hashtable] -and $b.ContainsKey([string]$l.Dev)) { $l.Hz = [int]$b[[string]$l.Dev] }
+        }
         Remove-STBackup 'x|refresh'
     }
 }
@@ -2636,7 +2723,6 @@ Add-STTweak @{
     Id = 'throttle'; Page = 'Network'; Group = 'Latency'; Name = 'No network throttling during games and media'
     Desc = 'Stops Windows from limiting network packet processing while multimedia apps run.'
     Info = 'Microsoft documents NetworkThrottlingIndex for the Multimedia Class Scheduler. The default (10) caps other traffic while audio or video plays.'
-    Rec = @('All'); RecIf = { $ST.Hw.Threads -ge 8 }
     Reg = @((New-STReg $MM 'NetworkThrottlingIndex' 0xFFFFFFFF 10))
 }
 Add-STTweak @{
@@ -2688,8 +2774,8 @@ Add-STTweak @{
 Add-STTweak @{
     Id = 'wifiroam'; Page = 'Network'; Group = 'Adapter'; Name = 'Lowest Wi-Fi roaming aggressiveness'
     Desc = 'Stops the Wi-Fi adapter from searching for a "better" access point mid-game, a common cause of lag spikes every few minutes.'
-    Info = 'Leave it off if you move around a building with several access points.'
-    Ev = 'Community'; Note = 'Reconnects'; Rec = @('All')
+    Info = 'Leave it off if you move around a building with several access points. Not recommended when your network has more than one of them: Intel then advises the middle setting.'
+    Ev = 'Community'; Note = 'Reconnects'; Rec = @('All'); RecIf = { -not $ST.Hw.ManyAp }
     Net = @(@{ Kw = 'RoamAggressiveness'; Pick = 'Lowest'; Media = 'WiFi' }, @{ Like = @('*Roaming Aggressiveness*', '*Roaming Sensitiv*', '*Roaming Tendency*', '*Roaming Level*'); Disp = '^\W*1\.|lowest|niedrigst|laagst|^\W*(\d\W+)?disab'; Pick = 'Lowest'; Name = 'Lowest'; Media = 'WiFi' })
 }
 
@@ -3055,12 +3141,24 @@ Add-STTweak @{
     Ev = 'Community'; Last = $true   # the memory tweaks need SysMain while they are applied
     Svc = @(@{ Name = 'SysMain'; Start = 'Disabled'; Off = 'Automatic' })
 }
+# Services that can hang when they share a process: Xbox controllers, and the sign-in of Game Bar and the Xbox app. They keep one of
+# their own (service type 16), as Windows gives it to them by itself. Says how many it changed.
+$Global:STOwnSvc = 'XboxGipSvc', 'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc'
+function Get-STSvcType([string]$Name) { return (Get-STReg "HKLM:\SYSTEM\CurrentControlSet\Services\$Name" 'Type').Value }
+function Set-STOwnSvc {
+    $n = 0
+    foreach ($s in $Global:STOwnSvc) { $was = Get-STSvcType $s; if ($was -eq 32) { Save-STBackup "x|own|$s" $was; Set-STReg "HKLM:\SYSTEM\CurrentControlSet\Services\$s" 'Type' 'DWord' 16; $n++ } }
+    return $n
+}
 Add-STTweak @{
     Id = 'svchostsplit'; Page = 'Processes'; Group = 'Services'; Name = 'Group services into fewer processes'
     Desc = 'The biggest single cut in the process list: Windows runs its services in shared svchost processes instead of one each, as it does on PCs with less than 3.5 GB of memory. Often dozens fewer processes after a restart.'
-    Info = 'Uses SvcHostSplitThresholdInKB. The same services still run, just together, so it saves memory and shortens the list more than it raises FPS. The trade-off: if one shared service crashes, the others in its group restart too, and Task Manager can no longer show which one is busy. If Game Bar or the Xbox app stops working after a restart, turn this off again.'
+    Info = 'Uses SvcHostSplitThresholdInKB. The same services still run, just together, so it saves memory and shortens the list more than it raises FPS. The trade-off: if one shared service crashes, the others in its group restart too, and Task Manager can no longer show which one is busy. The services for Xbox controllers, Game Bar and the Xbox app keep a process of their own, because they can hang when they share one. If a controller still acts up after a restart, turn this off again.'
     Note = 'Restart'; Rec = @('All')
     Reg = @((New-STReg 'HKLM:\SYSTEM\CurrentControlSet\Control' 'SvcHostSplitThresholdInKB' { [int]($ST.Hw.RamKB + 1048576) } 3670016))
+    Test = { -not @($Global:STOwnSvc | Where-Object { (Get-STSvcType $_) -eq 32 }).Count }
+    On = { [void](Set-STOwnSvc) }
+    Off = { foreach ($s in $Global:STOwnSvc) { if (Test-STBackup "x|own|$s") { Set-STReg "HKLM:\SYSTEM\CurrentControlSet\Services\$s" 'Type' 'DWord' 32; Remove-STBackup "x|own|$s" } } }
 }
 Add-STTweak @{
     Id = 'telemetrytasks'; Page = 'Processes'; Group = 'Scheduled tasks'; Name = 'Turn off telemetry tasks'
@@ -3367,6 +3465,8 @@ function Test-STShadowPlan([string]$Id, [string]$Plan, [switch]$Laptop) {
     if ([int]$ST.Store.vers[$Id] -ge [int]$ST.ById[$Id].Ver) { return $true }
     return (Test-STPlanValues $Plan -Laptop:$Laptop)
 }
+# Another power plan is active now: the power tweaks that are on belong to it too.
+function Update-STPlanTweaks { foreach ($x in $ST.Tweaks) { if ($x.Power -and $ST.Store.applied -contains $x.Id) { try { Enable-STPowerPart $x.Power } catch { Write-STLog "  $($x.Id): $(Get-STWhy $_)" } } } }
 function Enable-STShadowPlan([string]$Id, [string]$Plan, [switch]$Laptop) {
     $cur = [ShadowNative]::ActiveScheme()
     if ($cur -and $cur -ne $Global:ShadowPlan -and $cur -ne $Global:ShadowLaptopPlan) { Save-STBackup "x|$Id" $cur }
@@ -3374,8 +3474,7 @@ function Enable-STShadowPlan([string]$Id, [string]$Plan, [switch]$Laptop) {
     $r = [ShadowNative]::SetActiveScheme($Plan)
     if ($r -ne 0) { throw "Windows would not switch to the plan (error $r)." }
     if ([ShadowNative]::ActiveScheme() -ne $Plan) { throw 'Windows went straight back to the old power plan. A program from the PC maker (such as Armoury Crate, Dell Power Manager or Lenovo Vantage) may be controlling the power plan.' }
-    # Power tweaks that were turned on earlier belong to the new plan too.
-    foreach ($x in $ST.Tweaks) { if ($x.Power -and $ST.Store.applied -contains $x.Id) { try { Enable-STPowerPart $x.Power } catch { Write-STLog "  $($x.Id): $(Get-STWhy $_)" } } }
+    Update-STPlanTweaks
     $u = $ST.ById['powerunlock']
     if ($u -and $ST.Store.applied -notcontains 'powerunlock' -and @(Get-STHiddenPower).Count) {
         $e = Enable-STTweak $u
@@ -3390,6 +3489,7 @@ function Disable-STShadowPlan([string]$Id, [string]$Plan) {
     }
     $null = & powercfg.exe -delete $Plan 2>$null
     Remove-STBackup "x|$Id"
+    Update-STPlanTweaks
 }
 
 # Settings Windows hides from Control Panel carry the "hide" flag (1) in their Attributes value.
@@ -3443,7 +3543,10 @@ function Show-STHiddenPower {
 }
 function Restore-STHiddenPower {
     $b = Get-STBackup 'x|powerunlock'
-    if ($b -is [hashtable]) { foreach ($p in @($b.Keys)) { try { Set-STReg $p 'Attributes' 'DWord' ([int]$b[$p]) } catch { } } }
+    if ($b -is [hashtable]) { foreach ($p in @($b.Keys)) {
+        # Where an administrator may not write, Windows' own tool may: it showed the setting, so it hides it again.
+        try { Set-STReg $p 'Attributes' 'DWord' ([int]$b[$p]) } catch { if ([int]$b[$p] -band 1) { $ids = @($p.Substring($Global:STPwrRoot.Length + 1).Split('\')); $null = & powercfg.exe -attributes @ids +ATTRIB_HIDE 2>$null } }
+    } }
     Remove-STBackup 'x|powerunlock'
     Clear-STSkip 'pwrattr'
     [void]$ST.Cache.Remove('PwrHidden')
@@ -3575,14 +3678,14 @@ Add-STTweak @{
             $k = "$($x.P)|$($x.N)"
             Clear-STSkip "usbpp|$k"
             if (-not $b.ContainsKey($k)) { $b[$k] = $x.V }
-            try { Set-STReg $x.P $x.N 'DWord' 0 } catch { Add-STProblem "usbpp|$k" "$($x.N) of $(($x.P -split '\\Enum\\')[-1].Split('\')[1])" $_ }
+            try { Set-STReg $x.P $x.N $x.K 0 } catch { Add-STProblem "usbpp|$k" "$($x.N) of $(($x.P -split '\\Enum\\')[-1].Split('\')[1])" $_ }
         }
         $ST.Store.backups['x|usbdevpower'] = $b
         [void]$ST.Cache.Remove('UsbParams')
     }
     Off = {
         $b = Get-STBackup 'x|usbdevpower'
-        if ($b -is [hashtable]) { foreach ($k in @($b.Keys)) { $i = $k.LastIndexOf('|'); try { Set-STReg $k.Substring(0, $i) $k.Substring($i + 1) 'DWord' ([int]$b[$k]) } catch { } } }
+        if ($b -is [hashtable]) { foreach ($k in @($b.Keys)) { $i = $k.LastIndexOf('|'); $p = $k.Substring(0, $i); $n = $k.Substring($i + 1); try { $c = Get-STReg $p $n; Set-STReg $p $n $(if ($c.Exists) { $c.Kind } else { 'DWord' }) ([int]$b[$k]) } catch { } } }
         Remove-STBackup 'x|usbdevpower'
         [void]$ST.Cache.Remove('UsbParams')
     }
@@ -5134,7 +5237,7 @@ function Get-STWifiInfo([string]$Guid) {
     $p = $c.Split([char]0x1F)
     if ($p.Count -lt 15) { return $null }
     $w = @{ State = [int]$p[0]; Ssid = [string]$p[2]; Bssid = [string]$p[3]; Phy = [int]$p[4]; Signal = [int]$p[5]; RxMbps = [math]::Round([double]$p[6] / 1000); TxMbps = [math]::Round([double]$p[7] / 1000)
-            Auth = [int]$p[9]; Cipher = [int]$p[10]; Channel = [int64]$p[11]; Rssi = [int64]$p[12]; AutoConf = [int64]$p[13]; Scans = [int64]$p[14]; Hidden = (-not $p[3]); Band = ''; KHz = 0; Nearby = 0; SameChan = 0; Strong = 0; Own5 = 0 }
+            Auth = [int]$p[9]; Cipher = [int]$p[10]; Channel = [int64]$p[11]; Rssi = [int64]$p[12]; AutoConf = [int64]$p[13]; Scans = [int64]$p[14]; Hidden = (-not $p[3]); Band = ''; KHz = 0; Nearby = 0; SameChan = 0; Strong = 0; Own5 = 0; Aps = 0; Near = 0; Best = '' }
     if ($w.Channel -lt 0 -or $w.Channel -gt 300) { $w.Channel = 0 }
     if ($w.Rssi -lt -120 -or $w.Rssi -gt 0) { $w.Rssi = 0 }
     $nets = @()
@@ -5142,9 +5245,11 @@ function Get-STWifiInfo([string]$Guid) {
     $mine = @($nets | Where-Object { $_.Bssid -eq $w.Bssid }) | Select-Object -First 1
     if ($mine) { $w.KHz = $mine.KHz; $w.Band = Get-STBand $mine.KHz; if (-not $w.Rssi) { $w.Rssi = $mine.Rssi } }
     elseif ($w.Channel -ge 1 -and $w.Channel -le 14) { $w.Band = '2.4 GHz' }
-    elseif ($w.Channel -ge 32) { $w.Band = '5 GHz' }
+    elseif ($w.Channel -ge 32) { $w.Band = $(if ($w.Channel % 4 -eq 1 -and ($w.Channel -lt 149 -or $w.Channel -gt 177)) { '6 GHz' } else { '5 GHz' }) }
+    $w.Aps = @($nets | Where-Object { $w.Ssid -and $_.Ssid -ceq $w.Ssid -and (Get-STBand $_.KHz) -eq $w.Band }).Count
     foreach ($q in $nets) { if ($w.Ssid -and $q.Ssid -ceq $w.Ssid -and (Get-STBand $q.KHz) -in '5 GHz', '6 GHz' -and ($w.Own5 -eq 0 -or $q.Rssi -gt $w.Own5)) { $w.Own5 = $q.Rssi } }
     if ($w.Own5 -eq 0 -and $w.Band -in '5 GHz', '6 GHz') { $w.Own5 = $w.Rssi }
+    foreach ($q in $nets) { if ($w.Ssid -and $q.Ssid -ceq $w.Ssid -and $q.Bssid -ne $w.Bssid -and (Get-STBand $q.KHz) -in '5 GHz', '6 GHz' -and ($w.Near -eq 0 -or $q.Rssi -gt $w.Near)) { $w.Near = $q.Rssi } }
     $others = @($nets | Where-Object { $_.Bssid -ne $w.Bssid -and $_.Ssid -ne $w.Ssid })
     $w.Nearby = @($others | Select-Object -ExpandProperty Ssid -Unique).Count
     if ($w.KHz) {
@@ -5153,6 +5258,7 @@ function Get-STWifiInfo([string]$Guid) {
         $same = @($others | Where-Object { [math]::Abs($_.KHz - $w.KHz) -le $gap })
         $w.SameChan = $same.Count
         $w.Strong = @($same | Where-Object { $_.Rssi -ge -70 }).Count
+        $w.Best = Get-STBestChannel $others $w.Band $w.KHz
     }
     return $w
 }
@@ -5217,12 +5323,13 @@ function Get-STNetScan {
         if ($w.Band -eq '2.4 GHz') { [void]$f.Add(@('Warn', 'Connected on 2.4 GHz, which is slower and much more crowded. Bluetooth controllers and headsets use that band too. Use your router''s 5 GHz (or 6 GHz) network if you can.')) }
         if ($w.Rssi -lt 0 -and $w.Rssi -lt -67) { [void]$f.Add(@('Warn', "The signal is weak ($($w.Rssi) dBm). Move closer to the router, clear the line between you, or use a mesh point or a cable.")) }
         elseif ($w.Signal -gt 0 -and $w.Signal -lt 60) { [void]$f.Add(@('Warn', "The signal is only $($w.Signal)%. Move closer to the router or use a cable.")) }
-        if ($w.Strong -ge 2) { [void]$f.Add(@('Warn', "$($w.Strong) strong networks nearby use the same channel as yours (channel $($w.Channel)). Pick a quieter channel in your router settings$(if ($w.Band -eq '2.4 GHz') { ': on 2.4 GHz only use 1, 6 or 11' })."))
+        if ($w.Strong -ge 2) { [void]$f.Add(@('Warn', "$($w.Strong) strong networks nearby use the same channel as yours (channel $($w.Channel)). Pick a quieter channel in your router settings$(if ($w.Band -eq '2.4 GHz') { ': on 2.4 GHz only use 1, 6 or 11' } elseif ($w.Band -eq '5 GHz') { ': on 5 GHz take 36 to 48 or 149 to 161. The ones between must go silent when they hear radar' })."))
         } elseif ($w.SameChan -ge 4) { [void]$f.Add(@('Info', "$($w.SameChan) other networks share your channel. If ping jumps at busy times of day, try another channel.")) }
         if ($w.Cipher -eq 2 -or $w.Cipher -eq 1 -or $w.Cipher -eq 5) { [void]$f.Add(@('Warn', 'Your Wi-Fi uses old TKIP or WEP security, which limits it to old, slow speeds. Set the router to WPA2-AES or WPA3.')) }
         if ($w.Phy -gt 0 -and $w.Phy -le 7) { [void]$f.Add(@('Info', "Connected with $($Global:STPhyNames[[int]$w.Phy]). A Wi-Fi 5 or Wi-Fi 6 router and adapter give lower and steadier delay.")) }
         if ($w.AutoConf -eq 1 -and $w.Scans -eq 1) { [void]$f.Add(@('Warn', 'Windows scans for other networks while you are connected, which causes short ping spikes. Turn on "Wi-Fi: no Windows scans while connected" on this page.')) }
     }
+    foreach ($x in @(Get-STScanMore $a $w $wifi)) { [void]$f.Add($x) }
     $r = $s.Router
     if ($r) {
         $limit = 3; if ($wifi) { $limit = 8 }
@@ -5768,7 +5875,7 @@ public static class ShadowWifiHold {
 $Global:STWifiHoldScript = @'
 # Shadow Tweaks: keeps Windows from scanning for other Wi-Fi networks while you are connected.
 # Turning the tweak off in Shadow Tweaks stops this program and removes this file and its scheduled task.
-Add-Type -TypeDefinition @"
+Add-Type -IgnoreWarnings -TypeDefinition @"
 #CODE#
 "@
 [ShadowWifiHold]::Run(5000)
@@ -5919,6 +6026,7 @@ function Test-STSpikes([int]$Seconds = 90) {
         if ($wifi) { $if = Get-STWlanIfs | Where-Object { $_.State -eq 1 } | Select-Object -First 1 }
     }
     $info = @{ At = (New-Object System.Collections.ArrayList); Mbit = (New-Object System.Collections.ArrayList); Points = (New-Object System.Collections.ArrayList); Wifi = $null; Driver = $drv; Askers = @() }
+    $f0 = $null; if ($nic) { try { $f0 = Get-STFaults $nic } catch { } }
     $all = [Diagnostics.Stopwatch]::StartNew(); $last = 0.0; $bytes = -1.0
     $ms = @((New-Object System.Collections.ArrayList), (New-Object System.Collections.ArrayList))
     $p = @($to | ForEach-Object { New-Object System.Net.NetworkInformation.Ping })
@@ -5943,6 +6051,8 @@ function Test-STSpikes([int]$Seconds = 90) {
         }
     } finally { foreach ($x in $p) { $x.Dispose() } }
     if ($wifi) { try { $info.Askers = @(Get-STWifiAskers $began | Select-Object -Unique) } catch { } }
+    if ($f0) { try { $f1 = Get-STFaults $nic; $info.Faults = [double[]]@(for ($k = 0; $k -lt 3; $k++) { $f1[$k] - $f0[$k] }) } catch { } }
+    $info.Drops = @(Get-STDrops)
     return (Get-STSpikeResult $ms[0] $ms[1] $wifi $info)
 }
 # What the Wi-Fi itself says about spikes that start there.
@@ -5960,7 +6070,7 @@ function Get-STSpikeCauses($Info, $Starts) {
     }
     if (@($Info.Askers).Count) { , @('Bad', "Searched for Wi-Fi networks or asked for your location during the test: $($Info.Askers -join ', '). Every search takes the adapter off your channel for a moment. Close it while you play, or turn on ""Wi-Fi: desktop apps may not search for networks"".", @('wifiapps', 'wifiqt')) }
     if ($Info.Driver -and ((Get-Date) - $Info.Driver).TotalDays -gt 540) { , @('Warn', "Your Wi-Fi driver is from $($Info.Driver.ToString('MMMM yyyy')). Newer ones fix ping spikes on many adapters. Get it from the support page of your laptop or motherboard, not from Windows Update.") }
-    if ($Info.Points.Count -gt 1) { , @('Warn', "Your PC changed its access point $($Info.Points.Count - 1) time(s) during the test. Turn on ""Lowest Wi-Fi roaming aggressiveness"".", @('wifiroam')) }
+    if ($Info.Points.Count -gt 1) { , @('Warn', "Your PC changed its access point $($Info.Points.Count - 1) time(s) during the test, and every change can be a spike. If this PC always stays in the same place, turn on ""Lowest Wi-Fi roaming aggressiveness"". A cable from the router to the mesh point near you helps more.", @('wifiroam')) }
     # Three or more spikes with nearly the same time between them: something on a timer, and that is nearly always a scan.
     $gaps = @(for ($i = 1; $i -lt $Starts.Count; $i++) { $Starts[$i] - $Starts[$i - 1] } ) | Sort-Object
     if (@($gaps).Count -ge 2) {
@@ -5991,6 +6101,7 @@ function Get-STSpikeResult($Net, $Router, [bool]$Wifi, $Info) {
         if ($seen -and ($Router[$i] -lt 0 -or $Router[$i] -ge $r + 10)) { $res.Home++ }
     }
     $f = $res.Findings; $away = $res.Spikes - $res.Home
+    foreach ($x in @(Get-STFaultFindings $Info $Wifi)) { [void]$f.Add($x) }
     if (-not $res.Spikes) { [void]$f.Add(@('Good', 'No spikes this time. Run it again while the lag happens.')); return $res }
     if ($own -ge 3 -and $own -ge $res.Spikes / 2) { [void]$f.Add(@('Bad', "$own of $($res.Spikes) spikes came while this PC itself was moving data, up to $([math]::Round($top)) Mbit/s. Close downloads, cloud backups and streams while you play. When somebody else at home does the same, only the router can help: turn on SQM or QoS there.", @('dolimit', 'onedriveup', 'gameqos', 'dosharing'))) }
     if (-not $seen) { [void]$f.Add(@('Info', 'Your router does not answer pings well enough to tell where the spikes start. Try once with a cable: if they stop, it was the Wi-Fi.')); return $res }
@@ -6554,9 +6665,200 @@ function Get-STNvPower {
     }
     return $ST.Cache.NvPower
 }
-# The NVIDIA driver forgets clocks and power limit at every restart. A scheduled task runs this script at sign-in and after sleep.
+$Global:STCpuCode = @'
+// The processor: its temperature, its Curve Optimizer and a test of every core. The names it needs stand inside the
+// namespace, so the same text also compiles alone, in the script that runs at sign-in.
+namespace ShadowCpu {
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32;
+
+// The processor refused a message. Every other error means the way to it does not work.
+public sealed class Refused : Exception { public Refused(uint say) : base("The processor refused it (answer " + say.ToString("X") + ").") { } }
+// Reads and tunes the processor through PawnIO, a signed driver that only runs signed modules.
+// Temperature as in LibreHardwareMonitor and Linux (k10temp, coretemp), Curve Optimizer as in ZenStates-Core and RyzenAdj.
+public static class Chip {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint how, uint flags, IntPtr t);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(IntPtr h, uint code, byte[] i, int il, byte[] o, int ol, out int got, IntPtr ov);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    static readonly IntPtr None = IntPtr.Zero;
+
+    // Dir: the folder with the signed modules. Limit: where this processor starts to slow itself down, 0 when it does not say.
+    public static string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Shadow Tweaks\pawnio"), Name = ""; public static bool Intel, Amd; public static int Family, Model; public static double Limit;
+    // Off: nobody may open the driver now, because it is being removed.
+    public static volatile bool Off;
+    public static bool CanRead { get { return Intel || Amd && Family >= 0x17; } }
+    static IntPtr sense, smu; static long top; static Mutex bus; static readonly object gate = new object();
+
+    static Chip() {
+        try { using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0")) if (k != null) Set(k.GetValue("VendorIdentifier") as string, k.GetValue("Identifier") as string, k.GetValue("ProcessorNameString") as string); } catch { }
+    }
+    // Windows writes the kind of processor as "AMD64 Family 25 Model 97 Stepping 2".
+    public static void Set(string maker, string id, string name) {
+        Name = name ?? ""; Intel = maker == "GenuineIntel"; Amd = maker == "AuthenticAMD"; Family = Model = 0;
+        string[] p = (id ?? "").Split(' ');
+        for (int i = 0; i + 1 < p.Length; i++) { int v; if (!int.TryParse(p[i + 1], out v)) continue; if (p[i] == "Family") Family = v; if (p[i] == "Model") Model = v; }
+        // An AMD does not tell its limit, so these are the ones of AMD's product pages for desktops. Laptop chips have 95, 100 or 105, so there it stays 0.
+        bool five = Family == 0x19 && (Model == 0x20 || Model == 0x21), seven = Family == 0x19 && Model == 0x61, other = Family == 0x17 && Model == 0x71 || Family == 0x1A && Model == 0x44;
+        Limit = !Amd || Name.Contains("HX") || !five && !seven && !other ? 0 : five && !Name.Contains("5600X ") && !Name.Contains("5600T") && !Name.Contains("5800 ") ? 90 : seven && Name.Contains("X3D") ? 89 : 95;
+    }
+
+    static IntPtr Open(string module) {
+        IntPtr h = CreateFileW(@"\\?\GLOBALROOT\Device\PawnIO", 0xC0000000, 3, None, 3, 0, None);
+        if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        byte[] b = File.ReadAllBytes(Path.Combine(Dir, module)); int got;
+        if (!DeviceIoControl(h, 0xA1B22084, b, b.Length, new byte[0], 0, out got, None)) { int e = Marshal.GetLastWin32Error(); CloseHandle(h); throw new Win32Exception(e); }
+        return h;
+    }
+    // One function of a module: its name in 32 bytes and then the numbers it takes.
+    static long[] Call(IntPtr h, string fn, int outs, params long[] a) {
+        byte[] i = new byte[32 + a.Length * 8], o = new byte[outs * 8]; int got;
+        Encoding.ASCII.GetBytes(fn, 0, fn.Length, i, 0); Buffer.BlockCopy(a, 0, i, 32, a.Length * 8);
+        if (!DeviceIoControl(h, 0xA1B22104, i, i.Length, o, o.Length, out got, None)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        long[] r = new long[outs]; Buffer.BlockCopy(o, 0, r, 0, o.Length); return r;
+    }
+    // Lets go of the driver, so it can be removed.
+    public static void Close() { Shut(ref sense); Shut(ref smu); }
+    static void Shut(ref IntPtr h) { lock (gate) { if (h != None) CloseHandle(h); h = None; } }
+    // Every monitoring program takes this lock before it reads the processor's inner registers, so two of them never mix up their questions.
+    static bool Lock(int ms) {
+        if (bus == null) {
+            MutexSecurity s = new MutexSecurity(); s.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), MutexRights.FullControl, AccessControlType.Allow)); bool made;
+            try { bus = new Mutex(false, @"Global\Access_PCI", out made, s); } catch (UnauthorizedAccessException) { bus = Mutex.OpenExisting(@"Global\Access_PCI", MutexRights.Synchronize | MutexRights.Modify); }
+        }
+        try { return bus.WaitOne(ms); } catch (AbandonedMutexException) { return true; }
+    }
+
+    // The temperature in degrees Celsius. NaN: no reading. An empty answer of the driver would look like 0 or 207 degrees.
+    public static double Temp() { double t = Look(); return t > 0 && t < 130 ? t : double.NaN; }
+    static double Look() {
+        lock (gate) try {
+            if (Off) return double.NaN;
+            if (Intel) {
+                if (sense == None) { sense = Open("IntelMSR.bin"); long x = Call(sense, "ioctl_read_msr", 1, 0x1A2)[0]; top = (x >> 16) & 0xFF; if (top == 0) top = 100; Limit = top - ((x >> 24) & 0x3F); }   // the maker of a PC can let it slow down some degrees earlier
+                return IntelTemp(top, (uint)Call(sense, "ioctl_read_msr", 1, 0x1B1)[0]);
+            }
+            if (!Amd || Family < 0x17) return double.NaN;
+            if (sense == None) sense = Open("AMDFamily17.bin");
+            if (!Lock(50)) return double.NaN;
+            try { return AmdTemp((uint)Call(sense, "ioctl_read_smn", 1, 0x59800)[0], Name); } finally { bus.ReleaseMutex(); }
+        } catch { Shut(ref sense); return double.NaN; }
+    }
+    // Bits 31 to 21 count in steps of 0.125 degrees. Bit 19, or bits 17 and 16 together, move the scale down by 49. The first Ryzen X models report more than they have.
+    public static double AmdTemp(uint raw, string name) {
+        double t = (raw >> 21) * 0.125; if ((raw & 0x80000) != 0 || (raw & 0x30000) == 0x30000) t -= 49;
+        if (name.Contains("1600X") || name.Contains("1700X") || name.Contains("1800X")) t -= 20; else if (name.Contains("Threadripper 19") || name.Contains("Threadripper 29")) t -= 27; else if (name.Contains("2700X")) t -= 10;
+        return t;
+    }
+    // Bits 22 to 16 say how far it is below its limit. Bit 31: the reading is good.
+    public static double IntelTemp(double limit, uint raw) { return (raw & 0x80000000) == 0 ? double.NaN : limit - ((raw >> 16) & 0x7F); }
+
+    // Where a Ryzen takes a message for all cores (command, answer, first number, message), and where it tells the curve of one core (the same four).
+    // Only the desktop series 5000, 7000 and 9000. Laptop chips (HX ones have the same model number), the ones with G and the 5500 and 5700 want other messages, and those have open error reports.
+    static readonly uint[] Zen3 = { 0x3B10530, 0x3B1057C, 0x3B109C4, 0x36, 0x3B10524, 0x3B10570, 0x3B10A40, 0x7C }, Zen4 = { 0x3B10524, 0x3B10570, 0x3B10A40, 0x7, 0x3B10524, 0x3B10570, 0x3B10A40, 0xD5 };
+    static uint[] Box() { return !Amd || Name.Contains("HX") ? null : Family == 0x19 && (Model == 0x20 || Model == 0x21) ? Zen3 : Family == 0x19 && Model == 0x61 || Family == 0x1A && Model == 0x44 ? Zen4 : null; }
+    public static bool HasCurve { get { return Box() != null; } }
+    static uint Reg(uint at) { return (uint)Call(smu, "ioctl_read_smu_register", 1, at)[0]; }
+    static void Reg(uint at, uint v) { Call(smu, "ioctl_write_smu_register", 0, at, v); }
+    static bool Free(uint answer) { Stopwatch w = Stopwatch.StartNew(); do if (Reg(answer) != 0) return true; while (w.ElapsedMilliseconds < 1000); return false; }
+    // One message to the power controller inside a Ryzen, and the first number of its answer. FB and FC mean that it is too busy right now, so it is asked again.
+    static uint Send(uint[] b, int at, uint value) {
+        if (!Lock(5000)) throw new Exception("Another program is talking to the processor. Close other overclocking and monitoring programs and try again.");
+        try {
+            uint cmd = b[at], answer = b[at + 1], first = b[at + 2];
+            for (int n = 0; ; n++) {
+                if (!Free(answer)) throw new Exception("The processor's power controller is busy.");
+                Reg(answer, 0); for (uint i = 0; i < 6; i++) Reg(first + 4 * i, i == 0 ? value : 0); Reg(cmd, b[at + 3]);
+                if (!Free(answer)) throw new Exception("The processor's power controller did not answer.");
+                uint say = Reg(answer); if (say == 1) return Reg(first);
+                if (n == 5 || say != 0xFB && say != 0xFC) throw new Refused(say);
+                Thread.Sleep(10 + 50 * n);
+            }
+        } finally { bus.ReleaseMutex(); }
+    }
+    // The curve of every core that tells it, one number each. Two chiplets of eight at most; the processor refuses a place without a core.
+    public static int[] Curve() {
+        uint[] b = Box(); if (b == null) return new int[0]; List<int> l = new List<int>(); if (smu == None) smu = Open("RyzenSMU.bin");
+        for (uint i = 0; i < 16; i++) try { int v = (int)Send(b, 4, (i >> 3) << 28 | (i & 7) << 20); if (v >= -100 && v <= 100) l.Add(v); } catch (Refused) { }
+        return l.ToArray();
+    }
+    // Curve Optimizer for all cores. 0 is normal, below 0 is less voltage. It holds until the PC restarts or sleeps.
+    public static void Tune(int v) {
+        uint[] b = Box(); if (b == null) throw new Exception("This processor has no Curve Optimizer."); if (v < -20 || v > 0) throw new Exception("Out of range: " + v);
+        if (smu == None) smu = Open("RyzenSMU.bin"); Send(b, 0, (uint)v & 0xFFFF);
+    }
+}
+
+// Works every core with sums whose results are known. A wrong result means the processor made a mistake: too little voltage or too much clock.
+public static class Test {
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll")] static extern UIntPtr SetThreadAffinityMask(IntPtr t, UIntPtr mask);
+    // At: the core under test, -1 for all of them together. Bad: wrong results per core. Rounds: how many were right.
+    public static volatile int At; public static volatile bool On, Stop; public static int[] Bad = new int[0]; public static long[] Rounds = new long[0]; public static double Part;
+    const int N = 48;
+    sealed class Work {
+        readonly double[] a = new double[N * N], b = new double[N * N], c = new double[N * N]; readonly int[] s = new int[6000];
+        // Whole numbers small enough to be exact in a double, so every processor gets the same result to the last bit.
+        public Work() { for (int i = 0; i < N * N; i++) { a[i] = (i * 7919) % 1021 - 510; b[i] = (i * 104729) % 997 - 498; } }
+        public long Matrix() {
+            for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) { double x = 0; int p = i * N, q = j; for (int k = 0; k < N; k += 4, p += 4, q += 4 * N) x += a[p] * b[q] + a[p + 1] * b[q + N] + a[p + 2] * b[q + 2 * N] + a[p + 3] * b[q + 3 * N]; c[i * N + j] = x; }
+            long r = 0; for (int i = 0; i < N * N; i++) r = unchecked(r * 31 + (long)c[i]); return r;
+        }
+        public long Mix() { ulong x = 88172645463325252UL, y = 0; unchecked { for (int i = 0; i < 60000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; y = (y + x) * 0x9E3779B97F4A7C15UL; y ^= y >> 29; } return (long)y; } }
+        public long Sort() { uint x = 2463534242; for (int i = 0; i < s.Length; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; s[i] = (int)(x >> 1); } Array.Sort(s); long r = 0; for (int i = 0; i < s.Length; i++) r = unchecked(r * 31 + s[i]); return r; }
+        // One round of all three. False: a result was wrong.
+        public bool Round() { return Matrix() == M && Mix() == X && Sort() == S; }
+    }
+    // What the three sums give on a processor that works. t_v55.ps1 checks them against whole-number arithmetic.
+    public const long M = -2303057002740127619, X = -6933300395878568004, S = -4502637117069498477;
+    public static long[] Now() { Work w = new Work(); return new long[] { w.Matrix(), w.Mix(), w.Sort() }; }
+
+    // One thread on one place of the processor. Light: in the second half it rests for a moment every 20 ms, and every tenth time long
+    // enough to fall asleep, so the clock keeps jumping up and down. A curve that is too low shows there first, not under a steady load.
+    static long Loop(int core, ulong mask, int ms, bool light) {
+        SetThreadAffinityMask(GetCurrentThread(), new UIntPtr(mask)); Work w = new Work(); Stopwatch t = Stopwatch.StartNew(), b = Stopwatch.StartNew(); long n = 0; int rest = 0;
+        while (!Stop && t.ElapsedMilliseconds < ms) {
+            if (w.Round()) n++; else Interlocked.Increment(ref Bad[core]);
+            if (light && t.ElapsedMilliseconds * 2 > ms && b.ElapsedMilliseconds >= 20) { Thread.Sleep(++rest % 10 == 0 ? 200 : 3); b.Restart(); }
+        }
+        return n;
+    }
+    // Low priority, so the window still answers.
+    static Thread Go(ThreadStart run) { Thread t = new Thread(run); t.IsBackground = true; t.Priority = ThreadPriority.BelowNormal; t.Start(); return t; }
+    // All places at the same time. Gives back the rounds of all of them together.
+    static long Together(ulong[] masks, int[] coreOf, int ms) {
+        long sum = 0; List<Thread> l = new List<Thread>();
+        for (int i = 0; i < masks.Length; i++) { int k = i; l.Add(Go(delegate { Interlocked.Add(ref sum, Loop(coreOf[k], masks[k], ms, false)); })); }
+        foreach (Thread t in l) t.Join(); return sum;
+    }
+    // Runs next to the window: every core for some seconds on its own, then all of them together for three times as long. first: one place for each core.
+    // all, coreOf: every place and the core it belongs to.
+    public static void Start(ulong[] first, ulong[] all, int[] coreOf, int seconds) {
+        if (On) return; On = true; Stop = false; At = 0; Part = 0; Bad = new int[first.Length]; Rounds = new long[first.Length]; double whole = first.Length + 3;
+        Go(delegate {
+            try {
+                for (int i = 0; i < first.Length && !Stop; i++) { At = i; Rounds[i] = Loop(i, first[i], seconds * 1000, true); Part = (i + 1) / whole; }
+                if (!Stop) { At = -1; Together(all, coreOf, seconds * 3000); if (!Stop) Part = 1; }
+            } finally { On = false; }
+        });
+    }
+    // Rounds per second of these places together.
+    public static double Speed(ulong[] masks, int ms) { Stop = false; Bad = new int[masks.Length]; int[] c = new int[masks.Length]; for (int i = 0; i < c.Length; i++) c[i] = i; return Together(masks, c, ms) * 1000.0 / ms; }
+}
+}
+'@
+# The NVIDIA driver forgets clocks and power limit at every restart, and a Ryzen its Curve Optimizer. A scheduled task runs this script at sign-in and after sleep.
 $Global:STOcScript = @'
-# Shadow Tweaks: sets your graphics card overclock again after a restart or sleep, because the NVIDIA driver forgets it.
+# Shadow Tweaks: sets your overclock again after a restart or sleep, because the NVIDIA driver and Ryzen processors forget it.
 # If the PC crashed or lost power since the overclock was last set, it stays off until you turn it on again in Shadow Tweaks.
 # Turning the overclock off in Shadow Tweaks removes this file and its scheduled task.
 $ErrorActionPreference = 'Stop'
@@ -6564,14 +6866,14 @@ $file = Join-Path $PSScriptRoot 'overclock.json'
 $o = [IO.File]::ReadAllText($file) | ConvertFrom-Json
 if ($o.held) { exit }
 $since = (New-Object DateTime ([long]$o.since), ([DateTimeKind]::Utc)).ToLocalTime()
-$bad = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; Id = 41, 1001, 4101 } -ErrorAction SilentlyContinue |
-    Where-Object { "$($_.ProviderName) $($_.Id)" -in 'Microsoft-Windows-Kernel-Power 41', 'Microsoft-Windows-WER-SystemErrorReporting 1001', 'Display 4101' })
+$bad = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; Id = 41, 1001, 4101, 18 } -ErrorAction SilentlyContinue |
+    Where-Object { "$($_.ProviderName) $($_.Id)" -in 'Microsoft-Windows-Kernel-Power 41', 'Microsoft-Windows-WER-SystemErrorReporting 1001', 'Display 4101', 'Microsoft-Windows-WHEA-Logger 18' })
 if ($bad.Count) { $o.held = $bad[0].TimeCreated.ToString('yyyy-MM-dd HH:mm') } else { $o.since = [string][DateTime]::UtcNow.Ticks }
 # Written before the clocks change, so a crash right after counts too.
 [IO.File]::WriteAllText($file, ($o | ConvertTo-Json))
 if ($o.held) { exit }
 if ($o.clocks) {
-    Add-Type -TypeDefinition @"
+    Add-Type -IgnoreWarnings -TypeDefinition @"
 #CODE#
 "@
     $now = [ShadowNvOc]::Run('g')
@@ -6579,14 +6881,23 @@ if ($o.clocks) {
     if (@($o.cards.Split('|') | Where-Object { -not $now.Contains($_) }).Count -eq 0) { [ShadowNvOc]::Run($o.clocks) }
 }
 foreach ($p in $o.power.Split('|')) { if ($p) { $a = $p.Split('='); & "$env:windir\System32\nvidia-smi.exe" -i $a[0] -pl $a[1] } }
+if ($o.cpu) {
+    Add-Type -IgnoreWarnings -TypeDefinition @"
+#CPU#
+"@
+    $c = $o.cpu.Split('|')
+    # Another processor since then: leave it alone.
+    if ([ShadowCpu.Chip]::Name -eq $c[1]) { [ShadowCpu.Chip]::Tune([int]$c[0]) }
+}
 '@
 $Global:STOcTask = 'ShadowTweaks Overclock'
 function Read-STOc {
-    $o = @{ clocks = ''; cards = ''; power = ''; held = ''; since = '0' }
+    $o = @{ clocks = ''; cards = ''; power = ''; cpu = ''; held = ''; since = '0' }
     $f = Join-Path $ST.Data 'overclock.json'
     if (Test-Path -LiteralPath $f) { try { $j = [IO.File]::ReadAllText($f) | ConvertFrom-Json; foreach ($k in @($o.Keys)) { $o[$k] = [string]$j.$k } } catch { } }
     # Left off after a crash: whatever is turned on next starts from nothing, so the old overclock cannot come back with it.
-    if ($o.held) { $o.clocks = ''; $o.cards = ''; $o.power = '' }
+    $o.What = $(if (-not $o.cpu) { 'graphics card' } elseif ($o.clocks -or $o.power) { 'processor and the graphics card' } else { 'processor' })
+    if ($o.held) { $o.clocks = ''; $o.cards = ''; $o.power = ''; $o.cpu = '' }
     return $o
 }
 # Small helpers that run on their own: a script in our data folder and a scheduled task that runs it as SYSTEM from sign-in on.
@@ -6641,13 +6952,13 @@ function Register-STHelper([string]$Task, [string]$What, [string]$File, [string]
 }
 function Save-STOc($O) {
     $f = Join-Path $ST.Data 'overclock.json'
-    if (-not $O.clocks -and -not $O.power) {
+    if (-not $O.clocks -and -not $O.power -and -not $O.cpu) {
         Remove-STHelper $Global:STOcTask 'overclock.ps1'
         Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
         return
     }
     $O.held = ''; $O.since = [string][DateTime]::UtcNow.Ticks
-    [void](Register-STHelper $Global:STOcTask 'Sets the graphics card overclock from Shadow Tweaks again after a restart or sleep. Turn the overclock off in Shadow Tweaks to remove this task.' 'overclock.ps1' $Global:STOcScript.Replace('#CODE#', $Global:STNvOcCode) 'PT5M' -AfterSleep)
+    [void](Register-STHelper $Global:STOcTask 'Sets the overclock from Shadow Tweaks again after a restart or sleep. Turn the overclock off in Shadow Tweaks to remove this task.' 'overclock.ps1' $Global:STOcScript.Replace('#CODE#', $Global:STNvOcCode).Replace('#CPU#', $Global:STCpuCode) 'PT5M' -AfterSleep)
     Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
     [IO.File]::WriteAllText($f, ($O | ConvertTo-Json))
 }
@@ -6770,6 +7081,8 @@ $AmdOcAvail = {
     if (-not (Test-STGpuVendor 'AMD')) { return 'No AMD Radeon graphics found.' }
     $s = Get-STAdlxState
     if ($s.Error) { return "Could not read the AMD Software settings: $($s.Error)" }
+    # With another step on there is nothing left to gain right now. That one is put back first.
+    if (@($t.Not | Where-Object { Test-STBackup "x|$_" }).Count) { return }
     if (-not (Test-STBackup "x|$($t.Id)") -and -not @(Get-STAmdOcOps $t.Id).Count) { 'Your Radeon card or driver does not allow this.' }
 }
 $AmdOcTest = {
@@ -6850,6 +7163,116 @@ Add-STTweak @{
     Confirm = 'Your graphics card''s memory will run tighter than normal. If it is too much for your card, games or the PC can crash. Turn it on?'
     Changes = ($AmdOcWhere + 'Memory Timing = Fast Timing')
     Avail = $AmdOcAvail; Test = $AmdOcTest; On = $AmdOcOn; Off = $AmdOcOff
+}
+
+# ----- Processor driver: temperature and Curve Optimizer -----
+# PawnIO by namazso, the signed driver LibreHardwareMonitor and FanControl use too. It only runs modules its author has signed.
+# Both packages come from the author's own pages. They land under Program Files, where only administrators can change them.
+$Global:STPawn = @{
+    Setup = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe'; SetupSum = '1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032'
+    Mods = 'https://github.com/namazso/PawnIO.Modules/releases/download/0.2.11/release_0_2_11.zip'; ModsSum = '43608cb89bc84247fef1368a139013f7d043e17db6d6c8dfc9b46bf0905a81f4' }
+# The installed version, or nothing.
+function Get-STPawnVer { foreach ($k in 'SOFTWARE', 'SOFTWARE\WOW6432Node') { $v = [string](Get-STReg "HKLM:\$k\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO" 'DisplayVersion').Value; if ($v) { return $v } }; return '' }
+# Driver: its version. Mods: our copy of its modules is there. Own: Shadow Tweaks installed the driver, so it may also remove it.
+function Get-STPawnState { return @{ Driver = (Get-STPawnVer); Mods = (Test-Path -LiteralPath (Join-Path ([ShadowCpu.Chip]::Dir) 'RyzenSMU.bin')); Own = [bool]$ST.Store['pawn'] } }
+function Install-STPawn {
+    if (-not $ST.Hw.IsAdmin) { throw 'Open Shadow Tweaks as administrator first.' }
+    $dir = [ShadowCpu.Chip]::Dir; $else = 'The file on its page is not the one Shadow Tweaks knows. Nothing was opened or installed.'
+    Expand-STZip (Get-STDownload $Global:STPawn.Mods $Global:STPawn.ModsSum $else) $dir
+    if (-not (Get-STPawnVer)) {
+        $exe = Join-Path $dir 'PawnIO_setup.exe'
+        [IO.File]::WriteAllBytes($exe, (Get-STDownload $Global:STPawn.Setup $Global:STPawn.SetupSum $else))
+        $p = Start-Process -FilePath $exe -ArgumentList '-install', '-silent' -Wait -PassThru
+        if (-not (Get-STPawnVer)) { throw "The driver's own installer stopped with code $($p.ExitCode)." }
+        $ST.Store['pawn'] = 1; Save-STStore
+        Write-STLog "PAWNIO installed, code $($p.ExitCode)"
+    }
+    [void]$ST.Cache.Remove('Curve')
+    return (Get-STPawnState)
+}
+function Uninstall-STPawn {
+    $o = Read-STOc; if ($o.cpu) { throw 'Turn the Curve Optimizer tweak off first. It needs this driver.' }
+    # After a crash the overclock stayed off by itself, so its tweak has nothing left to undo.
+    if ($o.held) { Save-STOc $o }; foreach ($id in @($Global:STCoSteps.Keys)) { Remove-STBackup "x|$id"; [void]$ST.Store.applied.Remove($id) }
+    # The page asks for the temperature all the time and would open the driver again.
+    [ShadowCpu.Chip]::Off = $true; try { Remove-STPawn } finally { [ShadowCpu.Chip]::Off = $false }
+    return (Get-STPawnState)
+}
+function Remove-STPawn {
+    [ShadowCpu.Chip]::Close()
+    $dir = [ShadowCpu.Chip]::Dir; $exe = Join-Path $dir 'PawnIO_setup.exe'
+    # Its own installer takes it away again. The file is fetched again when it is not the one we know.
+    if (-not (Test-Path -LiteralPath $exe) -or (Get-STSha256 ([IO.File]::ReadAllBytes($exe))) -ne $Global:STPawn.SetupSum) { [void][IO.Directory]::CreateDirectory($dir); [IO.File]::WriteAllBytes($exe, (Get-STDownload $Global:STPawn.Setup $Global:STPawn.SetupSum 'The file on its page is not the one Shadow Tweaks knows. Remove PawnIO in Windows Settings under Apps instead.')) }
+    $p = Start-Process -FilePath $exe -ArgumentList '-uninstall', '-silent' -Wait -PassThru
+    if (Get-STPawnVer) { throw "The driver's own installer stopped with code $($p.ExitCode). Remove PawnIO in Windows Settings under Apps." }
+    [void]$ST.Store.Remove('pawn'); Save-STStore
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    [void]$ST.Cache.Remove('Curve')
+    Write-STLog 'PAWNIO removed'
+}
+# What the processor itself says about its curve, one number for each core.
+function Get-STCurve {
+    if (-not $ST.Cache.ContainsKey('Curve')) { $r = @{ Error = ''; Now = @() }; try { $r.Now = @([ShadowCpu.Chip]::Curve()) } catch { $r.Error = Get-STWhy $_ }; $ST.Cache.Curve = $r }
+    return $ST.Cache.Curve
+}
+# True when every core really has this value. The processor can say OK and keep its old one, and a place without a core may answer 0.
+function Test-STCurve([int]$V) { $n = @((Get-STCurve).Now); return (@($n | Where-Object { $_ -eq $V }).Count -ge $ST.Hw.Cores -and -not @($n | Where-Object { $_ -and $_ -ne $V }).Count) }
+# Hardware errors Windows wrote down since a moment.
+function Get-STHwErrors([DateTime]$Since) { return @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; Id = 18, 19, 20, 21, 22, 23, 46, 47, 48, 49; StartTime = $Since } -ErrorAction SilentlyContinue).Count }
+# Rounds of the processor test per second, best of two short runs. The first measurement stays, to compare with.
+function Measure-STCpu([uint64[]]$First, [uint64[]]$All, [int[]]$Of) {
+    $s = @{ One = 0.0; All = 0.0; Was = $null; Date = (Get-Date).ToString('MMM d'); Cpu = [ShadowCpu.Chip]::Name }
+    for ($i = 0; $i -lt 2; $i++) { $s.One = [Math]::Max($s.One, [ShadowCpu.Test]::Speed([uint64[]]@($First[0]), 2000)); $s.All = [Math]::Max($s.All, [ShadowCpu.Test]::Speed($All, 2000)) }
+    $w = $ST.Store['cpuspeed']
+    if ($w -is [hashtable] -and $w.Cpu -eq $s.Cpu) { $s.Was = $w } else { $ST.Store['cpuspeed'] = @{ One = $s.One; All = $s.All; Date = $s.Date; Cpu = $s.Cpu }; if ($ST.Hw.IsAdmin) { Save-STStore } }
+    return $s
+}
+$Global:STCoSteps = [ordered]@{ cpuco1 = -10; cpuco2 = -15; cpuco3 = -20 }
+$CoAvail = {
+    if (-not [ShadowCpu.Chip]::HasCurve -or $ST.Hw.IsLaptop) { return 'Only for desktop PCs with a Ryzen 5000, 7000 or 9000. Laptops, processors with a G at the end, the 5500 and the 5700 are left out: nobody can check there whether it works.' }
+    $s = Get-STPawnState
+    if (-not $s.Driver -or -not $s.Mods) { return 'Needs the processor driver. Press "Get the driver" at the top of the Processor page first.' }
+    $c = Get-STCurve
+    if ($c.Error) { return "The processor could not be read: $($c.Error)" }
+    if ($c.Now.Count -lt $ST.Hw.Cores) { return 'This processor does not tell its Curve Optimizer, so nobody could check whether the overclock works. A newer BIOS for your mainboard can change that.' }
+    # A PC that already has hardware errors at normal voltage gets more of them with less. Only looked up before the first use, because a step that was too strong leaves some too.
+    if (-not $ST.Store['co']) {
+        if (-not $ST.Cache.ContainsKey('CoErr')) { $ST.Cache.CoErr = 0; try { $ST.Cache.CoErr = Get-STHwErrors (Get-Date).AddDays(-30) } catch { } }
+        if ($ST.Cache.CoErr) { return "Windows wrote down $($ST.Cache.CoErr) hardware error$(if ($ST.Cache.CoErr -ne 1) { 's' }) in the last 30 days, without this overclock. Less voltage makes that worse. Update the BIOS and turn the memory profile (XMP, EXPO) off first." }
+    }
+    if (@($c.Now | Where-Object { $_ }).Count -and -not @($Global:STCoSteps.Keys | Where-Object { Test-STBackup "x|$_" }).Count) { "Your BIOS already sets the Curve Optimizer ($(@($c.Now | Select-Object -Unique) -join ', ')). Change it there, so two places do not work against each other." }
+}
+$CoTest = {
+    $o = Read-STOc; $v = [string]$Global:STCoSteps[$t.Id]
+    return (-not $o.held -and $o.cpu.Split('|')[0] -eq $v -and (Test-STCurve $v))
+}
+$CoOn = {
+    $v = [int]$Global:STCoSteps[$t.Id]; Save-STBackup "x|$($t.Id)" 0; $ST.Store['co'] = 1
+    $o = Read-STOc; $o.cpu = "$v|$([ShadowCpu.Chip]::Name)"; Save-STOc $o
+    try {
+        [ShadowCpu.Chip]::Tune($v); [void]$ST.Cache.Remove('Curve')
+        if (-not (Test-STCurve $v)) { try { [ShadowCpu.Chip]::Tune(0) } catch { }; throw 'The processor took the message and kept its old value. Your mainboard or its BIOS does not allow this.' }
+    } catch { $o.cpu = ''; Save-STOc $o; Remove-STBackup "x|$($t.Id)"; throw } finally { [void]$ST.Cache.Remove('Curve') }
+}
+$CoOff = {
+    $o = Read-STOc; $had = [bool]$o.cpu; $o.cpu = ''; Save-STOc $o; Remove-STBackup "x|$($t.Id)"
+    # The second time only the driver is asked again. If it still does not answer, the restart is all that is left to do.
+    if (Get-STPawnVer) { try { [ShadowCpu.Chip]::Tune(0) } catch { Write-STLog "curve: $(Get-STWhy $_)"; if ($had -and [ShadowCpu.Chip]::HasCurve) { throw "It is off after the next restart. Right now: $(Get-STWhy $_)" } } finally { [void]$ST.Cache.Remove('Curve') } }
+}
+foreach ($x in @(
+    @('cpuco1', 'gentle', '10', 'Nearly every Ryzen can do this.', @('cpuco2', 'cpuco3')),
+    @('cpuco2', 'medium', '15', 'Many can do this, not all.', @('cpuco1', 'cpuco3')),
+    @('cpuco3', 'strong', '20', 'Only the better ones stay stable here.', @('cpuco1', 'cpuco2')))) {
+    Add-STTweak @{
+        Id = $x[0]; Page = 'CPU'; Group = 'CPU overclock'; Name = "Ryzen overclock: $($x[1])"
+        Desc = "Curve Optimizer -$($x[2]) on all cores: the same clock with less voltage. The processor stays cooler and holds its boost longer. $($x[3])"
+        Info = 'Cooler and quieter, and usually 0 to 3% more FPS, often none. Start with gentle and run the processor test at the top of this page. Too little voltage shows as a crash or a restart, often when the PC has little to do. Then go one step down. After a crash it stays off at the next start. Measure speed there shows whether it helped: with too little voltage a processor can get slower while its clock looks high.'
+        Warn = 'Every processor is different. Too little voltage cannot harm it, but it can crash the PC, and a crash while Windows saves something can damage files. Save your work and make a restore point first.'
+        Ev = 'Measured'; Risk = 'Medium'; Not = $x[4]
+        Confirm = 'Your processor will get less voltage than normal. If that is too little for it, the PC can crash or restart. AMD counts this as overclocking, and its warranty does not cover that. Turn it on?'
+        Changes = "Curve Optimizer = -$($x[2]) for all cores, sent to the processor itself through the PawnIO driver. Nothing in the BIOS changes. The processor forgets it at every restart and sleep, so a scheduled task (ShadowTweaks Overclock) sets it again."
+        Avail = $CoAvail; Test = $CoTest; On = $CoOn; Off = $CoOff
+    }
 }
 
 # ----- CPU overclock: what Windows itself can do -----
@@ -6960,7 +7383,7 @@ Add-STTweak @{
 Add-STTweak @{
     Id = 'nicbuf'; Page = 'Network'; Group = 'Network tuning'; Name = 'Largest receive buffer on the adapter'
     Desc = 'Gives the adapter the most room its driver allows for incoming packets, so none get lost while a game keeps the processor busy.'
-    Info = 'Uses a few MB more memory. It does not add delay, because packets only wait there when the processor cannot take them yet.'
+    Info = 'Uses a few MB more memory. It does not add delay, because packets only wait there when the processor cannot take them yet. Leave Transmit Buffers alone: fewer can lose packets, and more bring nothing in a game, because an upload waits in the router and not in the adapter.'
     Ev = 'Community'; Note = 'Reconnects'; Rec = @('D')
     Net = @(@{ Kw = '*ReceiveBuffers'; Pick = 'Highest' })
 }
@@ -6974,7 +7397,7 @@ Add-STTweak @{
     Ev = 'Community'; Note = 'Reconnects'; Rec = @('D')
     Changes = 'Adapter properties: Link-Layer Topology Discovery Mapper and Responder, and Microsoft LLDP Protocol Driver = off'
     Test = { -not @(Get-STNicExtras).Count }
-    On = { $l = @(Get-STNicExtras); if ($l.Count) { Save-STBackup 'x|nicproto' $l }; foreach ($x in $l) { $a = $x.Split('|'); Disable-NetAdapterBinding -Name $a[0] -ComponentID $a[1] -ErrorAction Stop } }
+    On = { $l = @(Get-STNicExtras); if ($l.Count) { $ST.Store.backups['x|nicproto'] = @(@(Get-STBackup 'x|nicproto') + $l | Where-Object { $_ } | Select-Object -Unique) }; foreach ($x in $l) { $a = $x.Split('|'); Disable-NetAdapterBinding -Name $a[0] -ComponentID $a[1] -ErrorAction Stop } }
     Off = { foreach ($x in @(Get-STBackup 'x|nicproto')) { if ($x) { $a = ([string]$x).Split('|'); if (Get-NetAdapter -Name $a[0] -ErrorAction SilentlyContinue) { Enable-NetAdapterBinding -Name $a[0] -ComponentID $a[1] -ErrorAction Stop } } }; Remove-STBackup 'x|nicproto' }
 }
 $Global:STTcpOld = @('Tcp1323Opts', 'SackOpts', 'TcpWindowSize', 'GlobalMaxTcpWindowSize', 'EnablePMTUDiscovery', 'EnablePMTUBHDetect' | ForEach-Object { New-STReg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' $_ $null })
@@ -6992,6 +7415,41 @@ Add-STTweak @{
         if ($v -and $v -ne 'Normal') { Save-STBackup 'x|tcprepair' $v.ToLower(); $out = & netsh.exe int tcp set global autotuninglevel=normal; if ($LASTEXITCODE -ne 0) { throw "netsh: $(@($out) -join ' ')" } }
     }
     Off = { Disable-STRegPart $Global:STTcpOld; $v = [string](Get-STBackup 'x|tcprepair'); if ($v -match '^[a-z]+$') { $null = & netsh.exe int tcp set global "autotuninglevel=$v" }; Remove-STBackup 'x|tcprepair' }
+}
+# Old guides tell people to fix the speed of the network cable by hand, or to take the checksums away from the network chip. Both cost more today than they bring.
+# *SpeedDuplex: 1 to 5 are speeds up to 100 Mbps and half duplex, 0 is auto. Checksums: 0 is off.
+function Get-STNicOdd {
+    foreach ($n in @(Get-STNics | Where-Object { -not $_.Wifi })) {
+        foreach ($p in $n.Props) {
+            $k = [string]$p.RegistryKeyword; $v = [string]@($p.RegistryValue)[0]; $d = [string]@($p.DefaultRegistryValue)[0]
+            if ($ST.NicNow.ContainsKey("$($n.Guid)|$k")) { $v = [string]$ST.NicNow["$($n.Guid)|$k"] }
+            if (-not $d -or $v -eq $d) { continue }
+            if (($k -eq '*SpeedDuplex' -and $v -in '1', '2', '3', '4', '5') -or ($k -in '*IPChecksumOffloadIPv4', '*TCPChecksumOffloadIPv4', '*UDPChecksumOffloadIPv4' -and $v -eq '0')) { [pscustomobject]@{ Nic = $n; Kw = $k; Label = [string]$p.DisplayName; Cur = $v; Def = $d } }
+        }
+    }
+}
+Add-STTweak @{
+    Id = 'nicrepair'; Page = 'Network'; Group = 'Network tuning'; Name = 'Repair old adapter tweaks'
+    Desc = 'Old guides set the speed of the network cable by hand or turn off the checksum help of the network chip. The first can cut a fast line down to 100 Mbps and lose packets, the second gives work of the chip to your processor. This puts both back to what the driver wants.'
+    Info = 'Only the settings that were changed are touched. If you set the speed by hand because a cable makes trouble, leave this off and get a new cable.'
+    Ev = 'Documented'; Note = 'Reconnects'
+    Changes = 'Adapter settings *SpeedDuplex, *IPChecksumOffloadIPv4, *TCPChecksumOffloadIPv4 and *UDPChecksumOffloadIPv4 = the default of the driver'
+    Avail = { if ($ST.Store.applied -notcontains 'nicrepair' -and -not @(Get-STNicOdd).Count) { 'Nothing to repair: your adapter has the values of its driver.' } }
+    Test = { -not @(Get-STNicOdd).Count }
+    On = {
+        $l = @(Get-STNicOdd); if (-not $l.Count) { return }
+        $ST.Store.backups['x|nicrepair'] = @(@(Get-STBackup 'x|nicrepair') + @($l | ForEach-Object { "$($_.Nic.Guid)|$($_.Kw)|$($_.Cur)" }) | Where-Object { $_ })
+        foreach ($x in $l) { Set-STNicValue $x $x.Def }
+    }
+    Off = {
+        $left = @()
+        foreach ($b in @(Get-STBackup 'x|nicrepair')) {
+            if (-not $b) { continue }; $g, $k, $v = ([string]$b).Split('|'); $n = @(Get-STNics | Where-Object { $_.Guid -eq $g })[0]
+            if ($n) { Set-STNicValue ([pscustomobject]@{ Nic = $n; Kw = $k }) $v } else { $left += [string]$b }
+        }
+        if ($left.Count) { $ST.Store.backups['x|nicrepair'] = $left; throw 'An adapter that was repaired is not plugged in. Plug it in and turn this off again.' }
+        Remove-STBackup 'x|nicrepair'
+    }
 }
 Add-STTweak @{
     Id = 'wpadoff'; Page = 'Network'; Group = 'Network tuning'; Name = 'No automatic proxy search'
@@ -7383,6 +7841,7 @@ Add-STTweak @{
             $b = Get-STBackup 'x|lowres'
             $r = [ShadowNative]::SetMode($b.Dev, $b.W, $b.H, $b.Hz)
             if ($r -ne 0) { throw "Windows could not go back to $($b.W) x $($b.H) (code $r). Choose it in Settings > System > Display." }
+            if ($ST.Store.applied -contains 'refresh') { & $ST.ById.refresh.On }   # the old size comes back with the refresh rate it had
         }
         Remove-STBackup 'x|lowres'
     }
@@ -7605,7 +8064,7 @@ $Global:STUpgradeHandlers = @('Previous Installations', 'Windows Upgrade Log Fil
 $Global:STCleanItems = @(
     @{ Id = 'usertemp'; Name = 'Your temp files'; Def = $true
        Desc = 'Leftovers from installers and apps in your temp folder. Files from the last 12 hours are kept.'
-       Paths = { @(@{ P = $env:TEMP; Age = 12 }) } },
+       Paths = { @(@{ P = $(if ($ST.Hw.UserSid) { "$env:LOCALAPPDATA\Temp" } else { $env:TEMP }); Age = 12 }) } },
     @{ Id = 'wintemp'; Name = 'Windows temp files'; Def = $true
        Desc = 'The shared Windows temp folder. Files from the last 12 hours are kept.'
        Paths = { @(@{ P = "$env:windir\Temp"; Age = 12 }) } },
@@ -7720,6 +8179,7 @@ function Start-STAsUser([string]$Exe, [string]$Arguments = '') {
     $def.Principal.LogonType = 3
     $def.Principal.RunLevel = 0
     $def.Settings.ExecutionTimeLimit = 'PT0S'
+    $def.Settings.Priority = 4   # normal. The usual 7 is below normal, and Explorer would pass that on to every game started from it.
     $def.Settings.DisallowStartIfOnBatteries = $false
     $def.Settings.StopIfGoingOnBatteries = $false
     $a = $def.Actions.Create(0); $a.Path = $Exe; if ($Arguments) { $a.Arguments = $Arguments }
@@ -7794,6 +8254,10 @@ function Get-STDnsState {
 function Set-STDns([int]$Index, [string]$Preset) {
     $a = Get-NetAdapter -InterfaceIndex $Index -ErrorAction Stop
     $g = [string]$a.InterfaceGuid
+    if ($Preset -ne 'Automatic') {
+        $ok = $false; foreach ($s in $Global:STDns[$Preset][0, 1]) { if (-not $ok) { try { $ok = @(Resolve-DnsName -Name 'www.microsoft.com' -Type A -Server $s -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop).Count -gt 0 } catch { } } }
+        if (-not $ok) { throw "$Preset does not answer from your network, so nothing was changed." }
+    }
     if (-not $ST.Store.dns.ContainsKey($g)) {
         $ST.Store.dns[$g] = @{
             Name = $a.Name
@@ -7816,6 +8280,9 @@ function Restore-STDns {
             $servers = @(([string]$b.V4 -split '[,\s]+') + ([string]$b.V6 -split '[,\s]+') | Where-Object { $_ })
             if ($servers.Count) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $servers -ErrorAction Stop }
             else { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop }
+        } else {
+            # An adapter that is not plugged in now keeps its servers here. Nothing there means automatic.
+            foreach ($x in @(@('Tcpip', $b.V4), @('Tcpip6', $b.V6))) { $p = "HKLM:\SYSTEM\CurrentControlSet\Services\$($x[0])\Parameters\Interfaces\$g"; if ((Get-STReg $p 'NameServer').Exists) { Set-STReg $p 'NameServer' 'String' ([string]$x[1]) } }
         }
         $ST.Store.dns.Remove($g)
     }
@@ -7884,7 +8351,7 @@ function Measure-STTcp([string]$Target, [int]$Port = 443, [int]$Count = 3) {
 }
 function Test-STPing {
     $targets = New-Object System.Collections.ArrayList
-    $gw = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1
+    $gw = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
     # Routers get a slower ping: many stop answering a PC that pings them several times a second.
     if ($gw -and $gw.NextHop -and $gw.NextHop -ne '0.0.0.0') { [void]$targets.Add(@{ Name = 'Your router'; Host = $gw.NextHop; Kind = 'ICMP'; Gap = 350 }) }
     [void]$targets.Add(@{ Name = 'Cloudflare'; Host = '1.1.1.1'; Kind = 'ICMP'; Gap = 120 })
@@ -7907,12 +8374,13 @@ function Test-STPing {
 $Global:STFortnite = [ordered]@{ 'NA-East' = 'nae'; 'NA-Central (Texas)' = 'nac'; 'NA-West' = 'naw'; 'Europe' = 'eu'; 'Brazil' = 'br'; 'Oceania' = 'oce'; 'Asia' = 'asia'; 'Middle East' = 'me' }
 # Where else to measure when Epic's own address does not answer a ping: servers in the same area.
 $Global:STSame = @{ 'F:nae' = 'us-east-1'; 'F:nac' = 'dallas'; 'F:naw' = 'us-west-1'; 'F:eu' = 'eu-central-1'; 'F:br' = 'sa-east-1'; 'F:oce' = 'ap-southeast-2'; 'F:asia' = 'ap-northeast-1'; 'F:me' = 'me-central-1' }
+$Global:STSubOf = @{ 'nae' = 'va'; 'nac' = 'tx'; 'naw' = 'ncal'; 'eu' = 'de'; 'br' = 'sao'; 'oce' = 'syd'; 'asia' = 'tok'; 'me' = 'bah' }
 # F:nae is a Fortnite server, dallas a place in Texas (Akamai, Amazon and Google have servers there), us-east-1 an Amazon region.
 # Every place has test servers of several kinds as host|port, the best one first, because a network can close one kind: port 0 is a normal ping, 7770 the UDP ping
 # beacon Amazon runs for game servers, 443 and 80 a small web request.
 function Get-STServers([string]$Code) {
     if ($Code -like 'G:*') { return @($Code.Substring(2).Split(';')[0, 1] | Where-Object { $_ } | ForEach-Object { "$_|0" }) }
-    if ($Code -like 'F:*') { return @("ping-$($Code.Substring(2)).ds.on.epicgames.com|0") + @(Get-STServers $Global:STSame[$Code] | Where-Object { $_ -notlike '*|0' }) }
+    if ($Code -like 'F:*') { return @("ping-$($Code.Substring(2)).ds.on.epicgames.com|0", "ping-$($Global:STSubOf[$Code.Substring(2)]).ds.on.epicgames.com|0") + @(Get-STServers $Global:STSame[$Code] | Where-Object { $_ -notlike '*|0' }) }
     if ($Code -eq 'dallas') { return 'speedtest.dallas.linode.com|0', 'gamelift-ping-dfw.us-east-1.api.aws|7770', 'speedtest.dallas.linode.com|443', 'storage.us-south1.rep.googleapis.com|443', 'speedtest.dallas.linode.com|80' }
     return "dynamodb.$Code.amazonaws.com|443", "gamelift-ping.$Code.api.aws|7770", "ec2.$Code.amazonaws.com|443", "s3.$Code.amazonaws.com|443", "dynamodb.$Code.amazonaws.com|80"
 }
@@ -7920,6 +8388,8 @@ function Get-STServer([string]$Code) { $h, $p = @(Get-STServers $Code)[0].Split(
 # A server of this place that answers now.
 function Find-STServer([string]$Code, [int]$Tries = 1) {
     $all = [string[]]@(Get-STServers $Code)
+    # A relay only carries the networks of the game servers, so one of those is measured when there is one.
+    if ($n = [string]$ST.Store.boost.nets) { $in = @($all | Where-Object { Test-STInNets $_.Split('|')[0] $n }); $all = [string[]]($in + @($all | Where-Object { $in -notcontains $_ })) }
     for ($i = 0; $i -lt $Tries; $i++) {
         if ($i) { Start-Sleep -Seconds 2 }
         $n = [ShadowRoute]::First($all, 4000); if ($n -ge 0) { $h, $p = $all[$n].Split('|'); if ($n) { Write-STLog "boost: $Code answers at $($all[$n])" }; return @{ Host = $h; Port = [int]$p } }
@@ -7940,6 +8410,314 @@ function Get-STNetTrouble {
 }
 function Get-STStops([string]$To) { return [ShadowRoute]::Stops($To, 22) }
 function Get-STStopNames([string[]]$Ip) { return [ShadowRoute]::Names($Ip, 2500) }
+# ---------------------------------------------------------------------------
+#  The lowest ping in Fortnite, measured (5.8)
+# ---------------------------------------------------------------------------
+# Every place Fortnite plays in: its region in the game, its name, and about where it is. The key is the word in the address Epic Games names for testing
+# the ping to it ("Fortnite latency and ping troubleshooting"). They answer a normal ping.
+$Global:STSub = [ordered]@{ 'va' = 'NA-East|Virginia|38.9|-77.4'; 'oh' = 'NA-East|Ohio|40.0|-83.0'; 'tx' = 'NA-Central|Texas|32.8|-96.8'; 'ia' = 'NA-Central|Iowa|41.3|-95.9'; 'mx' = 'NA-Central|Mexico|20.6|-100.4'
+    'ncal' = 'NA-West|Northern California|37.4|-121.9'; 'or' = 'NA-West|Oregon|45.8|-119.7'; 'gb' = 'Europe|United Kingdom|51.5|-0.1'; 'fr' = 'Europe|France|48.9|2.4'; 'de' = 'Europe|Germany|50.1|8.7'
+    'sao' = 'Brazil|Sao Paulo|-23.5|-46.6'; 'syd' = 'Oceania|Sydney|-33.9|151.2'; 'tok' = 'Asia|Tokyo|35.7|139.7'; 'bah' = 'Middle East|Bahrain|26.0|50.5'; 'mum' = 'Middle East|Mumbai|19.1|72.9' }
+# No place picked yet: a server that answers from everywhere. Epic Games renames its addresses now and then, so the one of the whole region comes behind it (ShadowRoute.Find).
+function Get-STSubHost([string]$Code) {
+    if ($env:SHADOW_PING_HOST) { return $env:SHADOW_PING_HOST }; if (-not $Global:STSub.Contains($Code)) { return '1.1.1.1' }
+    return (@($Code) + @($Global:STSubOf.Keys | Where-Object { $Global:STSubOf[$_] -eq $Code }) | ForEach-Object { "ping-$_.ds.on.epicgames.com" }) -join ','
+}
+function Get-STSubName([string]$Code) { if ($Global:STSub.Contains($Code)) { return $Global:STSub[$Code].Split('|')[1] }; return '1.1.1.1' }
+# Why this place gives no answer.
+function Get-STNoAnswer { $w = Get-STNetTrouble; if ($w) { return $w }; return 'The Fortnite server gave no answer. A firewall or your network may block ping.' }
+# All places at once, and then the three quickest ones more exactly. The quickest one first.
+function Test-STPlaces {
+    $c = @($Global:STSub.Keys); Set-STProgress "Pinging all $($c.Count) places of Fortnite..."
+    $ms = [ShadowRoute]::Times([string[]]@($c | ForEach-Object { "$(Get-STSubHost $_)|0" }), 6, 7000)
+    # One lost ping must not take a place off the list, so the silent ones are asked once more.
+    $no = @(for ($i = 0; $i -lt $c.Count; $i++) { if ($ms[$i] -lt 0) { $i } })
+    if ($no.Count -and $no.Count -lt $c.Count) { $two = [ShadowRoute]::Times([string[]]@($no | ForEach-Object { "$(Get-STSubHost $c[$_])|0" }), 6, 5000); for ($i = 0; $i -lt $no.Count; $i++) { $ms[$no[$i]] = $two[$i] } }
+    $all = @(@(for ($i = 0; $i -lt $c.Count; $i++) { if ($ms[$i] -ge 0) { [pscustomobject]@{ Code = $c[$i]; Low = [double]$ms[$i]; Ping = -1.0; Jitter = -1.0; Loss = -1.0 } } }) | Sort-Object Low)
+    if (-not $all.Count) { throw (Get-STNoAnswer) }
+    foreach ($x in @($all | Select-Object -First 3)) {
+        Set-STProgress "Measuring $(Get-STSubName $x.Code) more exactly..."
+        $m = [ShadowRoute]::Measure((Get-STSubHost $x.Code), 0, 25, 150); if ($m[0] -ge 0) { $x.Ping = $m[0]; $x.Jitter = $m[1]; $x.Loss = $m[2]; $x.Low = [Math]::Min($x.Low, $m[3]) }
+    }
+    return @(@($all | Select-Object -First 3 | Sort-Object { if ($_.Ping -ge 0) { $_.Ping } else { $_.Low } }) + @($all | Select-Object -Skip 3))
+}
+# A run of pings in numbers. In milliseconds, -1 for one without an answer. Spikes: 20 ms over the usual ping, or lost. Even: percent of all pings within 5 ms of the usual one.
+function Get-STSteady([double[]]$All) {
+    $ok = @($All | Where-Object { $_ -ge 0 }); if (-not $ok.Count) { throw (Get-STNoAnswer) }
+    $s = @($ok | Sort-Object); $mid = $s[[int][Math]::Floor($s.Count / 2)]; $j = 0.0; for ($i = 1; $i -lt $ok.Count; $i++) { $j += [Math]::Abs($ok[$i] - $ok[$i - 1]) }
+    return @{ Avg = [double]($ok | Measure-Object -Average).Average; Low = [double]$s[0]; High = [double]$s[-1]; Jit = $j / [Math]::Max(1, $ok.Count - 1); Lost = 100.0 * ($All.Count - $ok.Count) / $All.Count
+        Spikes = @($All | Where-Object { $_ -lt 0 -or $_ -ge $mid + 20 }).Count; Even = 100.0 * @($ok | Where-Object { [Math]::Abs($_ - $mid) -le 5 }).Count / $All.Count }
+}
+# Twice a second, so this feels every short jump that a match would feel. Nothing comes back when the user stops it.
+function Measure-STSteady([string]$Code, [int]$Seconds, [string]$Say) {
+    $r = New-Object ShadowRoute -ArgumentList (Get-STSubHost $Code), 0; $v = New-Object System.Collections.ArrayList; $w = [Diagnostics.Stopwatch]::StartNew(); $said = -1
+    while ($w.Elapsed.TotalSeconds -lt $Seconds) {
+        if ($Global:Sync.Stop) { return }
+        $left = [int][Math]::Ceiling($Seconds - $w.Elapsed.TotalSeconds); if ($left -ne $said) { Set-STProgress "$Say $left seconds left..."; $said = $left }
+        $at = $w.ElapsedMilliseconds; [void]$v.Add([double]$r.Once())
+        Start-Sleep -Milliseconds ([int][Math]::Max(10, 500 - ($w.ElapsedMilliseconds - $at)))
+    }
+    return (Get-STSteady $v)
+}
+# ----- Does one network switch help on this line? Off, on, off, on, and the ping to the same place after every change.
+# 1: better with it, -1: worse, 0: nobody can tell. Two runs of the same kind also differ, on Wi-Fi a lot. Only a difference three times as big counts, or chance would find something in every fourth test.
+function Compare-STRuns([double[]]$With, [double[]]$Without, [double]$Least) {
+    $gap = [Math]::Max($Least, 3 * [Math]::Max([Math]::Abs($With[0] - $With[1]), [Math]::Abs($Without[0] - $Without[1]))); $less = ($Without[0] + $Without[1] - $With[0] - $With[1]) / 2
+    if ($less -gt $gap) { return 1 }; if ($less -lt -$gap) { return -1 }; return 0
+}
+function Get-STVerdict([array]$Runs) {
+    $on = @($Runs | Where-Object { $_.On }); $off = @($Runs | Where-Object { -not $_.On })
+    if ($on.Count -lt 2 -or $off.Count -lt 2) { return @{ Is = 0; Text = 'The test was stopped, so there is no result. The switch is the way it was.' } }
+    $c = @((Compare-STRuns @($on[0].Avg, $on[1].Avg) @($off[0].Avg, $off[1].Avg) 0.3), (Compare-STRuns @($on[0].Jit, $on[1].Jit) @($off[0].Jit, $off[1].Jit) 0.3), (Compare-STRuns @($on[0].Lost, $on[1].Lost) @($off[0].Lost, $off[1].Lost) 2))
+    $say = 'Ping {0}, jitter {1}.' -f @('Avg', 'Jit' | ForEach-Object { $d = ($on[0][$_] + $on[1][$_] - $off[0][$_] - $off[1][$_]) / 2; if ([Math]::Abs($d) -lt 0.05) { 'the same' } elseif ($d -lt 0) { '{0:N1} ms lower' -f -$d } else { '{0:N1} ms higher' -f $d } })
+    if ($c -contains 1 -and $c -notcontains -1) { return @{ Is = 1; Text = "It helps on your line. $say The switch is on now." } }
+    if ($c -contains -1 -and $c -notcontains 1) { return @{ Is = -1; Text = "It makes your line worse. $say The switch is off now." } }
+    return @{ Is = 0; Text = 'No difference that can be measured: with it and without it the runs are alike. The switch is the way it was.' }
+}
+# An adapter that has just restarted can list no settings for a moment. There would be nothing to change, and nothing to put back.
+function Wait-STNicList($t) {
+    for ($i = 0; $t.Net -and -not @($t.Net | ForEach-Object { Get-STNicTargets $_ }).Count; $i++) {
+        if ($i -ge 20) { throw 'The network adapter does not list its settings right now. Restart the PC, and then look if this switch is the way you want it.' }
+        Start-Sleep -Seconds 1; $ST.Cache.Nics = $null
+    }
+}
+function Set-STSwitch($t, [bool]$On) {
+    # A switch that is on for a part only is not off yet.
+    if ([bool](Test-STTweak $t) -eq $On -and ($ST.Store.applied -contains $t.Id) -eq $On) { return }
+    Wait-STNicList $t; $e = $(if ($On) { Enable-STTweak $t } else { Disable-STFully $t }); if ($e) { throw $e }
+    foreach ($x in @(Complete-STNet)) { if ($x) { throw $x } }
+    Wait-STNicList $t; if ([bool](Test-STTweak $t) -ne $On) { throw 'Windows or the driver keeps this setting the way it is, so there is nothing to compare.' }
+}
+function Wait-STAnswer([string]$Code, [int]$Seconds = 45) {
+    Set-STProgress 'Waiting until the connection is back...'; $w = [Diagnostics.Stopwatch]::StartNew()
+    while ($w.Elapsed.TotalSeconds -lt $Seconds) { if ($Global:Sync.Stop) { return }; if ([ShadowRoute]::First([string[]]@("$(Get-STSubHost $Code)|0"), 2500) -ge 0) { Start-Sleep -Seconds 3; return }; Start-Sleep -Milliseconds 500 }
+    throw 'The connection did not come back in time. The switch is the way it was.'
+}
+# The network adapter the internet runs on. Nothing is sent: Windows only says which address it would use. Behind a tunnel (VPN) a cable counts first, then the fastest adapter with a router.
+function Get-STLineNic {
+    $all = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -notin 'Loopback', 'Tunnel' -and $_.GetIPProperties().GatewayAddresses.Count } | Sort-Object @{ Expression = { [string]$_.NetworkInterfaceType -like 'Wireless*' } }, @{ Expression = 'Speed'; Descending = $true })
+    if ($all.Count -gt 1) {
+        $u = New-Object Net.Sockets.UdpClient; $me = ''; try { $u.Connect('1.1.1.1', 53); $me = [string]$u.Client.LocalEndPoint.Address } catch { } finally { $u.Close() }
+        foreach ($n in $all) { if ($me -and @($n.GetIPProperties().UnicastAddresses | Where-Object { [string]$_.Address -eq $me }).Count) { return $n } }
+    }
+    return $all[0]
+}
+# Why this switch cannot be tested right now. A switch that changes another adapter than the one the internet runs on would only show chance.
+function Get-STTryNot($t, $Nic) {
+    if (-not $Nic) { return '' }
+    if ($t.Id -in 'wifisteady', 'wifipower') {
+        if ([string]$Nic.NetworkInterfaceType -notlike 'Wireless*') { return 'This switch is for Wi-Fi, and your internet does not run over Wi-Fi right now.' }
+        if ($t.Id -eq 'wifipower' -and -not [ShadowNative]::OnAC()) { return 'This switch only works while the charger is plugged in.' }
+        return ''
+    }
+    if ($t.Id -eq 'nicrepair' -and [string]$Nic.NetworkInterfaceType -like 'Wireless*') { return 'This switch is for the network cable, and your internet runs over Wi-Fi right now.' }
+    $its = @($t.Net | Where-Object { $_ } | ForEach-Object { Get-STNicTargets $_ } | ForEach-Object { $_.Nic.Guid })
+    if ($t.Net -and $its -notcontains [string]$Nic.Id) { return 'Your internet runs over another adapter right now, for example Wi-Fi, another cable port or a VPN. This switch does not change that one, so there is nothing to measure.' }
+    return ''
+}
+# What a crash or a power cut left behind: a recording that still runs, and a switch in the middle of its test.
+function Stop-STLeft {
+    if (-not $ST.Hw.IsAdmin) { return }
+    if (Test-Path -LiteralPath (Join-Path $ST.Data 'who.etl')) { Stop-STWho }
+    $x = $ST.Store['try']; if (-not $x) { return }
+    # The note stays when this fails, for example because a USB adapter is not plugged in yet. After three starts it is given up.
+    $x['N'] = 1 + [int]$x['N']; if ($x['N'] -ge 3) { [void]$ST.Store.Remove('try') }; Save-STStore
+    if ($ST.ById[[string]$x.Id]) { Set-STSwitch $ST.ById[[string]$x.Id] ([bool]$x.On); Write-STLog "TRY  $($x.Id): cut off, put back" }
+    [void]$ST.Store.Remove('try'); Save-STStore
+}
+function Compare-STSwitch([string]$Id, [string]$Code, [int]$Seconds) {
+    if (-not $ST.Hw.IsAdmin) { throw 'Start Shadow Tweaks as administrator for this.' }
+    # Nothing is changed when what was there cannot be written down.
+    Import-STStore; Save-STStore
+    $t = $ST.ById[$Id]; $no = Get-STAvail $t; if ($no) { throw $no }
+    $nic = $null; try { $nic = Get-STLineNic } catch { }; $no = Get-STTryNot $t $nic; if ($no) { throw $no }
+    $was = [bool](Test-STTweak $t); if ($was -and $ST.Store.applied -notcontains $Id) { throw 'This PC was set like this before Shadow Tweaks, so there is nothing to compare it with.' }
+    foreach ($o in @($t.Not)) { if ($o -and (Test-STTweak $ST.ById[[string]$o])) { throw "Turn off ""$($ST.ById[[string]$o].Name)"" first, because the two do the opposite." } }
+    if ([ShadowRoute]::First([string[]]@("$(Get-STSubHost $Code)|0"), 5000) -lt 0) { throw (Get-STNoAnswer) }
+    $runs = @(); $end = $was; $ST.Store['try'] = @{ Id = $Id; On = $was }; Save-STStore
+    try {
+        foreach ($on in $false, $true, $false, $true) {
+            if ($Global:Sync.Stop) { break }
+            Set-STSwitch $t $on; Wait-STAnswer $Code; if ($Global:Sync.Stop) { break }
+            $m = Measure-STSteady $Code $Seconds "Test $($runs.Count + 1) of 4, switch $(if ($on) { 'on' } else { 'off' }):"; if (-not $m) { break }
+            $m.On = $on; $runs += $m
+        }
+        $say = Get-STVerdict $runs; if ($say.Is) { $end = $say.Is -gt 0 }
+    } finally { Set-STProgress 'Putting the switch where it belongs...'; Set-STSwitch $t $end; [void]$ST.Store.Remove('try'); Save-STStore }
+    Write-STLog "TRY  $Id`: $($say.Text)"
+    return @{ Runs = $runs; Text = $say.Text; Is = $say.Is; State = (Invoke-STScan) }
+}
+# ----- Who uses the line right now? For 3 seconds Windows writes down which program sends and receives how much, the list Resource Monitor shows too. No packet is opened.
+function Stop-STWho { try { [void](Invoke-STTool 'logman.exe' 'stop ShadowWho -ets') } catch { }; Remove-Item -LiteralPath (Join-Path $ST.Data 'who.etl') -Force -ErrorAction SilentlyContinue }
+function Get-STLineUse {
+    if (-not $ST.Hw.IsAdmin) { throw 'Start Shadow Tweaks as administrator for this.' }
+    Set-STProgress 'Looking for 3 seconds at who uses your internet...'
+    $f = Join-Path $ST.Data 'who.etl'; Stop-STWho
+    try {
+        $say = Invoke-STTool 'logman.exe' "start ShadowWho -p Microsoft-Windows-Kernel-Network 0x30 0xff -o `"$f`" -ets"
+        Start-Sleep -Seconds 3; try { [void](Invoke-STTool 'logman.exe' 'stop ShadowWho -ets') } catch { }
+        if (-not (Test-Path -LiteralPath $f)) { throw "Windows could not write down who uses the line. It said: $say" }
+        return (Get-STLineSum (Read-STNetLog $f))
+    } finally { Stop-STWho }
+}
+# Every tunnel that is up: a VPN, another booster, or a route of Shadow Booster. Its name and what it is.
+function Get-STTunnels {
+    return @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { [string]$_.OperationalStatus -eq 'Up' } | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Text = "$($_.Name) $($_.Description)"; Ppp = [string]$_.NetworkInterfaceType -eq 'Ppp' } } |
+        Where-Object { $_.Text -notmatch 'Pseudo|Teredo|ISATAP|6to4|WAN Miniport' -and ($_.Ppp -or $_.Text -match "$($Global:STDallas)|WARP|VPN|WireGuard|Wintun|TAP-|NordLynx|Mullvad|Surfshark|Proton|ExitLag|GearUP|Hamachi|Radmin") })
+}
+# At home or in this PC: that does not use the internet line. Addresses come as a number, the first part in the lowest byte, or as 16 bytes (IPv6).
+function Test-STLocal($A) {
+    if ($A -is [byte[]]) { return (($A[0] -band 0xFE) -eq 0xFC -or ($A[0] -eq 0xFE -and ($A[1] -band 0xC0) -eq 0x80) -or $A[0] -eq 0xFF -or -not @($A[0..14] | Where-Object { $_ }).Count) }
+    $a0 = [long]$A -band 255; $a1 = ([long]$A -shr 8) -band 255
+    return ($a0 -in 0, 10, 127 -or $a0 -ge 224 -or ($a0 -eq 192 -and $a1 -eq 168) -or ($a0 -eq 172 -and $a1 -ge 16 -and $a1 -le 31) -or ($a0 -eq 169 -and $a1 -eq 254))
+}
+# Sent: 10 and 42, with IPv6 26 and 58. Received: 11 and 43, with IPv6 27 and 59. Values: number of the program, size, and the two addresses.
+# shortcut: only the first 12000 packets are read, less than a second of a very fast download, and the speed is the one of that part; read more when short bursts get missed
+function Read-STNetLog([string]$File) {
+    $sum = @{}; $near = @{}; $from = $null; $to = $null; $n = 0
+    $r = New-Object System.Diagnostics.Eventing.Reader.EventLogReader -ArgumentList $File, ([System.Diagnostics.Eventing.Reader.PathType]::FilePath)
+    try {
+        while ($n -lt 12000) {
+            $x = $r.ReadEvent(); if (-not $x) { break }
+            try {
+                $up = $x.Id -in 10, 26, 42, 58; if (-not $up -and $x.Id -notin 11, 27, 43, 59) { continue }
+                $n++; if (-not $from) { $from = $x.TimeCreated }; $to = $x.TimeCreated; $v = $x.Properties; $two = "$($v[2].Value)|$($v[3].Value)"
+                if (-not $near.ContainsKey($two)) { $near[$two] = (Test-STLocal $v[2].Value) -and (Test-STLocal $v[3].Value) }
+                if (-not $near[$two]) { $k = "$($v[0].Value)|$([int]$up)"; $sum[$k] = [double]$sum[$k] + [double]$v[1].Value }
+            } finally { $x.Dispose() }
+        }
+    } finally { $r.Dispose() }
+    return @{ Sum = $sum; Sec = $(if ($n -ge 12000) { [Math]::Max(0.02, ($to - $from).TotalSeconds) } else { 3.0 }) }
+}
+function Get-STLineSum($Log) {
+    $svc = @{}; foreach ($s in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId })) { $svc["$($s.ProcessId)"] = @($svc["$($s.ProcessId)"] | Where-Object { $_ }) + [string]$s.DisplayName }
+    $o = @{}
+    foreach ($k in @($Log.Sum.Keys)) {
+        $id, $up = $k.Split('|'); $n = ''; try { $n = [string](Get-Process -Id ([int]$id) -ErrorAction Stop).ProcessName } catch { $n = 'A program that is closed now' }
+        if ($id -in '0', '4') { $n = 'Windows itself' } elseif ($n -eq 'svchost') { $n = "Windows: $(@($svc[$id] | Where-Object { $_ } | Select-Object -First 2) -join ', ')".TrimEnd(': ') }
+        if (-not $o[$n]) { $o[$n] = [pscustomobject]@{ Name = $n; Down = 0.0; Up = 0.0 } }
+        $mb = $Log.Sum[$k] * 8e-6 / $Log.Sec; if ($up -eq '1') { $o[$n].Up += $mb } else { $o[$n].Down += $mb }
+    }
+    return @($o.Values | Where-Object { $_.Down + $_.Up -ge 0.01 } | Sort-Object { $_.Down + $_.Up } -Descending | Select-Object -First 8)
+}
+# ----- The way to Fortnite: Tracert, PathPing and WinMTR in one table, and what it means
+function Get-STWayNow([string]$Code) {
+    Set-STProgress "Looking for the stations on the way to $(Get-STSubName $Code)..."
+    # The name is looked up once: a second answer can be another server.
+    $to = ''; try { $to = [string][ShadowRoute]::Find((Get-STSubHost $Code)) } catch { throw (Get-STNoAnswer) }
+    $hop = @(Get-STStops $to); if (-not $hop.Count) { throw (Get-STNoAnswer) }
+    $ip = [string[]]@($hop | ForEach-Object { $_.Split('|')[0] }); $names = @(Get-STStopNames $ip)
+    Set-STProgress 'Asking every station 40 times...'
+    return (Get-STWaySay $Code $hop $names (Get-STStopLoss $to $hop.Count) ([bool]$ST.Hw.Cable) ($ip[-1] -eq $to))
+}
+function Get-STStopLoss([string]$To, [int]$Count) { return [ShadowRoute]::Loss($To, $Count, 40, 250) }
+# $There: the last station is the server itself.
+function Get-STWaySay([string]$Code, [array]$Hop, [array]$Names, [double[]]$Loss, [bool]$Cable, [bool]$There) {
+    $rows = @(for ($i = 0; $i -lt $Hop.Count; $i++) { $a, $ms = $Hop[$i].Split('|'); [pscustomobject]@{ Ip = $a; Name = [string]$Names[$i]; Low = [double]$ms; Avg = $Loss[3 * $i + 1]; High = $Loss[3 * $i + 2]; Lost = $Loss[3 * $i] } })
+    $f = New-Object System.Collections.ArrayList; $home0 = '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)'; $end = $rows[-1]
+    # Loss at one station alone means nothing: routers answer a ping last, when nothing else is waiting. It counts when every station behind it, up to the server, loses too.
+    $bad = -1; if ($There -and $end.Lost -ge 0) { for ($i = $rows.Count - 1; $i -ge 0; $i--) { if ($rows[$i].Lost -lt 0) { continue }; if ($rows[$i].Lost -lt 5) { break }; $bad = $i } }
+    # The first station is at home. Behind it only 192.168: providers use the other private addresses inside their own network too.
+    $own = 0; if ($rows[0].Ip -match $home0 -or -not $rows[0].Ip) { $own = 1; while ($own -lt $rows.Count -and $rows[$own].Ip -like '192.168.*') { $own++ } }
+    if ($bad -ge 0) {
+        $t = "$([Math]::Round($end.Lost))% of the packets get lost, and it starts at station $($bad + 1). "
+        $t += $(if ($bad -lt $own) { 'That is at home: your router, or the Wi-Fi or cable to it. Try another cable and port, and "Find my ping spikes" on this page.' }
+                elseif ($bad -le $own + 1) { 'That is your line, or the first station of your provider. Restart the modem and the router once. If it stays, send this table to your provider.' }
+                else { 'That is behind the first stations of your provider, so no setting on this PC changes it. Send this table to your provider. Shadow Booster can go around it when it finds a better route.' })
+        [void]$f.Add(@('Bad', $t))
+    } elseif ($There -and $end.Lost -gt 0) { [void]$f.Add(@('Info', "$([Math]::Round(40 * $end.Lost / 100)) of 40 packets to the server got lost. One can be chance. Look again: if it happens every time, send this table to your provider.")) }
+    elseif ($There -and $end.Lost -eq 0) { [void]$f.Add(@('Good', 'No packets get lost on the way. A station in the middle that shows lost packets while the last one does not is normal: routers answer a ping last.')) }
+    else { [void]$f.Add(@('Info', 'The server itself gave no answer, so nothing can be said about lost packets. Try again in a minute.')) }
+    if ($rows.Count -gt 1 -and $rows[0].Ip -match $home0 -and $rows[1].Ip -like '192.168.*') { [void]$f.Add(@('Warn', 'Two routers stand in a row at your home (double NAT). It hardly changes the ping, but it can give you a strict NAT type and failing voice chat. Set the box of your provider to bridge mode, or your own router to access point mode.')) }
+    if (@($rows | Select-Object -First 4 | Where-Object { $_.Ip -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.' }).Count) { [void]$f.Add(@('Info', 'Your provider shares one internet address between many customers (CGNAT). That does not raise the ping. If Fortnite says your NAT type is Strict, ask the provider for an address of your own.')) }
+    if ($There -and $end.Low -ge 0) {
+        $to = $null; if ($Global:STSub.Contains($Code)) { $p = $Global:STSub[$Code].Split('|'); $to = @{ Lat = [double]$p[2]; Lon = [double]$p[3] } }
+        $way = @(Get-STWay $Hop $Names); $far = Get-STDetour $way $to; $km = -1.0; if ($way.Count -and $to) { $km = Get-STKm $way[0] $to }
+        if ($way.Count) { [void]$f.Add(@('Info', "Cities on the way: $(@($way | ForEach-Object { $_.Name }) -join ', ').")) }
+        if ($far) { [void]$f.Add(@('Warn', ('Your traffic takes a detour through {0}, about {1:N0} km longer than it has to be. That costs about {2:N0} ms.' -f $far.Name, ([Math]::Round($far.Km / 50) * 50), $far.Ms))) }
+        $ping = $end.Avg; if ($ping -lt 0) { $ping = $end.Low }
+        foreach ($s in @(Get-STPingAdvice (Get-STPingParts $Hop $end.Low) $ping $Cable $false $km)) { [void]$f.Add(@('Info', $s)) }
+    }
+    return @{ To = (Get-STSubName $Code); Rows = $rows; Findings = $f }
+}
+# ----- Times the connection went away and came back within 5 minutes, in the last 7 days. Sleep, start, shutdown, tunnels and what this app did itself do not count.
+function Get-STDrops {
+    # Without administrator rights the log of this app cannot be read, and its own restarts of the adapter would count.
+    if (-not $ST.Hw.IsAdmin) { return }
+    $since = (Get-Date).AddDays(-7); $net = @(); $not = @(); $power = @(); $mine = @()
+    # Only networks of a real adapter: virtual machines and tunnels have some too.
+    try { $at = @(Get-NetAdapter -Physical -ErrorAction Stop | ForEach-Object { $_.ifIndex }); $mine = @(Get-NetConnectionProfile -ErrorAction Stop | Where-Object { $at -contains $_.InterfaceIndex } | ForEach-Object { [string]$_.Name }) } catch { }
+    try { $net = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-NetworkProfile/Operational'; Id = 10000, 10001; StartTime = $since } -ErrorAction Stop | Sort-Object TimeCreated | ForEach-Object { @{ At = $_.TimeCreated; Up = $_.Id -eq 10000; Name = [string]$_.Properties[0].Value } } | Where-Object { $mine -contains $_.Name }) } catch { }
+    if (-not $net.Count) { return }
+    foreach ($who in 'Microsoft-Windows-Kernel-Power', 'Microsoft-Windows-Kernel-General') { try { $power += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $who; Id = 12, 13, 41, 42, 107, 109, 506, 507; StartTime = $since } -ErrorAction Stop | ForEach-Object { @{ At = $_.TimeCreated; Id = $_.Id } }) } catch { } }
+    $not += @($power | ForEach-Object { $_.At })
+    try { $not += @(Get-Content -LiteralPath (Join-Path $ST.Data 'shadow.log') -Tail 3000 -ErrorAction Stop | Where-Object { $_ -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  (ON  |OFF |TRY |BOOST|FIX|DNS|ADAPTER|DRIVERS)' } | ForEach-Object { [datetime]$_.Substring(0, 19) } | Where-Object { $_ -gt $since }) } catch { }
+    return (Get-STDropList $net $not (Get-STNaps $power))
+}
+# Laptops that only doze (Modern Standby) let go of the network and take it back many times between 506 and 507. From, to, from, to...
+function Get-STNaps([array]$Power) {
+    $from = $null; foreach ($e in @($Power | Where-Object { $_.Id -in 506, 507 } | Sort-Object { $_.At })) { if ($e.Id -eq 506) { $from = $e.At } elseif ($from) { $from; $e.At; $from = $null } }
+}
+function Get-STDropList([array]$Net, [array]$Not, [array]$Naps) {
+    $last = $null
+    for ($i = 0; $i -lt $Net.Count; $i++) {
+        $x = $Net[$i]; if ($x.Up -or $x.Name -match 'ShadowDallas|WARP|WireGuard|VPN|Tailscale|ZeroTier|Hamachi') { continue }
+        $y = $null; for ($k = $i + 1; $k -lt $Net.Count -and -not $y; $k++) { if ($Net[$k].Up -and $Net[$k].Name -eq $x.Name) { $y = $Net[$k] } }; if (-not $y) { continue }
+        $s = ($y.At - $x.At).TotalSeconds; if ($s -gt 300 -or ($last -and ($x.At - $last).TotalSeconds -lt 60)) { continue }
+        if (@($Not | Where-Object { [Math]::Abs(($_ - $x.At).TotalSeconds) -lt 180 }).Count) { continue }
+        $nap = $false; for ($k = 0; $k + 1 -lt @($Naps).Count; $k += 2) { if ($x.At -ge $Naps[$k] -and $x.At -le $Naps[$k + 1]) { $nap = $true } }; if ($nap) { continue }
+        $last = $y.At; @{ At = $x.At; Sec = $s }
+    }
+}
+# Damaged packets of the adapter, and packets of all programs that were sent and that had to be sent again, since Windows started
+function Get-STFaults($Nic) {
+    $q = $Nic.GetIPStatistics(); $g = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetTcpIPv4Statistics()
+    return [double[]]@(($q.IncomingPacketsWithErrors + $q.OutgoingPacketsWithErrors), $g.SegmentsResent, $g.SegmentsSent)
+}
+function Get-STFaultFindings($Info, [bool]$Wifi) {
+    if (-not $Info) { return }
+    if ($Info.Faults) {
+        $bad, $again, $sent = $Info.Faults
+        if (-not $Wifi -and $bad -ge 3) { , @('Bad', "$([int]$bad) damaged packets reached your network adapter during the test. That comes from the cable, the plug or the port. Try another cable and another port of the router.") }
+        if ($again -ge 20 -and $sent -gt 0 -and $again / $sent -gt 0.02) { , @('Warn', ('{0:N1}% of what your programs sent had to be sent again. Under 1% is normal. Packets get lost on your line or behind it: "Way to Fortnite" on this page shows where.' -f (100 * $again / $sent))) }
+    }
+    $d = @($Info.Drops | Where-Object { $_ }); if ($d.Count) {
+        $z = $d[-1]; $t = "Your connection went away and came back $($d.Count) time$(if ($d.Count -gt 1) { 's' }) in the last 7 days, last on $($z.At.ToString('dddd, h:mm tt')) for $([int][Math]::Max(1, $z.Sec)) seconds. "
+        , @('Warn', ($t + $(if ($Wifi) { 'On Wi-Fi that is a weak signal, an old driver or the router. Compare with a phone in the same place.' } elseif (-not $Info.Faults) { 'That is the cable, the Wi-Fi signal, the network driver or the router.' } else { 'With a cable that is the cable, the port, the network driver or the router. Try another cable first.' })))
+    }
+}
+# ----- Wi-Fi: the quietest channel of those that do not overlap. A strong network counts three times. Nothing is said when the own one is about as quiet.
+function Get-STBestChannel([array]$Others, [string]$Band, [int64]$KHz) {
+    $names = @(); $mids = @(); $wide = 24000; $own = $KHz
+    if ($Band -eq '2.4 GHz') { $names = '1', '6', '11'; $mids = 2412000, 2437000, 2462000 }
+    elseif ($Band -eq '5 GHz') { $wide = 40000; $names = '36 to 48', '149 to 161'; $mids = 5210000, 5775000; $own = @(5210000, 5290000, 5530000, 5610000, 5690000, 5775000 | Where-Object { [Math]::Abs($_ - $KHz) -le $wide })[0] }
+    if (-not $names.Count -or -not $own) { return '' }
+    $at = { param($m) $n = @($Others | Where-Object { [Math]::Abs($_.KHz - $m) -le $wide }); @{ N = $n.Count; W = $n.Count + 2 * @($n | Where-Object { $_.Rssi -ge -70 }).Count } }
+    $mine = & $at $own; $best = $null
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        $x = & $at $mids[$i]
+        # Not every country and every router allows 149 to 161, so somebody nearby has to use it.
+        if ($names[$i] -like '149*' -and -not $x.N) { continue }
+        if (-not $best -or $x.W -lt $best.W) { $best = @{ Name = $names[$i]; N = $x.N; W = $x.W } }
+    }
+    if ($best -and $mine.W -ge $best.W + 3) { return "Channel $($best.Name) is the quietest here: $($best.N) other network$(if ($best.N -ne 1) { 's' }) there, $($mine.N) on yours. Set it in the Wi-Fi settings of your router." }
+    return ''
+}
+# ----- What else a look at the adapter ($A) and the Wi-Fi ($W) shows
+function Get-STScanMore($A, $W, [bool]$Wifi) {
+    if (-not $Wifi -and [int]$A.MediaDuplexState -eq 1) { , @('Bad', 'The cable link runs at half duplex: it cannot send and receive at the same time, and packets get lost. "Speed & Duplex" of the adapter belongs on Auto Negotiation. Is it there already? Then try another cable and another router port.', @('nicrepair')) }
+    elseif (@(Get-STNicOdd).Count) { , @('Warn', 'Old tweaks changed your network adapter in a way that costs speed today. "Repair old adapter tweaks" on this page puts that back.', @('nicrepair')) }
+    $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    if ((Get-STReg $k 'ProxyEnable').Value -eq 1) { , @('Warn', "Windows sends web pages and launchers through a proxy ($([string](Get-STReg $k 'ProxyServer').Value)). The match itself does not use it. You did not set that up? Turn it off in Windows: Settings, Network & internet, Proxy.") }
+    $b = @(Get-NetAdapterBinding -Name $A.Name -ComponentID 'ms_pacer' -ErrorAction SilentlyContinue)[0]
+    if ($b -and $b.Enabled -eq $false) { , @('Warn', 'The QoS Packet Scheduler of your adapter is switched off, so Windows cannot let game packets go first. Open Network Connections, the properties of your adapter, and tick it.') }
+    if (-not $W) { return }
+    if ($W.Band -eq '2.4 GHz' -and [string]$A.PnPDeviceID -like 'USB\*') { , @('Warn', 'Your Wi-Fi stick is on USB and plays on 2.4 GHz, and USB 3 ports and drives disturb exactly this band. Go to 5 GHz first. If that does not reach you, put the stick on a short USB 2.0 extension cable, away from USB 3 ports.') }
+    if ([string]$A.InterfaceDescription -match 'MT7925' -and [string]$A.DriverVersion -match '^5\.\d+\.\d+\.\d+$' -and [version]$A.DriverVersion -lt [version]'5.6.0.3906') { , @('Warn', 'Dell names older drivers of this Wi-Fi chip (MediaTek MT7925) as the cause of unstable connections. Get version 5.6.0.3906 or newer from the support page of your PC or motherboard.') }
+    if ($W.Near -lt 0 -and $W.Rssi -lt -67 -and $W.Near -ge $W.Rssi + 10) { , @('Warn', "You are connected to a far access point ($($W.Rssi) dBm). Another one of your own network is nearer ($($W.Near) dBm). Turn Wi-Fi off and on once, so that Windows takes the nearer one.") }
+    if ($W.Best) { , @('Info', $W.Best) }
+    elseif ($W.Band -in '2.4 GHz', '5 GHz') { , @('Info', $(if ($W.Nearby) { 'No channel around you is clearly quieter than yours, so a change would bring little.' } else { 'No other network can be seen, so no quieter channel can be named. Windows hides them when location is off: Settings, Privacy & security, Location.' })) }
+}
 # Cities with big internet exchanges: name, place on the map, and how providers write them in the names of their routers.
 $Global:STCities = @('Dallas|32.8|-96.8|dllstx dlstx dfw dal dls dallas', 'Houston|29.8|-95.4|hstntx hstqtx iah hou houston', 'Austin|30.3|-97.7|austtx austin', 'San Antonio|29.4|-98.5|snantx snantxca sanantonio', 'El Paso|31.8|-106.5|elpstx elpaso', 'Lubbock|33.6|-101.9|lbcktx lubbock', 'Oklahoma City|35.5|-97.5|okcyok okc oklahoma', 'Tulsa|36.2|-95.9|tulsok tulsa', 'Little Rock|34.7|-92.3|ltrkar littlerock', 'New Orleans|30.0|-90.1|nworla neworleans',
     'Kansas City|39.1|-94.6|kscymo mci kansascity', 'St. Louis|38.6|-90.2|stlsmo stl stlouis', 'Memphis|35.1|-90.0|mmphtn memphis', 'Nashville|36.2|-86.8|nsvltn bna nashville', 'Atlanta|33.7|-84.4|atlnga atlaga atl atlanta', 'Miami|25.8|-80.2|miamfl miauflws mia miami', 'Tampa|27.9|-82.5|tampfl tpa tampa', 'Jacksonville|30.3|-81.7|jcvlfl jax jacksonville', 'Charlotte|35.2|-80.8|chrlnc clt charlotte', 'Ashburn|39.0|-77.5|asbnva ashbva iad ash ashburn', 'Washington|38.9|-77.0|washdc dca washington', 'Philadelphia|40.0|-75.2|phlapa phl philadelphia',
@@ -8130,31 +8908,99 @@ sysctl -p /etc/sysctl.d/99-shadow-booster.conf
 systemctl enable --now wg-quick@wg0
 '@
 # Two halves in place of 0.0.0.0/0: that would also switch on WireGuard's block for everything outside the tunnel, printers and other PCs at home included.
-function Get-STDallasConf($L) { return "[Interface]`r`nPrivateKey = $($L.Key)`r`nAddress = 10.66.66.$($L.N)/32`r`n`r`n[Peer]`r`nPublicKey = $($L.Pub)`r`nEndpoint = $($L.Ip):51820`r`nAllowedIPs = 0.0.0.0/1, 128.0.0.0/1`r`nPersistentKeepalive = 25`r`n" }
+# Through a relay goes only what is for the networks of the game servers. Everything else of this PC stays on its normal way.
+function Get-STDallasConf($L) {
+    $at = "10.66.66.$($L.N)"; $to = "$($L.Ip):51820"; $nets = '0.0.0.0/1, 128.0.0.0/1'
+    if ($L.Nets) { $at = $L.At; $nets = '10.66.0.1/32, ' + $L.Nets.Replace(',', ', '); if ($ST.Twin) { $to = "127.0.0.1:$($ST.Twin.Port)" } }
+    return "[Interface]`r`nPrivateKey = $($L.Key)`r`nAddress = $at/32`r`n`r`n[Peer]`r`nPublicKey = $($L.Pub)`r`nEndpoint = $to`r`nAllowedIPs = $nets`r`nPersistentKeepalive = 25`r`n"
+}
 function Test-STDallasThere { $wg = Get-STWgExe 'wg.exe'; return [bool]($wg -and (Invoke-STTool $wg 'show interfaces') -match "\b$($Global:STDallas)\b") }
 function Set-STDallas([bool]$On, $L = $null) {
     $exe = Get-STWgExe; $f = Join-Path $ST.Data "$($Global:STDallas).conf"
     if (-not $On) {
-        if (Test-STDallasThere) {
+        # After a restart the tunnel is not there, but its service still is.
+        $svc = Get-Service -Name "WireGuardTunnel`$$($Global:STDallas)" -ErrorAction SilentlyContinue
+        if ($svc -and -not $exe) { $null = & sc.exe delete $svc.Name }
+        elseif ($svc -or (Test-STDallasThere)) {
             $say = Invoke-STTool $exe "/uninstalltunnelservice $($Global:STDallas)"
             for ($i = 0; $i -lt 30 -and (Test-STDallasThere); $i++) { Start-Sleep -Milliseconds 500 }
             if (Test-STDallasThere) { throw "The way through your Dallas server could not be switched off. Open WireGuard from the Start menu and remove $($Global:STDallas) there. It said: $say" }
             Start-Sleep -Milliseconds 700
         }
         if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
+        if ($ST.Twin) { $ST.Twin.Stop(); $ST.Twin = $null }
         return
     }
     # The key is in this file, so only Windows itself and administrators may read it, from before anything is in it.
-    [IO.File]::WriteAllText($f, ''); [void](Invoke-STTool 'icacls.exe' "`"$f`" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F"); [IO.File]::WriteAllText($f, (Get-STDallasConf $L))
+    [IO.File]::WriteAllText($f, ''); [void](Invoke-STTool 'icacls.exe' "`"$f`" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F")
     try {
+        if ($L.Two) { $ST.Twin = New-Object ShadowTwin $L.Ip, 51822, $L.Two, (52000 + $L.N) }
+        [IO.File]::WriteAllText($f, (Get-STDallasConf $L))
         $say = Invoke-STTool $exe "/installtunnelservice `"$f`""
         # WireGuard makes it start with Windows. After a power cut that could leave the PC on a dead server with no internet, so it only starts by hand.
         Set-Service -Name "WireGuardTunnel`$$($Global:STDallas)" -StartupType Manual -ErrorAction Stop
         for ($i = 0; $i -lt 20; $i++) { if ((Invoke-STTool (Get-STWgExe 'wg.exe') "show $($Global:STDallas) latest-handshakes") -match '=\s+[1-9]\d*\s*$') { Start-Sleep -Milliseconds 700; return }; Start-Sleep -Milliseconds 500 }
+        if ($L.Nets) { throw "The Shadow relay in $($L.City) does not answer. $say" }
         throw "Your Dallas server ($($L.Ip)) does not answer. Is it switched on, and was the script pasted in when you made it? A new server needs about 3 minutes. $say"
-    } catch { $x = $_; try { Set-STDallas $false } catch { Write-STLog "boost: $(Get-STWhy $_)" }; throw $x }
+    } catch {
+        $x = $_; try { Set-STDallas $false } catch { Write-STLog "boost: $(Get-STWhy $_)" }
+        # An old WireGuard cannot use the part that sends every packet twice. One route is still better than none.
+        if ($L.Two) { Write-STLog "boost: two routes at once: $(Get-STWhy $x)"; $L.Two = ''; Set-STDallas $true $L; return }
+        throw $x
+    }
 }
-function Set-STRouteOn([string]$Route, [bool]$On, $L) { if ($Route -eq 'Warp') { Set-STWarp $On } elseif ($Route -eq 'Dallas') { Set-STDallas $On $L } }
+# $L: the links of the Dallas server and of the relay. Both use the same tunnel, one at a time.
+function Set-STRouteOn([string]$Route, [bool]$On, $L = @{}) { if ($Route -eq 'Warp') { Set-STWarp $On } elseif ($Route -ne 'Normal') { Set-STDallas $On $L[$Route] } }
+# ----- The relays: servers near the games that the maker of this app rents for everybody with a Shadow Booster key. The signed list of them lies at the update address.
+# No list there: no relays, and nothing changes.
+function Test-STInNets([string]$Name, [string]$Nets) {
+    $num = { param($a) $b = $a.GetAddressBytes(); [Array]::Reverse($b); [double][BitConverter]::ToUInt32($b, 0) }
+    try { $me = & $num (@([Net.Dns]::GetHostAddresses($Name) | Where-Object { [string]$_.AddressFamily -eq 'InterNetwork' })[0]) } catch { return $false }
+    foreach ($x in $Nets.Split(',')) { $a, $l = $x.Trim().Split('/'); $size = [Math]::Pow(2, 32 - [int]$l); if ([Math]::Floor($me / $size) -eq [Math]::Floor((& $num ([Net.IPAddress]::Parse($a))) / $size)) { return $true } }
+    return $false
+}
+function Get-STRelays($R) {
+    if (-not $R) { return }
+    if (-not $ST.Cache.Relays -or $ST.Cache.Relays.At -lt (Get-Date).AddHours(-1)) {
+        $all = @(); $n = 0
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $q = [Net.HttpWebRequest]::Create("$($R.Url)relays.txt"); $q.UserAgent = 'ShadowTweaks'; $q.Timeout = 4000; $q.ReadWriteTimeout = 4000; $a = $q.GetResponse()
+            try { $sign, $body = (New-Object IO.StreamReader $a.GetResponseStream()).ReadToEnd().Split("`n", 2) } finally { $a.Close() }
+            $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+            try { $rsa.FromXmlString($R.Public); if (-not $rsa.VerifyData([Text.Encoding]::UTF8.GetBytes("ShadowRelays|$body"), 'SHA256', [Convert]::FromBase64String($sign))) { throw 'the list is not signed with the right key' } } finally { $rsa.Dispose() }
+            foreach ($l in $body.Split("`n")) {
+                $p = $l.Trim().Split('|'); if ($p.Count -ne 7) { continue }
+                # All of this goes into a settings file, so nothing else than these exact forms gets through.
+                if ($p[1] -match "^[\w .'-]{1,30}\z" -and (Test-STDallasIp $p[4]) -and $p[5] -match '^[A-Za-z0-9+/]{43}=\z' -and $p[6] -match '^(\d{1,3}(\.\d{1,3}){3}/\d{1,2}(,|\z))+\z') { $all += @{ City = $p[1]; Lat = [double]$p[2]; Lon = [double]$p[3]; Ip = $p[4]; Pub = $p[5]; Nets = $p[6]; N = $n } }
+                $n++
+            }
+        } catch { if ("$_" -notmatch '404') { Write-STLog "boost: relays: $(Get-STWhy $_)" } }
+        $ST.Cache.Relays = @{ At = Get-Date; All = $all }
+    }
+    return $ST.Cache.Relays.All
+}
+# The way into the relay with the shortest way in sum. It checks the booster key of this PC and gives it an address.
+function Get-STRelayLink([array]$All, $R, [string]$Region, [string]$To) {
+    $near = @($All | Where-Object { Test-STInNets $To $_.Nets }); if (-not $near.Count) { throw 'No relay stands near this place yet.' }
+    if (-not $R.Key) { throw 'It needs a Shadow Booster key that was made for this PC.' }
+    $wg = Get-STWgExe 'wg.exe'; if (-not $wg) { throw 'Install WireGuard first, with the button in the card about the Dallas server below. It is free.' }
+    $ms = [ShadowRoute]::Times([string[]]@($near | ForEach-Object { "$($_.Ip)|0" }), 4, 3000); $spot = Get-STSpot $Region
+    for ($i = 0; $i -lt $near.Count; $i++) { $near[$i].Ms = $ms[$i]; if ($spot) { $near[$i].Ms += (Get-STKm $near[$i] $spot) * 0.021 }; if ($ms[$i] -lt 0) { $near[$i].Ms = -1 } }
+    $near = @($near | Where-Object { $_.Ms -ge 0 } | Sort-Object { $_.Ms }); if (-not $near.Count) { throw 'No Shadow relay answers right now.' }
+    if (-not $ST.Store.relaykey) { $k = Invoke-STTool $wg 'genkey'; if ($k -notmatch '^[A-Za-z0-9+/]{43}=\z') { throw "WireGuard could not make a key: $k" }; $ST.Store.relaykey = $k; Save-STStore }
+    $a = $near[0]; $say = ''; $b = [Text.Encoding]::ASCII.GetBytes("SHADOW1|$($R.Pc)|$($R.Key)|$(Invoke-STTool $wg 'pubkey' $ST.Store.relaykey)")
+    $u = New-Object Net.Sockets.UdpClient; $from = New-Object Net.IPEndPoint ([Net.IPAddress]::Any), 0
+    try {
+        $u.Client.ReceiveTimeout = 1200; $u.Connect($a.Ip, 51821)
+        # One packet there and one back, and either can get lost.
+        for ($i = 0; $i -lt 4 -and -not $say; $i++) { try { [void]$u.Send($b, $b.Length); $say = [Text.Encoding]::ASCII.GetString($u.Receive([ref]$from)) } catch { } }
+    } finally { $u.Close() }
+    if (-not $say) { throw "The Shadow relay in $($a.City) does not answer." }
+    $ok = [regex]::Match($say, '^OK\|(10\.66\.\d{1,3}\.\d{1,3})\z'); if (-not $ok.Success) { throw "The Shadow relay in $($a.City) said no: $($say -replace '^NO\|')" }
+    $two = ''; if ($R.Two -and $near.Count -gt 1) { $two = $near[1].Ip }
+    return @{ Key = $ST.Store.relaykey; Pub = $a.Pub; Ip = $a.Ip; At = $ok.Groups[1].Value; Nets = $a.Nets; N = $a.N; City = $a.City; Lat = $a.Lat; Lon = $a.Lon; Two = $two }
+}
 # ----- Ten things that raise the ping. First what can be read on this PC, before any route is changed.
 $Global:STLoaders = @{ steam = 'Steam'; EpicGamesLauncher = 'Epic Games Launcher'; 'Battle.net' = 'Battle.net'; EADesktop = 'EA app'; upc = 'Ubisoft Connect'; UbisoftConnect = 'Ubisoft Connect'; XboxPcApp = 'Xbox app'; OneDrive = 'OneDrive'; Dropbox = 'Dropbox'; GoogleDriveFS = 'Google Drive'; iCloudDrive = 'iCloud Drive'; qbittorrent = 'qBittorrent'; uTorrent = 'uTorrent'; BitTorrent = 'BitTorrent'; obs64 = 'OBS'; Medal = 'Medal' }
 function Get-STNetBytes {
@@ -8166,7 +9012,7 @@ function Get-STPingFacts {
     $f = @{ Down = -1.0; Up = -1.0; Apps = @(); Vpn = ''; Scan = $null }
     try { $a = Get-STNetBytes; $w = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds 1500; $b = Get-STNetBytes; $f.Down = ($b[0] - $a[0]) * 8e-6 / $w.Elapsed.TotalSeconds; $f.Up = ($b[1] - $a[1]) * 8e-6 / $w.Elapsed.TotalSeconds } catch { Write-STLog "boost: load: $(Get-STWhy $_)" }
     try { $f.Apps = @(Get-Process -ErrorAction Stop | ForEach-Object { $Global:STLoaders[[string]$_.Name] } | Where-Object { $_ } | Sort-Object -Unique) } catch { }
-    try { $f.Vpn = [string]@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { [string]$_.OperationalStatus -eq 'Up' -and "$($_.Name) $($_.Description)" -notmatch "$($Global:STDallas)|WARP|Pseudo|Teredo|ISATAP|6to4|WAN Miniport" -and ([string]$_.NetworkInterfaceType -eq 'Ppp' -or "$($_.Name) $($_.Description)" -match 'VPN|WireGuard|Wintun|TAP-|OpenVPN|NordLynx|Mullvad|Surfshark|Proton|ExitLag|GearUP|Hamachi|Radmin') } | ForEach-Object { $_.Name })[0] } catch { }
+    try { $f.Vpn = [string]@(Get-STTunnels | Where-Object { $_.Text -notmatch "$($Global:STDallas)|WARP" } | ForEach-Object { $_.Name })[0] } catch { }
     try { $f.Scan = Get-STNetScan } catch { Write-STLog "boost: scan: $(Get-STWhy $_)" }
     return $f
 }
@@ -8191,7 +9037,7 @@ function Get-STPingChecks($F, $R, [bool]$Cable) {
     else { & $add 'Wi-Fi signal' 'ok' "Good signal on $($w.Band)." }
     $apps = ''; if ($F.Apps.Count) { $apps = " Open programs that often do this: $(@($F.Apps | Select-Object -First 4) -join ', ')." }
     if ($F.Down -lt 0) { & $add 'Downloads and uploads' 'none' 'Could not be measured.' }
-    elseif ($F.Down -gt 2 -or $F.Up -gt 0.5) { & $add 'Downloads and uploads' 'bad' ('This PC was loading before you boosted: {0:N1} Mbit/s down, {1:N1} up.{2} Pause them while you play.' -f $F.Down, $F.Up, $apps) }
+    elseif ($F.Down -gt 2 -or $F.Up -gt 0.5) { & $add 'Downloads and uploads' 'bad' ('This PC was loading something: {0:N1} Mbit/s down, {1:N1} up.{2} Pause them while you play.' -f $F.Down, $F.Up, $apps) }
     else { & $add 'Downloads and uploads' 'ok' 'Nothing big was loading on this PC.' }
     if ($R.Paused) { & $add 'Windows downloads' 'ok' "$($R.Paused) background download(s) of Windows are paused until you stop the boost." } else { & $add 'Windows downloads' 'ok' 'Windows is not downloading in the background.' }
     if ($F.Vpn) { & $add 'Another VPN or booster' 'bad' "$($F.Vpn) is on. If your game goes through it, everything takes a detour. Turn it off while you play." } else { & $add 'Another VPN or booster' 'ok' 'None is on.' }
@@ -8285,23 +9131,71 @@ function Find-STGameServerNow([string]$Old = '', [string]$Seen = '', [bool]$Quie
     $at = ';'; if ($c) { $at = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0};{1}', $c.Lat, $c.Lon) }
     $code = "G:$($best.Ip);$hop;$at;$name"
     $s = Find-STServer $code
+    # A relay in use does not carry this address, so its ping would be the one of the normal route.
+    $out = [bool]($ST.Store.boost.nets -and -not (Test-STInNets $best.Ip $ST.Store.boost.nets))
+    if ($s -and $ST.Store.boost.nets -and -not (Test-STInNets $s.Host $ST.Store.boost.nets)) { $s = $null }
     if (-not $s -and -not $Quiet) { throw "$name plays on $($best.Ip)$(if ($c) { " near $($c.Name)" }), but nothing there answers a test. Pick the region by hand." }
     Write-STLog "BOOST game: $code"
-    $o = @{ Code = $code; Name = $name; Ip = $best.Ip; City = $(if ($c) { $c.Name } else { '' }); To = ''; Port = 0 }; if ($s) { $o.To = $s.Host; $o.Port = $s.Port }
+    $o = @{ Code = $code; Name = $name; Ip = $best.Ip; City = $(if ($c) { $c.Name } else { '' }); To = ''; Port = 0; Out = $out }; if ($s) { $o.To = $s.Host; $o.Port = $s.Port }
     return $o
 }
 # Two companies with servers for rent in Dallas, and an address of each that answers a ping
 $Global:STRent = [ordered]@{ 'Vultr' = 'tx-us-ping.vultr.com|0'; 'Akamai (Linode)' = 'speedtest.dallas.linode.com|0' }
-function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $false) {
+# The network this PC is in: its name in Windows and the address of its router.
+function Get-STNetId {
+    $g = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object { $_.RouteMetric + $_.InterfaceMetric })[0]; $n = ''
+    if ($g) { try { $n = [string]@(Get-NetConnectionProfile -InterfaceIndex $g.ifIndex -ErrorAction Stop)[0].Name } catch { } }
+    return "$n $($g.NextHop)"
+}
+# The end of every boost, after all routes were measured and after a quick start.
+function Complete-STBoost($R, $Facts = $null) {
+    $m = $R[$R.Use]; $ST.Store.boost.nets = $(if ($R.Use -eq 'Relay') { $R.Via.Nets } else { '' }); Save-STStore
+    # Home and line are the same on every route. Only the way behind them differs.
+    if ($R.Hops.Count) { $R.Parts = Get-STPingParts $R.Hops $m.Low; $km = -1.0; $to = Get-STSpot $R.Region; if ($R.Way.Count -and $to) { $km = Get-STKm $R.Way[0] $to }; $R.Advice = @(Get-STPingAdvice $R.Parts $m.Ping ([bool]$ST.Hw.Cable) $R.Fortnite $km); if ($R.Use -eq 'Relay') { $R.Advice[0] = $R.Advice[0] -replace ' Another route can get.*' } }
+    $R.Paused = 0
+    try {
+        $jobs = @(Get-BitsTransfer -AllUsers -ErrorAction Stop | Where-Object { [string]$_.JobState -in 'Transferring', 'Connecting', 'Queued' })
+        foreach ($j in $jobs) { [void](Suspend-BitsTransfer -BitsJob $j -ErrorAction Stop); $ST.Store.boost.bits += [string]$j.JobId; Save-STStore; $R.Paused++ }
+    } catch { Write-STLog "boost: background downloads: $(Get-STWhy $_)" }
+    if ($R.Rent) { $R.Rent.Now = $m.Low }
+    if ($Facts) { $R.Checks = @(Get-STPingChecks $Facts $R ([bool]$ST.Hw.Cable)) }
+    Write-STLog "BOOST $($R.Region)$(if ($R.Again) { ' quick start' }) normal $([int]$R.Normal.Ping) ms, Cloudflare $(if ($R.Warp) { "$([int]$R.Warp.Ping) ms with $($R.Warp.Kind)" } else { '-' }), Dallas server $(if ($R.Dallas) { [int]$R.Dallas.Ping } else { '-' }) ms, relay $(if ($R.Relay) { "$([int]$R.Relay.Ping) ms in $($R.Via.City)$(if ($R.Via.Two) { ', two routes' })" } else { '-' }), uses $($R.Use), paused $($R.Paused), home/line/way $(if ($R.Parts) { ($R.Parts.Home, $R.Parts.Line, $R.Parts.Way | ForEach-Object { [int]$_ }) -join '/' }), through $(@($R.Way | ForEach-Object { $_.Name }) -join ' > ') $($R.Why.Values -join ' ')"
+    return $R
+}
+# Quick start: the route that was the fastest on this network less than three days ago is switched on and measured, next to the normal one.
+# Nothing comes back when it is not as good as then. All routes are measured then.
+function Use-STLastRoute($Old, $Link, [array]$Net, $Relay) {
+    $r = $Old.R.Clone(); $use = [string]$r.Use; $then = [double]$r[$use].Cost; $on = $false
+    try {
+        Set-STProgress "Taking the route that was the fastest last time..."
+        $s = Find-STServer $r.Region; if (-not $s) { return }
+        $kind = [string]$r.Warp.Kind; foreach ($k in 'Warp', 'Dallas', 'Relay', 'Better') { $r[$k] = $null }
+        $r.To = $s.Host; $r.Port = $s.Port; $r.Why = @{}; $r.Asked = ''; $r.Terms = $false; $r.Checks = @(); $r.Again = [string]$Old.At; $r.Normal = Measure-STRoute $s.Host $s.Port
+        if ($use -ne 'Normal') {
+            if ($use -eq 'Warp') { $now = Get-STWarpKind; $ST.Store.boost.kind = $now; Save-STStore; if ($kind -and $kind -ne $now) { [void](Invoke-STWarp "tunnel protocol set $kind") } }
+            if ($use -eq 'Relay') { $Link.Relay = Get-STRelayLink $Net $Relay $r.Region $s.Host; $r.Via = $Link.Relay; $ST.Store.boost.nets = $Link.Relay.Nets; Save-STStore }
+            $on = $true; Set-STRouteOn $use $true $Link; $r[$use] = Measure-STRoute $s.Host $s.Port; Add-STRouteInfo $r $use; if ($use -eq 'Warp') { $r.Warp.Kind = Get-STWarpKind }
+        }
+        $m = $r[$use]
+        if ($m.Ping -ge 0 -and $m.Cost -le $then + [Math]::Max(5.0, $then * 0.25) -and ($use -eq 'Normal' -or $r.Normal.Ping -lt 0 -or $m.Cost -lt $r.Normal.Cost - 2)) { return (Complete-STBoost $r) }
+        Write-STLog "boost: the last route ($use) is not as good any more: cost $([int]$m.Cost), before $([int]$then), normal $([int]$r.Normal.Cost)"
+    } catch { Write-STLog "boost: the last route: $(Get-STWhy $_)" }
+    if ($on) { Set-STRouteOn $use $false; if ($use -eq 'Warp' -and $kind -and $kind -ne $now) { [void](Invoke-STWarp "tunnel protocol set $now") } }
+}
+# What only shows while a route is on: where it goes into the other network, and how far that is.
+function Add-STRouteInfo($R, [string]$Route) { if ($Route -eq 'Warp') { $R.Entry = Get-STWarpCity } elseif ($Route -eq 'Relay') { $R.Via.Hop = Get-STDallasHop '10.66.0.1' } else { $R.Hop = Get-STDallasHop } }
+# $Relay: address and key of the list of relays, and the booster key of this PC. $Fresh: measures every route, also when the fastest one of last time is known.
+function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $false, [bool]$Fresh = $false, $Relay = $null) {
     Stop-STBoost; $Global:STWarpTerms = $Terms
-    $warp = [bool](Get-STWarpExe); $was = $false; $own = $null
-    if ($Code -and (Get-STWgExe)) { $own = ConvertFrom-STDallasCode $Code }
+    $warp = [bool](Get-STWarpExe); $was = $false; $link = @{}; $net = @(Get-STRelays $Relay)
+    if ($Code -and (Get-STWgExe)) { $link.Dallas = ConvertFrom-STDallasCode $Code }
     if ($warp) { try { $was = Test-STWarpOn } catch { } }
     # Written down first, so a crash or a power cut in between is put right at the next start.
-    $ST.Store.boost = @{ was = $was; warp = $warp; dallas = [bool]$own; bits = @(); terms = $Terms; kind = '' }; Save-STStore
+    $ST.Store.boost = @{ was = $was; warp = $warp; dallas = [bool]($link.Dallas -or $net.Count); bits = @(); terms = $Terms; kind = ''; nets = (@($net | ForEach-Object { $_.Nets }) -join ',') }; Save-STStore
     try {
         if ($was) { Set-STWarp $false }
-        $fort = $Region -like 'F:*'
+        $fort = $Region -like 'F:*'; $key = "$(Get-STNetId)|$Region"; $set = "$warp $($link.Dallas.Ip) $([bool](Get-STWgExe)) $([bool]$Relay.Key) $([bool]$Relay.Two) $(@($net | ForEach-Object { $_.Ip }) -join ' ')"; $old = $ST.Store.routes[$key]
+        if (-not $Fresh -and $old -and $old.Set -eq $set -and [datetime]$old.At -gt (Get-Date).AddDays(-3)) { $r = Use-STLastRoute $old $link $net $Relay; if ($r) { return $r } }
         if ($Region -in '', 'F:') {
             Set-STProgress 'Looking for the nearest servers...'
             $all = @($Global:STRegions.Values); if ($fort) { $all = @($Global:STFortnite.Values | ForEach-Object { "F:$_" }) }
@@ -8313,14 +9207,14 @@ function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $fals
         Set-STProgress 'Checking 10 things that raise your ping...'
         $facts = Get-STPingFacts
         Set-STProgress "Connecting to $(Get-STPlace $Region)..."
-        $list = @(@('Warp', 'Cloudflare', $warp), @('Dallas', 'Dallas server', [bool]$own)); $asked = ''
+        $list = @(@('Warp', 'Cloudflare', $warp), @('Dallas', 'Dallas server', [bool]$link.Dallas)); $asked = ''
         $s = Find-STServer $Region 3
         if (-not $s) {
             $x = Get-STNetTrouble; if ($x) { throw $x }
             # The internet works, but this place is closed on the normal route. Maybe another route gets there.
             foreach ($k in $list) {
                 if ($s -or -not $k[2]) { continue }
-                try { Set-STProgress "No answer. Trying the $($k[1]) route..."; Set-STRouteOn $k[0] $true $own; $s = Find-STServer $Region 2 } catch { Write-STLog "boost: $(Get-STWhy $_)" }
+                try { Set-STProgress "No answer. Trying the $($k[1]) route..."; Set-STRouteOn $k[0] $true $link; $s = Find-STServer $Region 2 } catch { Write-STLog "boost: $(Get-STWhy $_)" }
                 try { Set-STRouteOn $k[0] $false } catch { Write-STLog "boost: $(Get-STWhy $_)" }
             }
         }
@@ -8332,15 +9226,14 @@ function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $fals
         $to = $s.Host; $port = $s.Port
         Set-STProgress 'Measuring your normal route...'
         $place = Get-STPlace $Region
-        $r = @{ Region = $Region; Place = $place; Fortnite = $fort; To = $to; Port = $port; Normal = $null; Warp = $null; Dallas = $null; Use = 'Normal'; Why = @{}; Paused = 0; Parts = $null; Advice = @(); Way = @(); Stops = 0; Detour = $null; Entry = $null; Hop = -1.0; Checks = @(); Asked = $asked; Terms = $false; Better = $null; Rent = $null; Gate = '' }
+        $r = @{ Region = $Region; Place = $place; Fortnite = $fort; To = $to; Port = $port; Normal = $null; Warp = $null; Dallas = $null; Relay = $null; Via = $null; Relays = $net.Count; NeedKey = [bool]($net.Count -and -not $Relay.Key); Again = ''; Use = 'Normal'; Why = @{}; Paused = 0; Parts = $null; Advice = @(); Way = @(); Hops = @(); Detour = $null; Entry = $null; Hop = -1.0; Checks = @(); Asked = $asked; Terms = $false; Better = $null; Rent = $null; Gate = '' }
         # A router that answers a ping is watched while the boost is on, to tell a spike of the Wi-Fi from one of the line.
         $gw = $null; if ($facts.Scan) { $gw = $facts.Scan.Router }; if ($gw -and $gw.Ip -and $gw.Avg -ge 0 -and -not $gw.Limited) { $r.Gate = [string]$gw.Ip }
-        $stops = @()
         for ($i = 0; $i -lt 3; $i++) { $r.Normal = Measure-STRoute $to $port; if ($r.Normal.Ping -ge 0) { break }; Start-Sleep -Seconds 1 }
         if ($r.Normal.Ping -ge 0) {
             try {
                 Set-STProgress 'Following the way to the server...'
-                $stops = @(Get-STStops $to); $r.Stops = $stops.Count
+                $stops = $r.Hops = @(Get-STStops $to)
                 $r.Way = @(Get-STWay $stops @(Get-STStopNames ([string[]]@($stops | ForEach-Object { $_.Split('|')[0] })))); $r.Detour = Get-STDetour $r.Way (Get-STSpot $Region)
             } catch { Write-STLog "boost: stops on the way: $(Get-STWhy $_)" }
         }
@@ -8356,12 +9249,13 @@ function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $fals
                 }
                 # Inside Dallas it takes about 2 ms more to a game server there and back.
                 $spot = Get-STSpot $Region
-                if (-not $own -and $spot -and (Get-STKm $spot (Get-STSpot 'dallas')) -lt 150) {
+                if (-not $link.Dallas -and $spot -and (Get-STKm $spot (Get-STSpot 'dallas')) -lt 150) {
                     $who = @($Global:STRent.Keys); $ms = [ShadowRoute]::Times([string[]]@($Global:STRent.Values), 6, 4000)
                     for ($i = 0; $i -lt $who.Count; $i++) { if ($ms[$i] -ge 0 -and (-not $r.Rent -or $ms[$i] + 2 -lt $r.Rent.Ms)) { $r.Rent = @{ Name = $who[$i]; Ms = $ms[$i] + 2 } } }
                 }
             } catch { Write-STLog "boost: other regions: $(Get-STWhy $_)" }
         }
+        if ($net.Count) { try { $link.Relay = $r.Via = Get-STRelayLink $net $Relay $Region $to; $list += , @('Relay', 'Shadow relay', $true) } catch { $r.Why.Relay = Get-STWhy $_ } }
         # Every other route is switched on, measured and switched off again; the best one comes back at the end.
         $on = ''; $best = $r.Normal
         foreach ($k in $list) {
@@ -8369,38 +9263,38 @@ function Start-STBoost([string]$Region, [string]$Code = '', [bool]$Terms = $fals
             try {
                 if ($on) { $x = $on; $on = ''; Set-STRouteOn $x $false }
                 Set-STProgress "Switching to the $($k[1]) route. The connection changes for a moment..."
-                Set-STRouteOn $k[0] $true $own; $on = $k[0]
+                Set-STRouteOn $k[0] $true $link; $on = $k[0]
                 Set-STProgress "Measuring the $($k[1]) route..."
                 $r[$k[0]] = Measure-STRoute $to $port
-                if ($on -eq 'Warp') { $r.Warp = Select-STWarpKind $to $port $r.Warp; $r.Entry = Get-STWarpCity } else { $r.Hop = (Get-STDallasHop) }
+                if ($on -eq 'Warp') { $r.Warp = Select-STWarpKind $to $port $r.Warp; }; Add-STRouteInfo $r $on
                 # Less than 2 ms is inside the noise, and then the simpler route is the better one.
                 $m = $r[$k[0]]; if ($m.Ping -ge 0 -and ($best.Ping -lt 0 -or $m.Cost -lt $best.Cost - 2)) { $r.Use = $k[0]; $best = $m }
             } catch { $r.Why[$k[0]] = Get-STWhy $_; if ($r.Why[$k[0]] -match 'accept its terms') { $r.Terms = $true } }
         }
         if ($on -ne $r.Use) {
             if ($on) { Set-STRouteOn $on $false }
-            if ($r.Use -ne 'Normal') { Set-STProgress 'Switching to the fastest route...'; try { Set-STRouteOn $r.Use $true $own } catch { $r.Why[$r.Use] = Get-STWhy $_; $r.Use = 'Normal' } }
+            if ($r.Use -ne 'Normal') { Set-STProgress 'Switching to the fastest route...'; try { Set-STRouteOn $r.Use $true $link } catch { $r.Why[$r.Use] = Get-STWhy $_; $r.Use = 'Normal' } }
         }
         if ($r[$r.Use].Ping -lt 0) { throw "$(if ($x = Get-STNetTrouble) { $x } else { "The connection to $place breaks off all the time. Boost again, or pick another place." }) $($r.Why.Values -join ' ')" }
-        # Home and line are the same on every route. Only the way behind them differs.
-        if ($stops.Count) { $r.Parts = Get-STPingParts $stops $r[$r.Use].Low; $km = -1.0; if ($r.Way.Count -and (Get-STSpot $Region)) { $km = Get-STKm $r.Way[0] (Get-STSpot $Region) }; $r.Advice = @(Get-STPingAdvice $r.Parts $r[$r.Use].Ping ([bool]$ST.Hw.Cable) $fort $km) }
-        try {
-            $jobs = @(Get-BitsTransfer -AllUsers -ErrorAction Stop | Where-Object { [string]$_.JobState -in 'Transferring', 'Connecting', 'Queued' })
-            foreach ($j in $jobs) { [void](Suspend-BitsTransfer -BitsJob $j -ErrorAction Stop); $ST.Store.boost.bits += [string]$j.JobId; Save-STStore; $r.Paused++ }
-        } catch { Write-STLog "boost: background downloads: $(Get-STWhy $_)" }
-        if ($r.Rent) { $r.Rent.Now = $r[$r.Use].Low }
-        $r.Checks = @(Get-STPingChecks $facts $r ([bool]$ST.Hw.Cable))
-        Write-STLog "BOOST $Region normal $([int]$r.Normal.Ping) ms, Cloudflare $(if ($r.Warp) { "$([int]$r.Warp.Ping) ms with $($r.Warp.Kind)" } else { '-' }), Dallas server $(if ($r.Dallas) { [int]$r.Dallas.Ping } else { '-' }) ms, uses $($r.Use), paused $($r.Paused), home/line/way $(if ($r.Parts) { ($r.Parts.Home, $r.Parts.Line, $r.Parts.Way | ForEach-Object { [int]$_ }) -join '/' }), through $(@($r.Way | ForEach-Object { $_.Name }) -join ' > ') $($r.Why.Values -join ' ')"
-        return $r
-    } catch { $x = $_; Stop-STBoost; throw $x }
+        # The next start on this network begins with this route. Every match has another server, so that is not kept.
+        if (-not $asked -and $Region -notlike 'G:*') {
+            $ST.Store.routes[$key] = @{ At = (Get-Date).ToString('s'); Set = $set; R = $r.Clone() }
+            while ($ST.Store.routes.Count -gt 6) { $ST.Store.routes.Remove([string]@($ST.Store.routes.Keys | Sort-Object { [string]$ST.Store.routes[$_].At })[0]) }
+        }
+        return (Complete-STBoost $r $facts)
+    } catch { $x = $_; try { Stop-STBoost } catch { Write-STLog "boost: $(Get-STWhy $_)" }; throw $x }
 }
-function Get-STDallasHop { return [ShadowRoute]::Measure('10.66.66.1', 0, 5, 40)[3] }
+function Get-STDallasHop([string]$Ip = '10.66.66.1') { return [ShadowRoute]::Measure($Ip, 0, 5, 40)[3] }
+# After a quick start the ten checks follow a few seconds later, so the boost does not wait for them.
+function Get-STBoostChecks($R) { return @(Get-STPingChecks (Get-STPingFacts) $R ([bool]$ST.Hw.Cable)) }
 # No answer while the boost is on: another server in the same place, then the normal route, so the boost never leaves the PC without internet.
 function Repair-STBoost([string]$Region, [string]$Use) {
     $s = Find-STServer $Region
+    # The server of a match goes away when the match ends. The internet is there, so the route is not to blame.
+    if (-not $s -and $Region -like 'G:*' -and -not (Get-STNetTrouble)) { return @{ Use = $Use; To = ''; Port = 0; Gone = $true } }
     if (-not $s -and $Use -ne 'Normal') {
         Set-STProgress 'This route is dead. Back to your normal one...'
-        Set-STRouteOn $Use $false; $Use = 'Normal'; $s = Find-STServer $Region 3
+        Set-STRouteOn $Use $false; $Use = 'Normal'; $ST.Store.boost.nets = ''; Save-STStore; $s = Find-STServer $Region 3
     }
     $o = @{ Use = $Use; To = ''; Port = 0 }; if ($s) { $o.To = $s.Host; $o.Port = $s.Port }
     Write-STLog "BOOST no answer: now $Use, server $($o.To)"
@@ -8409,12 +9303,14 @@ function Repair-STBoost([string]$Region, [string]$Use) {
 function Stop-STBoost {
     $b = $ST.Store.boost
     if (-not $b.Count) { return }
-    if ($b.terms) { $Global:STWarpTerms = $true }
-    if ($b.dallas) { try { Set-STDallas $false } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
-    if ($b.kind -and (Get-STWarpExe)) { try { if ((Get-STWarpKind) -ne $b.kind) { Set-STWarp $false; [void](Invoke-STWarp "tunnel protocol set $($b.kind)") } } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
-    if ($b.warp -and (Get-STWarpExe)) { try { if ((Test-STWarpOn) -ne [bool]$b.was) { Set-STWarp ([bool]$b.was) } } catch { Write-STLog "boost: $(Get-STWhy $_)" } }
+    if ($b.terms) { $Global:STWarpTerms = $true }; $bad = @()
+    if ($b.dallas) { try { Set-STDallas $false } catch { $bad += Get-STWhy $_; Write-STLog "boost: $($bad[-1])" } }
+    if ($b.kind -and (Get-STWarpExe)) { try { if ((Get-STWarpKind) -ne $b.kind) { Set-STWarp $false; [void](Invoke-STWarp "tunnel protocol set $($b.kind)") } } catch { $bad += Get-STWhy $_; Write-STLog "boost: $($bad[-1])" } }
+    if ($b.warp -and (Get-STWarpExe)) { try { if ((Test-STWarpOn) -ne [bool]$b.was) { Set-STWarp ([bool]$b.was) } } catch { $bad += Get-STWhy $_; Write-STLog "boost: $($bad[-1])" } }
     $ids = @($b.bits | Where-Object { $_ })
     if ($ids.Count) { try { foreach ($j in @(Get-BitsTransfer -AllUsers -ErrorAction Stop | Where-Object { $ids -contains [string]$_.JobId -and [string]$_.JobState -eq 'Suspended' })) { [void](Resume-BitsTransfer -BitsJob $j -Asynchronous -ErrorAction Stop) } } catch { Write-STLog "boost: background downloads: $(Get-STWhy $_)" } }
+    # What is not back yet stays written down, so the next stop, the next start and Undo everything try it again.
+    if ($bad.Count) { throw "Your normal route is not fully back: $(($bad | Select-Object -Unique) -join ' ')" }
     $ST.Store.boost = @{}; Save-STStore
     Write-STLog 'BOOST off'
 }
@@ -8443,7 +9339,7 @@ function Get-STStartupItems {
         } finally { $k.Close() }
     }
     foreach ($f in @(
-        @{ Scope = 'Your Startup folder'; Dir = [Environment]::GetFolderPath('Startup'); Approved = "HKCU:\$ap\StartupFolder" },
+        @{ Scope = 'Your Startup folder'; Dir = $(if ($ST.Hw.UserSid) { "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" } else { [Environment]::GetFolderPath('Startup') }); Approved = "HKCU:\$ap\StartupFolder" },
         @{ Scope = 'All users Startup folder'; Dir = [Environment]::GetFolderPath('CommonStartup'); Approved = "HKLM:\$ap\StartupFolder" })) {
         if (-not $f.Dir -or -not (Test-Path -LiteralPath $f.Dir)) { continue }
         foreach ($file in @(Get-ChildItem -LiteralPath $f.Dir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
@@ -8505,43 +9401,100 @@ function Restore-STStartup {
 }
 
 # ---------------------------------------------------------------------------
-#  Background apps to close before a game (only your own, only from this list)
+#  What may rest during a match. Only what stands in this list is ever closed or stopped, and only programs of your own.
+#  P: names of its processes, the first one is its key. S: Windows services, only stopped, never changed, so a restart brings them back too.
+#  Off: not ticked by itself. Back: opened again after the match. Why: what is missing meanwhile.
+#  Shop: a game launcher. It only closes while Fortnite runs, because other games may need theirs. Shut: how its maker lets it be closed.
+#  EpicWebHelper is not named: games made with Unreal, Fortnite too, have one of that name, and the launcher's own ends with it.
 # ---------------------------------------------------------------------------
-$Global:STBgApps = @(
-    @{ P = 'OneDrive'; N = 'OneDrive'; Def = $true }, @{ P = 'ms-teams'; N = 'Microsoft Teams'; Def = $true }, @{ P = 'Teams'; N = 'Teams (classic)'; Def = $true },
-    @{ P = 'PhoneExperienceHost'; N = 'Phone Link'; Def = $true }, @{ P = 'Widgets'; N = 'Widgets'; Def = $true }, @{ P = 'WidgetService'; N = 'Widgets service'; Def = $true },
-    @{ P = 'Copilot'; N = 'Copilot'; Def = $true }, @{ P = 'Skype'; N = 'Skype'; Def = $true }, @{ P = 'Dropbox'; N = 'Dropbox'; Def = $true },
-    @{ P = 'GoogleDriveFS'; N = 'Google Drive'; Def = $true }, @{ P = 'Creative Cloud'; N = 'Adobe Creative Cloud'; Def = $true },
-    @{ P = 'CCXProcess'; N = 'Adobe CCX'; Def = $true }, @{ P = 'AdobeCollabSync'; N = 'Adobe Acrobat sync'; Def = $true },
-    @{ P = 'iCloudServices'; N = 'iCloud'; Def = $true }, @{ P = 'CrossDeviceResume'; N = 'Resume from your phone'; Def = $true }, @{ P = 'iTunesHelper'; N = 'iTunes helper'; Def = $true },
-    @{ P = 'olk'; N = 'Outlook (new)'; Def = $false }, @{ P = 'WhatsApp'; N = 'WhatsApp'; Def = $false }, @{ P = 'Slack'; N = 'Slack'; Def = $false }, @{ P = 'Zoom'; N = 'Zoom'; Def = $false }, @{ P = 'GalaxyClient'; N = 'GOG Galaxy'; Def = $false }, @{ P = 'NVIDIA Overlay'; N = 'NVIDIA overlay'; Def = $false }, @{ P = 'CCleaner64'; N = 'CCleaner'; Def = $true },
-    @{ P = 'Spotify'; N = 'Spotify'; Def = $false }, @{ P = 'msedge'; N = 'Microsoft Edge'; Def = $false }, @{ P = 'chrome'; N = 'Google Chrome'; Def = $false },
-    @{ P = 'opera'; N = 'Opera / Opera GX'; Def = $false }, @{ P = 'firefox'; N = 'Firefox'; Def = $false }, @{ P = 'brave'; N = 'Brave'; Def = $false },
-    @{ P = 'EpicGamesLauncher'; N = 'Epic Games Launcher'; Def = $false }, @{ P = 'EADesktop'; N = 'EA app'; Def = $false },
-    @{ P = 'upc'; N = 'Ubisoft Connect'; Def = $false }, @{ P = 'Battle.net'; N = 'Battle.net'; Def = $false })
-function Get-STBgApps {
-    $sid = (Get-Process -Id $PID).SessionId
-    $out = New-Object System.Collections.ArrayList
-    foreach ($a in $Global:STBgApps) {
-        $procs = @(Get-Process -Name $a.P -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sid })
-        if (-not $procs.Count) { continue }
-        [void]$out.Add([pscustomobject]@{ P = $a.P; Name = $a.N; Count = $procs.Count; MB = [math]::Round((($procs | Measure-Object -Property WorkingSet64 -Sum).Sum) / 1MB); Def = $a.Def })
+$Global:STRest = @(& { # a scope of its own: $sync out here would overwrite the $Sync of the worker
+$sync = 'Opens again after the match and syncs your files then.'; $chat = 'No messages and calls until you open it again.'; $tabs = 'Your tabs, downloads and music, until you open it again. A playing video costs the most FPS.'; $shop = 'Its friends list, chat and downloads. It closes once Fortnite runs, never for other games.'
+    @{ N = 'OneDrive'; P = 'OneDrive'; Back = 1; Why = $sync }, @{ N = 'Dropbox'; P = 'Dropbox'; Back = 1; Why = $sync }, @{ N = 'Google Drive'; P = 'GoogleDriveFS'; Back = 1; Why = $sync }, @{ N = 'MEGA'; P = 'MEGAsync'; Back = 1; Why = $sync },
+    @{ N = 'iCloud'; P = 'iCloudServices', 'iCloudDrive', 'iCloudPhotos'; Why = 'Syncs again when you open it or sign in.' },
+    @{ N = 'Microsoft Teams'; P = 'ms-teams', 'Teams'; Off = 1; Why = 'A running call ends. No messages until you open it again.' }, @{ N = 'Phone Link'; P = 'PhoneExperienceHost', 'CrossDeviceResume', 'CrossDeviceService'; Why = 'No messages from your phone on the PC until you open it or sign in.' },
+    @{ N = 'Widgets'; P = 'Widgets', 'WidgetService', 'WidgetBoard'; Why = 'They come back when you open the widget board.' }, @{ N = 'Copilot'; P = 'Copilot', 'M365Copilot'; Why = 'It is back when you open it.' },
+    @{ N = 'Adobe background programs'; P = 'Creative Cloud', 'CCXProcess', 'CCLibrary', 'CoreSync', 'AdobeCollabSync'; Why = 'Adobe programs open them again.' },
+    @{ N = 'Small helpers of iTunes, Java and CCleaner'; P = 'iTunesHelper', 'jusched', 'CCleaner64'; Why = 'They start again with Windows.' },
+    @{ N = 'Windows Settings'; P = 'SystemSettings'; Why = 'A Settings window that is open or sleeps in the background.' },
+    @{ N = 'Windows Search index'; P = 'SearchIndexer', 'SearchProtocolHost', 'SearchFilterHost'; S = 'WSearch'; Why = 'Searching for files takes longer meanwhile.' },
+    @{ N = 'Printing'; P = 'spoolsv'; S = 'Spooler'; Why = 'No printing meanwhile, not even to PDF.' },
+    @{ N = 'Updaters of Adobe, Intel and Logitech'; P = 'armsvc', 'AdobeUpdateService', 'DSAService', 'DSAUpdateService', 'lghub_updater'; S = 'AdobeARMservice', 'AdobeUpdateService', 'DSAService', 'DSAUpdateService', 'LGHUBUpdaterService'; Why = 'They look for updates again after the match.' },
+    @{ N = 'Discord'; P = 'Discord', 'DiscordPTB', 'DiscordCanary'; Off = 1; Why = 'No voice chat and messages until you open it again. In tests the slowest frames got 3 to 6% faster without it.' },
+    @{ N = 'Google Chrome'; P = 'chrome'; Off = 1; Why = $tabs }, @{ N = 'Microsoft Edge'; P = 'msedge'; Off = 1; Why = $tabs }, @{ N = 'Firefox'; P = 'firefox'; Off = 1; Why = $tabs },
+    @{ N = 'Opera / Opera GX'; P = 'opera'; Off = 1; Why = $tabs }, @{ N = 'Brave'; P = 'brave'; Off = 1; Why = $tabs }, @{ N = 'Vivaldi'; P = 'vivaldi'; Off = 1; Why = $tabs },
+    @{ N = 'Spotify'; P = 'Spotify'; Off = 1; Why = 'Your music.' }, @{ N = 'Outlook (new)'; P = 'olk'; Off = 1; Why = $chat }, @{ N = 'WhatsApp'; P = 'WhatsApp', 'WhatsApp.Root'; Off = 1; Why = $chat },
+    @{ N = 'Telegram'; P = 'Telegram'; Off = 1; Why = $chat }, @{ N = 'Signal'; P = 'Signal'; Off = 1; Why = $chat }, @{ N = 'Slack'; P = 'Slack'; Off = 1; Why = $chat }, @{ N = 'Zoom'; P = 'Zoom'; Off = 1; Why = $chat },
+    @{ N = 'NVIDIA overlay and app service'; P = 'nvcontainer', 'NVIDIA Overlay', 'NVIDIA Web Helper', 'NVIDIA Share'; S = 'NvContainerLocalSystem'; Off = 1; Why = 'No Instant Replay, recording and overlay meanwhile. Recording alone costs about 3% FPS. The graphics driver uses another service and goes on.' },
+    @{ N = 'Office service'; P = 'OfficeClickToRun'; S = 'ClickToRunSvc'; Off = 1; Why = 'Word, Excel and Outlook may not open until it is back.' },
+    @{ N = 'Wallpaper Engine'; P = 'wallpaper32', 'wallpaper64'; Off = 1; Why = 'Your moving wallpaper, until you open it again.' }, @{ N = 'Overwolf'; P = 'Overwolf', 'OverwolfBrowser', 'OverwolfHelper', 'OverwolfHelper64'; Off = 1; Why = 'Its overlays and recordings.' },
+    @{ N = 'Medal'; P = 'Medal', 'MedalEncoder'; Off = 1; Why = 'Its clips and recordings.' }, @{ N = 'SignalRGB'; P = 'SignalRgb'; Off = 1; Why = 'Your lights go back to their own colors.' },
+    @{ N = 'Torrent program'; P = 'qbittorrent', 'uTorrent', 'utorrentie', 'BitTorrent'; Off = 1; Why = 'Your downloads. They cause ping spikes, so let them rest if you can.' },
+    @{ N = 'Epic Games Launcher'; P = 'EpicGamesLauncher'; Off = 1; Shop = 1; Why = 'Its downloads and its party voice chat. It closes once Fortnite runs, and Fortnite goes on without it.' },
+    @{ N = 'Steam'; P = 'steam', 'steamwebhelper'; Off = 1; Shop = 1; Shut = '-shutdown'; Why = 'Its friends list, chat and downloads, and your controller if it runs through Steam. It closes once Fortnite runs, never for other games.' }, @{ N = 'EA app'; P = 'EADesktop', 'EACefSubProcess'; Off = 1; Shop = 1; Why = $shop }, @{ N = 'Ubisoft Connect'; P = 'upc', 'UplayWebCore'; Off = 1; Shop = 1; Why = $shop },
+    @{ N = 'Battle.net'; P = 'Battle.net'; Off = 1; Shop = 1; Why = $shop }, @{ N = 'GOG Galaxy'; P = 'GalaxyClient', 'GalaxyClient Helper'; Off = 1; Shop = 1; Why = $shop }, @{ N = 'Riot Client'; P = 'RiotClientServices', 'RiotClientUx', 'RiotClientUxRender', 'Riot Client'; Off = 1; Shop = 1; Why = $shop } })
+# All processes, and what of the list runs right now with its number of processes and their memory.
+function Get-STRest {
+    $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId; $all = @(Get-Process)
+    $out = foreach ($x in $Global:STRest) {
+        $l = @($all | Where-Object { $x.P -contains $_.ProcessName -and ($x.S -or $_.SessionId -eq $sid) })
+        if ($l.Count) { [pscustomobject]@{ Key = @($x.P)[0]; N = $l.Count; MB = [math]::Round(($l | Measure-Object -Property WorkingSet64 -Sum).Sum / 1MB) } }
     }
-    return $out
+    return @{ All = $all.Count; Items = @($out) }
 }
-function Stop-STBgApps([string[]]$Names) {
-    $sid = (Get-Process -Id $PID).SessionId
-    $done = New-Object System.Collections.ArrayList
-    foreach ($n in $Names) {
-        if (-not ($Global:STBgApps | Where-Object { $_.P -eq $n })) { continue }
-        $procs = @(Get-Process -Name $n -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sid })
-        foreach ($p in $procs) { try { if ($p.MainWindowHandle -ne [IntPtr]::Zero) { [void]$p.CloseMainWindow() } } catch { } }
-        if ($procs.Count) { Start-Sleep -Milliseconds 1500 }
-        foreach ($p in $procs) { try { $p.Refresh(); if (-not $p.HasExited) { $p.Kill() } } catch { } }
-        [void]$done.Add($n)
-        Write-STLog "CLOSED $n"
+# Game: the process of the game that runs, or nothing. Gives back the number of processes before and after, and what stayed open.
+function Start-STRest([string[]]$Keys, [string]$Game = '') {
+    $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId; $was = @(Get-Process).Count
+    $mine = { param($x) @(Get-Process -Name $x.P -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sid }) }
+    # The program itself, not one of its helpers.
+    $main = { param($x) & $mine $x | Where-Object { $_.ProcessName -eq @($x.P)[0] -and $_.Path } | Sort-Object StartTime | Select-Object -First 1 }
+    $list = @($Global:STRest | Where-Object { $Keys -contains @($_.P)[0] -and (-not $_.Shop -or $Game -like 'FortniteClient*') })
+    # Written down first, so a crash or a power cut in between is put right at the next start.
+    # shortcut: with Fast Startup, "Shut down" keeps a stopped service stopped until Shadow Tweaks opens or Windows restarts; add a task at sign-in when somebody reports it.
+    $r = $ST.Store['rest']; if ($r -isnot [hashtable]) { $r = @{} }
+    $svc = @($r.svc | Where-Object { $_ }); $app = @($r.app | Where-Object { $_ }); $stop = @()
+    foreach ($x in $list) {
+        foreach ($n in $x.S) {
+            $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+            if ($n -and $s -and $s.Status -eq 'Running') { $stop += $n; $svc += @($n) + @($s.DependentServices | Where-Object { $_.Status -eq 'Running' } | ForEach-Object { [string]$_.Name }) }
+        }
+        # Programs from the Store cannot be opened by their path; they come back at sign-in.
+        $p = $null; if ($x.Back) { $p = & $main $x }
+        if ($p -and $p.Path -notlike '*\WindowsApps\*' -and @($app | ForEach-Object { $_.Exe }) -notcontains $p.Path) {
+            $c = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -Property CommandLine -ErrorAction SilentlyContinue).CommandLine; $a = ''
+            if ($c -match '^\s*"[^"]*"\s*(.*)$') { $a = $Matches[1] } elseif ($c.StartsWith($p.Path, [StringComparison]::OrdinalIgnoreCase)) { $a = $c.Substring($p.Path.Length).Trim() }
+            $app += @{ Exe = $p.Path; Args = $a }
+        }
     }
-    return $done.Count
+    $ST.Store['rest'] = @{ svc = @($svc | Select-Object -Unique); app = $app }; Save-STStore
+    foreach ($n in $stop) { Stop-STSvc $n }
+    # Every window is asked to close, and they get 10 seconds together. A program that asks something back stays open, so nobody loses work.
+    foreach ($x in $list) { if ($x.Shut) { $p = & $main $x; if ($p) { Start-STAsUser $p.Path $x.Shut } } }
+    $asked = @{}; $end = (Get-Date).AddSeconds(10)
+    do {
+        $open = @(foreach ($x in $list) { foreach ($p in (& $mine $x)) { $w = [string]$p.MainWindowHandle; if ($w -ne '0' -or $x.Shut) { if ($w -ne '0' -and -not $x.Shut -and -not $asked[$w]) { $asked[$w] = 1; [void]$p.CloseMainWindow() }; @($x.P)[0] } } })
+        if ($open.Count) { Start-Sleep -Milliseconds 250 }
+    } while ($open.Count -and (Get-Date) -lt $end)
+    # What has no window left is ended.
+    foreach ($x in $list) { if ($open -notcontains @($x.P)[0]) { foreach ($p in (& $mine $x)) { try { $p.Kill() } catch { } } } }
+    Start-Sleep -Milliseconds 1500
+    $now = @(Get-Process).Count; Write-STLog "REST ${Game}: $was processes, now $now; $(@($list | ForEach-Object { $_.N }) -join ', ')"
+    return @{ Before = $was; After = $now; Stay = @($list | Where-Object { $open -contains @($_.P)[0] } | ForEach-Object { $_.N }) }
+}
+# Puts back what rests. Also runs when Shadow Tweaks opens, for a match that ended in a crash.
+function Stop-STRest {
+    $r = $ST.Store['rest']; if ($r -isnot [hashtable]) { return }
+    $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId; $bad = @()
+    foreach ($n in @($r.svc)) {
+        if (-not $n) { continue }
+        $how = Get-STSvcStart $n; if (-not $how -or $how -eq 'Disabled') { continue }
+        try { Start-Service -Name $n -ErrorAction Stop } catch { $bad += "${n}: $(Get-STWhy $_)" }
+    }
+    foreach ($a in @($r.app)) {
+        if (-not $a -or -not (Test-Path -LiteralPath $a.Exe) -or @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($a.Exe)) -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sid }).Count) { continue }
+        try { Start-STAsUser $a.Exe $a.Args } catch { $bad += "$([IO.Path]::GetFileName($a.Exe)): $(Get-STWhy $_)" }
+    }
+    [void]$ST.Store.Remove('rest'); Save-STStore; Write-STLog 'REST over'
+    if ($bad.Count) { throw "Not everything started again. After a restart of the PC it is back. $($bad -join ' ')" }
 }
 
 # ---------------------------------------------------------------------------
@@ -8560,19 +9513,20 @@ $Global:STAppx = @(
     @{ P = 'MSTeams'; N = 'Microsoft Teams'; Def = $false }, @{ P = 'Microsoft.OutlookForWindows'; N = 'Outlook (new)'; Def = $false },
     @{ P = 'Microsoft.MicrosoftStickyNotes'; N = 'Sticky Notes'; Def = $false }, @{ P = 'Microsoft.WindowsSoundRecorder'; N = 'Sound Recorder'; Def = $false },
     @{ P = 'Microsoft.ZuneMusic'; N = 'Media Player'; Def = $false }, @{ P = 'Microsoft.Copilot'; N = 'Copilot app'; Def = $false })
+function Get-STAppxWho { $w = @{}; if ($ST.Hw.UserSid) { $w.User = [string]$ST.Hw.UserSid }; return $w }
 function Get-STAppxInstalled {
-    $all = @(Get-AppxPackage -ErrorAction SilentlyContinue)
+    $who = Get-STAppxWho; $all = @(Get-AppxPackage @who -ErrorAction SilentlyContinue)
     $out = New-Object System.Collections.ArrayList
     foreach ($a in $Global:STAppx) { if ($all | Where-Object { $_.Name -eq $a.P }) { [void]$out.Add([pscustomobject]@{ P = $a.P; Name = $a.N; Def = $a.Def }) } }
     return $out
 }
 function Remove-STAppx([string[]]$Names) {
-    $res = New-Object System.Collections.ArrayList
+    $res = New-Object System.Collections.ArrayList; $who = Get-STAppxWho
     foreach ($n in $Names) {
         $a = $Global:STAppx | Where-Object { $_.P -eq $n } | Select-Object -First 1
         if (-not $a) { continue }
         Set-STProgress "Removing $($a.N)..."
-        try { Get-AppxPackage -Name $n -ErrorAction Stop | Remove-AppxPackage -ErrorAction Stop; [void]$res.Add("$($a.N): removed"); Write-STLog "APPX removed $n" }
+        try { Get-AppxPackage -Name $n @who -ErrorAction Stop | Remove-AppxPackage @who -ErrorAction Stop; [void]$res.Add("$($a.N): removed"); Write-STLog "APPX removed $n" }
         catch { [void]$res.Add("$($a.N): $($_.Exception.Message)") }
     }
     return $res
@@ -8593,9 +9547,11 @@ function Get-STProcGroups {
         $n = [string]$p.Name -replace '\.exe$', ''; $by[$n] = 1 + [int]$by[$n]; $all++
         if ($p.ExecutablePath -and -not ([string]$p.ExecutablePath).StartsWith("$env:windir\", [StringComparison]::OrdinalIgnoreCase)) { $own[$n] = 1 }
     }
-    # Grouped services with the same command line and the same account share one process.
+    # Grouped services with the same command line, account and protection share one process. The ones made to run alone never do.
     $g = @{}
-    foreach ($s in @(Get-CimInstance Win32_Service -Filter "State='Running'" -Property PathName, StartName -ErrorAction SilentlyContinue)) { if ($s.PathName -match '\\svchost\.exe"?\s+(-k\s+\S+(\s+-p\b)?)') { $g["$($Matches[1])|$($s.StartName)"] = 1 } }
+    foreach ($s in @(Get-CimInstance Win32_Service -Filter "State='Running'" -Property Name, PathName, StartName, ServiceType -ErrorAction SilentlyContinue)) {
+        if ($s.PathName -match '\\svchost\.exe"?\s+(-k\s+\S+(\s+-p\b)?)') { $k = "$($Matches[1])|$($s.StartName)|$((Get-STReg "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.Name)" 'LaunchProtected').Value)"; if ($s.ServiceType -eq 'Own Process' -or $Global:STOwnSvc -contains $s.Name) { $k = $s.Name }; $g[$k] = 1 }
+    }
     return @{ All = $all; Hosts = [int]$by['svchost']; Groups = $g.Count; By = $by; Own = @($own.Keys | Sort-Object { -$by[$_] }, { $_ } | Select-Object -First 5 | ForEach-Object { "$_ $($by[$_])" }) }
 }
 # Runs once each time Shadow Tweaks opens. Remembers the first count to compare with, and which version was here before.
@@ -8971,6 +9927,12 @@ function Get-STGfxPlan($Def, [string]$Text, [bool]$Lag, [bool]$Potato) {
     }
     return @{ Text = $Text; Vals = $vals }
 }
+# Games write their numbers again in their own way, so 60 comes back as 60.000000.
+function Test-STGfxSame([string]$A, [string]$B) {
+    $A = $A.Trim(); $B = $B.Trim(); if ($A -eq $B) { return $true }
+    $x = 0.0; $y = 0.0; $c = [Globalization.CultureInfo]::InvariantCulture
+    return ([double]::TryParse($A, 'Float', $c, [ref]$x) -and [double]::TryParse($B, 'Float', $c, [ref]$y) -and [Math]::Abs($x - $y) -lt 0.0001)
+}
 # Every settings file Shadow Tweaks knows on this PC, with what can still go lower.
 # shortcut: PowerShell's search skips folders with [ ] in their name, walk the folders by hand if a game needs that.
 function Get-STGfx {
@@ -9010,7 +9972,7 @@ function Set-STGfx([string[]]$Paths, [bool]$Lag, [bool]$Potato) {
             $key = "gfx|$($f.Path)"; $had = Test-STBackup $key
             Save-STBackup $key @{ Form = $f.Def.Form; Game = $f.Game; Run = $f.Run; Vals = @{} }
             $b = Get-STBackup $key; $before = $b.Vals.Clone()
-            foreach ($k in $plan.Vals.Keys) { if ($b.Vals.ContainsKey($k) -and [string]@($b.Vals[$k])[1] -eq ([string]$plan.Vals[$k][0]).Trim()) { $b.Vals[$k] = @(@($b.Vals[$k])[0], $plan.Vals[$k][1]) } else { $b.Vals[$k] = $plan.Vals[$k] } }
+            foreach ($k in $plan.Vals.Keys) { if ($b.Vals.ContainsKey($k) -and (Test-STGfxSame ([string]@($b.Vals[$k])[1]) ([string]$plan.Vals[$k][0]))) { $b.Vals[$k] = @(@($b.Vals[$k])[0], $plan.Vals[$k][1]) } else { $b.Vals[$k] = $plan.Vals[$k] } }
             Save-STStore
             try { Write-STGfxFile $f.Path $file $plan.Text } catch { if ($had) { $b.Vals = $before } else { Remove-STBackup $key }; Save-STStore; throw }
             Write-STLog "GFX  $($f.Path): $($plan.Vals.Count) lines"
@@ -9034,7 +9996,7 @@ function Restore-STGfx {
                 $file = Read-STGfxFile $path; $text = $file.Text
                 foreach ($k in @($b.Vals.Keys)) {
                     $m = [regex]::Match($text, ($Global:STGfxForm[$b.Form] -f [regex]::Escape($k)))
-                    if ($m.Success -and $m.Groups[2].Value.Trim() -eq [string]$b.Vals[$k][1]) { $text = $text.Remove($m.Groups[2].Index, $m.Groups[2].Length).Insert($m.Groups[2].Index, [string]$b.Vals[$k][0]) }
+                    if ($m.Success -and (Test-STGfxSame $m.Groups[2].Value ([string]$b.Vals[$k][1]))) { $text = $text.Remove($m.Groups[2].Index, $m.Groups[2].Length).Insert($m.Groups[2].Index, [string]$b.Vals[$k][0]) }
                 }
                 if ($text -cne $file.Text) { Write-STGfxFile $path $file $text }
             }
@@ -9148,7 +10110,7 @@ function Get-STHealth {
     if ($hw.ShellUser -and $hw.ShellUser -ne $hw.User) {
         $ut = "Shadow Tweaks runs as $($hw.User), but $($hw.ShellUser) is signed in. Settings for your account would go to the other account. Sign in with an administrator account instead."
         $ul = 'Bad'
-        if ($hw.UserSid) { $ul = 'Warn'; $ut = "Shadow Tweaks runs as $($hw.User) while $($hw.ShellUser) is signed in. Settings are written for $($hw.ShellUser). Only mouse speed, mouse acceleration, key repeat and the Sticky Keys shortcut go to the other account, because Windows sets those for the account a program runs as." }
+        if ($hw.UserSid) { $ul = 'Warn'; $ut = "Shadow Tweaks runs as $($hw.User) while $($hw.ShellUser) is signed in. Settings are written for $($hw.ShellUser). Only mouse speed, mouse acceleration, key repeat, the Sticky Keys shortcut and emptying the recycle bin go to the other account, because Windows does those for the account a program runs as." }
         & $add $ul 'Running as a different account' $ut $null $null
     }
     $low = @(Get-STDisplays | Where-Object { $_.Hz -lt $_.Max })
@@ -9178,7 +10140,7 @@ function Get-STHealth {
         }
     }
     $oc = Read-STOc
-    if ($oc.held) { & $add 'Warn' 'Overclock left off after a crash' "Your PC crashed or lost power on $($oc.held) while the graphics card was overclocked, so it runs at its normal clocks now. If it was the overclock, use a gentler step." 'tweak' 'nvoc1' }
+    if (($oc.held -as [datetime]) -gt (Get-Date).AddDays(-14)) { & $add 'Warn' 'Overclock left off after a crash' "Your PC crashed or lost power on $($oc.held) while the $($oc.What) was overclocked, so it runs at its normal settings now. If it was the overclock, use a gentler step." 'tweak' $(if ($oc.What -like 'processor*') { 'cpuco1' } else { 'nvoc1' }) }
     if ([string](Get-STReg 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled').Value -eq '0' -and $ST.Store.applied -notcontains 'gamemodeoff') { & $add 'Info' 'Game Mode is off' 'With it on, Windows holds back updates and pop-ups while you play. A few games stutter with it, so try both.' 'tweak' 'gamemode' }
     elseif ($ST.Store.applied -notcontains 'gamemodeoff') { & $add 'Good' 'Game Mode' 'On.' $null $null }
     if ([string](Get-STReg 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' 'OverlayTestMode').Value -eq '5' -and $ST.Store.applied -notcontains 'mpo') { & $add 'Warn' 'Multiplane overlay was turned off' 'Another tool did this. Windowed and borderless games can then need an extra copy of every frame, which adds delay. Only leave it off if your screen flickers.' 'tweak' 'mpo' }
@@ -9342,9 +10304,10 @@ function Undo-STAll {
     try { Restore-STStartup } catch { [void]$errors.Add("Startup apps: $($_.Exception.Message)") }
     try { Restore-STDns } catch { [void]$errors.Add("DNS: $($_.Exception.Message)") }
     try { Stop-STBoost } catch { [void]$errors.Add("Shadow Booster: $($_.Exception.Message)") }
+    try { Stop-STRest } catch { [void]$errors.Add($_.Exception.Message) }
     Set-STProgress 'Turning devices back on...'
     try { foreach ($e in @(Restore-STDevices)) { if ($e) { [void]$errors.Add($e) } } } catch { [void]$errors.Add("Devices: $($_.Exception.Message)") }
-    Save-STStore
+    [void]$ST.Store.Remove('try'); Save-STStore
     return $errors
 }
 
@@ -9376,10 +10339,22 @@ function Invoke-STJob([hashtable]$Job) {
         'init' {
             Set-STProgress 'Looking at your hardware...'
             $ST.Hw = Get-STHardware
+            # Caches and settings files belong to the person who is signed in, also when Shadow Tweaks runs with another administrator's password.
+            # The temp folder stays: PowerShell compiles there, and that must not happen in a folder that person can change.
+            if ($ST.Hw.UserSid) { $me = [string](Get-STReg "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($ST.Hw.UserSid)" 'ProfileImagePath').Value; if ($me) { $me = [Environment]::ExpandEnvironmentVariables($me); $env:LOCALAPPDATA = "$me\AppData\Local"; $env:APPDATA = "$me\AppData\Roaming" } }
             Initialize-STData
             try { Stop-STBoost } catch { Write-STLog "boost: $(Get-STWhy $_)" }
+            try { Stop-STRest } catch { Write-STLog "rest: $(Get-STWhy $_)" }
+            try { Stop-STLeft } catch { Write-STLog "left: $(Get-STWhy $_)" }
             try { Update-STGamesGpu } catch { Write-STLog "games: $(Get-STWhy $_)" }
+            try { if ($ST.Hw.IsAdmin -and $ST.Store.applied -contains 'svchostsplit' -and (Set-STOwnSvc)) { Save-STStore; Write-STLog 'Xbox services keep their own process' } } catch { Write-STLog "own process: $(Get-STWhy $_)" }
             $state = Invoke-STScan -Full
+            # A mouse or controller that was not plugged in when its power saving came back gets it back now.
+            if ($ST.Hw.IsAdmin) {
+                foreach ($t in @($ST.Tweaks | Where-Object { $_.Dev -and $ST.Store.applied -notcontains $_.Id })) {
+                    try { if (@(Get-STDevPower $t.Dev | Where-Object { $_ -and (Test-STBackup "dev|$($_.Id)") }).Count) { Disable-STDevPart $t.Dev -Late; Save-STStore; $state[$t.Id] = Get-STState $t } } catch { Write-STLog "devices: $(Get-STWhy $_)" }
+                }
+            }
             Set-STProgress 'Reading your PC specs...'
             $specs = $null
             try { $specs = Get-STSpecs } catch { Write-STLog "specs: $($_.Exception.Message)" }
@@ -9390,7 +10365,8 @@ function Invoke-STJob([hashtable]$Job) {
         }
         'scan' { Import-STStore; return @{ State = (Invoke-STScan -Full:([bool]$Job.Full)); Health = @(Get-STHealth) } }
         'apply' {
-            Import-STStore
+            # Nothing is changed when what was there cannot be written down.
+            Import-STStore; Save-STStore
             $errors = New-Object System.Collections.ArrayList
             $partly = New-Object System.Collections.ArrayList
             $ops = @($Job.Ops | Where-Object { $ST.ById[[string]$_.Id] }); $i = 0; $why = @{}; $prob = @{}
@@ -9405,6 +10381,7 @@ function Invoke-STJob([hashtable]$Job) {
                 $verb = 'Undoing'; if ($op.On) { $verb = 'Applying' }
                 Set-STProgress "$verb $i of $($ops.Count): $($t.Name)"
                 Set-STAt $i
+                if ($ST.Store['try'] -and $ST.Store['try'].Id -eq $t.Id) { [void]$ST.Store.Remove('try') }
                 if ($op.On) { $e = Enable-STTweak $t } else { $e = Disable-STFully $t }
                 if ($e) { $why[$t.Id] = [string]$e }
                 if ($ST.Problems.Count) { $prob[$t.Id] = ($ST.Problems -join ' ') }
@@ -9690,6 +10667,26 @@ function Set-STFilterPref([int]$Delay, [int]$Repeat) {
 # shortcut: pinned by SHA-256, so a new package from its author makes the button fail safely; update both hashes then.
 $Global:STRateTool = @{ Url = 'https://raw.githubusercontent.com/LordOfMice/hidusbf/master/hidusbf.zip'
     Zip = 'f895c5935c6363afa00b20557b6096cef2b29daa97c1b399dceb85e5af855229'; Setup = 'b8be2152d9e22d68fc4996320b861d96764d3d073bb308a3a2fa02872aff185e' }
+# Downloads a file and gives back its bytes, but only when they are exactly the ones we know.
+function Get-STDownload([string]$Url, [string]$Sum, [string]$Else) {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $web = New-Object Net.WebClient
+    try { $b = $web.DownloadData($Url) } catch { throw "The download did not work: $(Get-STWhy $_)" } finally { $web.Dispose() }
+    if ((Get-STSha256 $b) -ne $Sum) { throw $Else }
+    return , $b
+}
+function Expand-STZip([byte[]]$Bytes, [string]$Dir) {
+    Add-Type -AssemblyName System.IO.Compression
+    $zip = New-Object IO.Compression.ZipArchive((New-Object IO.MemoryStream(, $Bytes)))
+    try {
+        foreach ($entry in $zip.Entries) {
+            if (-not $entry.Name) { continue }
+            $to = Join-Path $Dir $entry.FullName.Replace('/', '\'); [void][IO.Directory]::CreateDirectory((Split-Path $to))
+            $in = $entry.Open(); $out = [IO.File]::Create($to)
+            try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+}
 function Get-STSha256([byte[]]$Bytes) { $h = [Security.Cryptography.SHA256]::Create(); try { return ([BitConverter]::ToString($h.ComputeHash($Bytes)) -replace '-', '').ToLower() } finally { $h.Dispose() } }
 # Gives back the path of the driver's Setup.exe, ready to start. It lands under Program Files, where only administrators can write,
 # so no other program can swap a file between the check and the start.
@@ -9697,20 +10694,8 @@ function Get-STRateTool {
     if (-not $ST.Hw.IsAdmin) { throw 'Open Shadow Tweaks as administrator first.' }
     $dir = Join-Path $env:ProgramFiles 'Shadow Tweaks\hidusbf'; $exe = Join-Path $dir 'DRIVER\Setup.exe'
     if (-not ((Test-Path -LiteralPath $exe) -and (Get-STSha256 ([IO.File]::ReadAllBytes($exe))) -eq $Global:STRateTool.Setup)) {
-        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
-        $web = New-Object Net.WebClient
-        try { $b = $web.DownloadData([string]$Global:STRateTool.Url) } catch { throw "The download did not work: $(Get-STWhy $_)" } finally { $web.Dispose() }
-        if ((Get-STSha256 $b) -ne $Global:STRateTool.Zip) { throw 'The package on its page is not the one Shadow Tweaks knows. Its author may have published a new one. Nothing was unpacked or started. Use "Open the hidusbf page" and follow the steps on the card.' }
-        Add-Type -AssemblyName System.IO.Compression
-        $zip = New-Object IO.Compression.ZipArchive((New-Object IO.MemoryStream(, $b)))
-        try {
-            foreach ($entry in $zip.Entries) {
-                if (-not $entry.Name) { continue }
-                $to = Join-Path $dir $entry.FullName.Replace('/', '\'); [void][IO.Directory]::CreateDirectory((Split-Path $to))
-                $in = $entry.Open(); $out = [IO.File]::Create($to)
-                try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
-            }
-        } finally { $zip.Dispose() }
+        $b = Get-STDownload $Global:STRateTool.Url $Global:STRateTool.Zip 'The package on its page is not the one Shadow Tweaks knows. Its author may have published a new one. Nothing was unpacked or started. Use "Open the hidusbf page" and follow the steps on the card.'
+        Expand-STZip $b $dir
     }
     # What nopatch.cmd of the package does: this version changes nothing in Windows' own USB drivers and loads with Memory integrity on.
     foreach ($a in 'NTX86', 'AMD64', 'NTX86_AS', 'AMD64_AS') { Copy-Item -LiteralPath "$dir\DRIVER\$a\NoPatch\hidusbf.sys" -Destination "$dir\DRIVER\$a\hidusbf.sys" -Force }
@@ -9862,7 +10847,7 @@ function Get-STDevParams([string]$Path) {
     try {
         $names = @($k.GetValueNames())
         foreach ($n in $Global:STUsbPowerValues) {
-            if ($names -contains $n) { try { $res += [pscustomobject]@{ P = $Path; N = $n; V = [int]$k.GetValue($n) } } catch { } }
+            if ($names -contains $n) { try { $v = $k.GetValue($n); if ($v -is [byte[]]) { $v = $v[0] }; $res += [pscustomobject]@{ P = $Path; N = $n; V = [int]$v; K = [string]$k.GetValueKind($n) } } catch { } }
         }
     } finally { $k.Close() }
     return $res
@@ -10983,6 +11968,12 @@ public static class Fx {
     public static void RoundWindow(Window w) {
         try { int v = 2; DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(w).Handle, 33, ref v, 4); v = 1; DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(w).Handle, 20, ref v, 4); } catch { }
     }
+    // Windows shuts down or the user signs out (WM_ENDSESSION).
+    static System.Windows.Interop.HwndSourceHook end;
+    public static void AtShutdown(Window w, Action what) {
+        end = delegate(IntPtr h, int m, IntPtr a, IntPtr b, ref bool done) { if (m == 0x16 && a != IntPtr.Zero) what(); return IntPtr.Zero; };
+        System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(w).Handle).AddHook(end);
+    }
 }
 
 // Text with letter spacing (WPF has none of its own).
@@ -11024,7 +12015,7 @@ public abstract class Scene : Grid {
     public static void SetLite(bool on) { Lite = on; if (LiteChanged != null) LiteChanged(null, EventArgs.Empty); CardFx.Refresh(); }
     protected double T;
     TimeSpan last;
-    bool hooked, inView = true, built;
+    bool hooked, seen, inView = true, built;
     Window win; ScrollViewer sv;
     readonly EventHandler onRender, onWin, onLite;
     protected Scene() {
@@ -11062,19 +12053,23 @@ public abstract class Scene : Grid {
         Check();
     }
     void Check() {
-        bool want = !Lite && IsVisible && inView && win != null && win.IsActive && win.WindowState != WindowState.Minimized;
+        bool see = IsVisible && inView && win != null && win.IsActive && win.WindowState != WindowState.Minimized, want = see && !Lite;
+        if (see != seen) { seen = see; OnSeen(see); }
         if (want == hooked) return;
         hooked = want;
         if (want) { last = TimeSpan.Zero; CompositionTarget.Rendering += onRender; } else CompositionTarget.Rendering -= onRender;
         OnRun(want);
     }
     protected virtual void OnRun(bool on) { }
+    // Somebody looks at it, also when Lite visuals keeps the picture still.
+    protected virtual void OnSeen(bool on) { }
     public bool IsRunning { get { return hooked; } }
     void OnRendering(object s, EventArgs e) {
         TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
         if (last == TimeSpan.Zero) { last = now; return; }
         double dt = (now - last).TotalSeconds;
-        if (dt < Gap) return;
+        // Two calls can carry the same moment. Tick(0) means a still picture, so nothing may be drawn then.
+        if (dt <= 0 || dt < Gap) return;
         last = now;
         if (dt > 0.1) dt = 0.1;
         T += dt;
@@ -11902,7 +12897,7 @@ public class PadScene : Scene {
         int[] seq = { 0, 1, 3, 2, 10, 13, 11, 12, 4, 5, 8, 9, 14, 7 }; int k = (int)(t / 0.55) % seq.Length; for (int i = 0; i < 17; i++) st.B[i] = false; if (t % 0.55 < 0.36) st.B[seq[k]] = true;
     }
     protected override void Tick(double dt) {
-        double w = ActualWidth, h = ActualHeight; if (dt == 0) st.On = false; else { try { Pads.Read(st); } catch { st.On = false; } } if (!st.On) Demo(T); if (st.On != was) { was = st.On; RestL = RestR = -1; if (Changed != null) Changed(this, EventArgs.Empty); }
+        double w = ActualWidth, h = ActualHeight; if (dt == 0 && !Lite) st.On = false; else { try { Pads.Read(st); } catch { st.On = false; } } if (!st.On) Demo(T); if (st.On != was) { was = st.On; RestL = RestR = -1; if (Changed != null) Changed(this, EventArgs.Empty); }
         if (st.On) { RestL = Rest(0, st.RestL, dt, RestL); RestR = Rest(1, st.RestR, dt, RestR); } beat += dt; if (beat >= 1) { beat = 0; if (Beat != null) Beat(this, EventArgs.Empty); }
         double pw = Math.Min(w * 0.52, (h - 138) * 640 / 415), mx = (w - pw) / 2, sc = pw / 640, top = 64 + (h - 138 - 415 * sc) / 2; vb.Width = pw; vb.Margin = new Thickness(mx, top, 0, 0); double r = h * 1.7; g1.Width = r; g1.Height = r; Canvas.SetLeft(g1, w * 0.34 - r / 2); Canvas.SetTop(g1, h * 0.5 - r / 2); g2.Width = r; g2.Height = r; Canvas.SetLeft(g2, w * 0.66 - r / 2); Canvas.SetTop(g2, h * 0.5 - r / 2); dust.Move(T, dt, w, h);
         double k = dt == 0 ? 1 : 1 - Math.Exp(-dt * 26); sl.X += (st.LX * 11 - sl.X) * k; sl.Y += (st.LY * 11 - sl.Y) * k; sr.X += (st.RX * 11 - sr.X) * k; sr.Y += (st.RY * 11 - sr.Y) * k; lt += (st.LT - lt) * k; rt += (st.RT - rt) * k;
@@ -11957,8 +12952,11 @@ public class PadScene : Scene {
 
 // Measures the ping to the internet once a second, only while the Network page is on screen.
 public class PingLoop {
-    volatile bool on; System.Threading.Thread th; readonly object gate = new object(); readonly List<double> hist = new List<double>(); int sent, lost;
-    public string Target = "1.1.1.1"; public const int Keep = 60;
+    volatile bool on; System.Threading.Thread th; readonly object gate = new object(); readonly List<double> hist = new List<double>(); int sent, lost; string to = "1.1.1.1"; System.Net.IPAddress at;
+    public const int Keep = 60;
+    // Another target starts a new history. Its name is looked up once, and again after a miss, so that a slow name server never counts as ping.
+    public string Target { get { lock (gate) return to; } set { lock (gate) { if (to == value) return; to = value; at = null; hist.Clear(); sent = 0; lost = 0; } } }
+    static System.Net.IPAddress Find(string names) { foreach (string n in names.Split(',')) try { foreach (System.Net.IPAddress a in System.Net.Dns.GetHostAddresses(n)) if (a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) return a; } catch { } return null; }
     public void Run(bool want) {
         on = want; if (!want || th != null) return;
         th = new System.Threading.Thread(Loop); th.IsBackground = true; th.Start();
@@ -11967,8 +12965,9 @@ public class PingLoop {
         System.Net.NetworkInformation.Ping p = new System.Net.NetworkInformation.Ping(); byte[] data = new byte[32]; System.Diagnostics.Stopwatch sw = new System.Diagnostics.Stopwatch();
         while (true) {
             if (!on) { System.Threading.Thread.Sleep(250); continue; }
-            double ms = -1; sw.Restart(); try { System.Net.NetworkInformation.PingReply r = p.Send(Target, 1000, data); double exact = sw.Elapsed.TotalMilliseconds; if (r.Status == System.Net.NetworkInformation.IPStatus.Success) ms = (r.RoundtripTime < 1 || Math.Abs(exact - r.RoundtripTime) < 3) ? exact : r.RoundtripTime; } catch { }
-            lock (gate) { sent++; if (ms < 0) lost++; hist.Add(ms); while (hist.Count > Keep) { if (hist[0] < 0) lost--; sent--; hist.RemoveAt(0); } }
+            string now; System.Net.IPAddress ip; lock (gate) { now = to; ip = at; }
+            double ms = -1; sw.Restart(); try { if (ip == null) { ip = Find(now); sw.Restart(); } System.Net.NetworkInformation.PingReply r = p.Send(ip, 1000, data); double exact = sw.Elapsed.TotalMilliseconds; if (r.Status == System.Net.NetworkInformation.IPStatus.Success) ms = (r.RoundtripTime < 1 || Math.Abs(exact - r.RoundtripTime) < 3) ? exact : r.RoundtripTime; } catch { }
+            lock (gate) if (now == to) { at = ms < 0 ? null : ip; sent++; if (ms < 0) lost++; hist.Add(ms); while (hist.Count > Keep) { if (hist[0] < 0) lost--; sent--; hist.RemoveAt(0); } }
             System.Threading.Thread.Sleep(Math.Max(100, 1000 - (int)sw.ElapsedMilliseconds));
         }
     }
@@ -11999,7 +12998,7 @@ public class NetScene : Scene {
         lit.Stretch = Stretch.Fill; lit.HorizontalAlignment = HorizontalAlignment.Left; lit.VerticalAlignment = VerticalAlignment.Top; lit.IsHitTestVisible = false; wave.MappingMode = BrushMappingMode.Absolute; double[] wo = { 0, 0.72, 0.93, 1 }; string[] wc = { "#00000000", "#10000000", "#FF000000", "#00000000" }; for (int i = 0; i < 4; i++) wave.GradientStops.Add(new GradientStop(Fx.C(wc[i]), wo[i])); lit.OpacityMask = wave; Children.Add(lit); Children.Add(live);
     }
     protected override double StillTime { get { return 3.1; } }
-    protected override void OnRun(bool on) { Ping.Run(on); }
+    protected override void OnSeen(bool on) { Ping.Run(on); }
     // Where you are is guessed from the Windows time zone, so nothing is looked up online.
     public void GuessPlace(string zone, double utcHours) {
         string[] z = { "Eastern Standard Time|40.7|-74.0", "US Eastern Standard Time|39.8|-86.2", "Central Standard Time|41.9|-87.6", "Mountain Standard Time|39.7|-105.0", "US Mountain Standard Time|33.4|-112.1", "Pacific Standard Time|34.1|-118.2", "Alaskan Standard Time|61.2|-149.9", "Hawaiian Standard Time|21.3|-157.9", "Atlantic Standard Time|44.6|-63.6", "Newfoundland Standard Time|47.6|-52.7", "Canada Central Standard Time|50.4|-104.6",
@@ -12201,7 +13200,7 @@ public class RouteScene : Scene {
             }
             // the ways: the ones not in use first, so the bright one is on top
             for (int pass = 0; pass < 2; pass++) for (int n = 0; n < lines.Count; n++) {
-                RouteLine q = lines[n]; if ((q.Use ? 1 : 0) != pass) continue; double bend = n == 0 ? 0.16 : n == 1 ? -0.16 : 0.34; int parts = q.Stops.Count - 1;
+                RouteLine q = lines[n]; if ((q.Use ? 1 : 0) != pass) continue; double bend = n == 0 ? 0.16 : n == 1 ? -0.16 : n == 2 ? 0.34 : -0.34; int parts = q.Stops.Count - 1;
                 for (int i = 0; i < parts; i++) {
                     Point a = spot[q.Stops[i].Name], b = spot[q.Stops[i + 1].Name], c = Bend(a, b, bend); StreamGeometry g = new StreamGeometry(); using (StreamGeometryContext k = g.Open()) { k.BeginFigure(a, false, false); k.QuadraticBezierTo(c, b, true, false); } g.Freeze();
                     if (!q.Use) { Pen p = new Pen(Fx.B(q.Name == "" ? "#A0C99AE6" : "#C88E7BA6"), 1.8); p.DashStyle = new DashStyle(new double[] { 3, 3 }, 0); dc.DrawGeometry(null, p, g); continue; }
@@ -13068,7 +14067,7 @@ public class GlowCard : ArcCard {
     protected virtual bool Step(double dt, ref bool moved) { return false; }
 
     protected void Paint() {
-        double w = ActualWidth, h = ActualHeight; if (Rim.Length == 0 || face == null) return;
+        double w = ActualWidth, h = ActualHeight; if (Rim.Length == 0 || face == null || w < 40 || h < 30) return;   // a card that a filter hid has no size, but still its old outline
         using (DrawingContext d = under.RenderOpen()) { d.PushClip(face); Under(d, w, h); d.Pop(); }
         using (DrawingContext d = over.RenderOpen()) Over(d, w, h);
         PaintLight();
@@ -13697,7 +14696,7 @@ public class SpaceScene : Scene {
         Random r = new Random(21); for (int i = 0; i < bx.Length; i++) { bx[i] = r.NextDouble(); by[i] = r.NextDouble(); bs[i] = 0.7 + r.NextDouble() * r.NextDouble() * 1.7; bc[i] = r.Next(Tint.Length); }
         look = Cosmos.Look; Cosmos.Changed += delegate {
             if (look != Cosmos.Look) { look = Cosmos.Look; if (!Lite) BeginAnimation(OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(0, 1, new Duration(TimeSpan.FromSeconds(0.7)), System.Windows.Media.Animation.FillBehavior.Stop)); } w = -1; Refresh();
-        }; Cosmos.Choose(look, Dispatcher);
+        };
     }
     protected override double Gap { get { return SkyGap; } }
     public static Brush Glow(string c0, string c1, string c2, double at) { RadialGradientBrush b = new RadialGradientBrush(); b.GradientStops.Add(new GradientStop(Fx.C(c0), 0)); b.GradientStops.Add(new GradientStop(Fx.C(c1), at)); b.GradientStops.Add(new GradientStop(Fx.C(c2), 1)); b.Freeze(); return b; }
@@ -13925,6 +14924,8 @@ public class StarTrail : Scene {
 }
 }
 '@
+# The processor code comes along in the same library, so every part of the app can use it without a wait.
+$Global:STFxSource += "`n" + $Global:STCpuCode
 function Import-STFx {
     if ('ShadowFx.Fx' -as [type]) { return }
     $o = @{ ReferencedAssemblies = @('System.Core', 'PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml'); IgnoreWarnings = $true; WarningAction = 'SilentlyContinue'; ErrorAction = 'Stop' }
@@ -14077,7 +15078,7 @@ function Set-STBusy([bool]$On, [string]$Text = '') {
     $UI.BtnRestore.IsEnabled = (-not $On) -and $UI.Ready -and $ST.Hw.IsAdmin
     $UI.BtnUndoAll.IsEnabled = (-not $On) -and $UI.Ready -and $ST.Hw.IsAdmin
     if ($On) { $UI.Spinner.Visibility = 'Visible' } else { $UI.Spinner.Visibility = 'Collapsed' }
-    Set-STSpin $UI.SpinRot $On
+    Set-STSpin $UI.SpinRot ($On -and $UI.Win.IsActive)
     if ($Text) { Set-STStatus $Text }
 }
 
@@ -14182,7 +15183,7 @@ function Start-STTool([string]$File, [string]$Arguments = '') {
 #  so the window never freezes)
 # ---------------------------------------------------------------------------
 function Initialize-STWorker {
-    $Global:Sync = [hashtable]::Synchronized(@{ Progress = ''; Plan = $null; At = 0 })
+    $Global:Sync = [hashtable]::Synchronized(@{ Progress = ''; Plan = $null; At = 0; Stop = $false })
     $text = [IO.File]::ReadAllText($Global:STScriptPath)
     $m1 = '#region ' + 'SHADOW-CORE'; $m2 = '#endregion ' + 'SHADOW-CORE'
     $a = $text.IndexOf($m1); $b = $text.IndexOf($m2)
@@ -14202,8 +15203,10 @@ function Start-STJob {
     if (-not $UI.Running) { Start-STNextJob }
 }
 function Invoke-STCall([string]$Fn, [array]$CallArgs = @(), [string]$Busy = 'Working...', [scriptblock]$Done = $null, $Ctx = $null) {
+    # These would measure or disturb a line that a test keeps busy.
+    if ($Fn -in 'Test-STPlaces', 'Get-STWayNow', 'Test-STPing', 'Test-STSpikes', 'Test-STDnsSpeed', 'Get-STLineUse', 'Set-STDns' -and -not (Test-STNoTest -Speed)) { return }
     # The same button twice while it still works: once is enough.
-    if (-not $CallArgs.Count) { foreach ($q in @($UI.Queue) + @($UI.Running)) { if ($q -and $q.Job -and $q.Job.Fn -eq $Fn -and "$($q.Done)" -ceq "$Done") { return } } }
+    if (-not $CallArgs.Count) { foreach ($q in @($UI.Queue) + @($UI.Running)) { if ($q -and $q.Job -and $q.Job.Fn -eq $Fn -and "$($q.Done)" -ceq "$Done") { if ($Ctx) { $q.Ctx = $Ctx }; return } } }
     Start-STJob -Job @{ Kind = 'call'; Fn = $Fn; Args = $CallArgs } -Busy $Busy -Done $Done -Ctx $Ctx
 }
 function Start-STNextJob {
@@ -14214,7 +15217,7 @@ function Start-STNextJob {
         return
     }
     $it = $UI.Queue.Dequeue()
-    $Global:Sync.Progress = ''; $Global:Sync.Plan = $null; $Global:Sync.At = 0; $UI.LiveAt = 0
+    $Global:Sync.Progress = ''; $Global:Sync.Plan = $null; $Global:Sync.At = 0; $Global:Sync.Stop = $false; $UI.LiveAt = 0
     $ps = [powershell]::Create()
     $ps.Runspace = $UI.Worker
     if ($it.Script) { [void]$ps.AddScript($it.Script) }
@@ -14506,6 +15509,9 @@ $Global:STEffects = @{
     amdoc3 = 'gpu|The last few percent, if your card is one of the good ones.'
     amdpowermax = 'gpu|The card stops slowing itself down in the middle of heavy scenes.'
     amdvramfast = 'gpu|Textures and frames come out of the card''s memory with less wait.'
+    cpuco1 = 'cpu|A cooler processor that stays at its top clock for longer.'
+    cpuco2 = 'cpu|More of the boost your processor has in it, with less heat than before.'
+    cpuco3 = 'cpu|The last bit, if your processor is one of the good ones.'
     cpumaxfreq = 'cpu|Full boost clocks, with no hidden brake left on.'
     gamesprio = 'cpu|Your game goes first in line, background programs wait.'
     padpower = 'pad|The first press after a cutscene lands right away.'
@@ -14514,6 +15520,7 @@ $Global:STEffects = @{
     ds4rate = 'pad|Fresh stick positions up to four times as often.'
     urooff = 'ping|Each game packet arrives on its own instead of waiting for the next.'
     nicbuf = 'ping|No lost packets when the processor is busy for a moment.'
+    nicrepair = 'ping|The cable runs at full speed again, and the network chip does its own work.'
     nicproto = 'ping|Less chatter on the network card between your game packets.'
     tcprepair = 'share|Downloads and updates run at your line''s full speed again.'
     wpadoff = 'ping|Launchers and updates connect without searching for a proxy first.'
@@ -14803,7 +15810,11 @@ function Switch-STDetails($e) {
             $box.Child = $tx
             [void]$e.Det.Children.Add($box)
         }
-        [void]$e.Det.Children.Add((New-STText 'Turning the switch off puts back the value that was there before Shadow Tweaks changed it.' 11.5 'Faint' -Wrap -Margin '0,8,0,0'))
+        [void]$e.Det.Children.Add((New-STDetailLines $t))
+        if ($e.Page -eq 'Network' -and (Test-STTryable $t)) {
+            $UI.TryBtn[$t.Id] = New-STButton 'Test on my line' 'Ghost' { try { Start-STTry ([string]$this.Tag) } catch { Show-STError $_ } } $t.Id '' '0,12,0,6'; $UI.TryBtn[$t.Id].HorizontalAlignment = 'Left'; [void]$e.Det.Children.Add($UI.TryBtn[$t.Id]); Set-STTryLook
+            $e.TryText = New-STText (Get-STTried $t.Id) 11.5 'Muted' -Wrap; [void]$e.Det.Children.Add($e.TryText)
+        }
     }
     $e.Det.Visibility = 'Visible'
     [ShadowFx.CardFx]::Pop($e.Det, 0.97)
@@ -14885,6 +15896,8 @@ function Update-STFilter($pg) {
 function Test-STCanApply([string]$Id) {
     $s = $UI.State[$Id]
     if (-not $s -or $s.On -or $s.Avail -or $ST.ById[$Id].Confirm) { return $false }
+    # Who chose 6 GHz keeps it: preferring 5 GHz would turn that off again.
+    if ($Id -eq 'wifiband' -and $UI.State['wifi6band'] -and $UI.State['wifi6band'].On) { return $false }
     # The list of waiting changes is only made when there is one.
     if (-not $UI.Running -and -not $UI.Queue.Count) { return $true }
     return -not (Get-STPending)[$Id]
@@ -14901,8 +15914,9 @@ function Invoke-STToggle($sw) {
     }
     Start-STApply @(@{ Id = $id; On = $want })
 }
-function Start-STApply([array]$Ops, [string]$Label = '') {
+function Start-STApply([array]$Ops, [string]$Label = '', [switch]$Must) {
     if (-not $Ops -or $Ops.Count -eq 0) { return }
+    if (-not $Must -and -not (Test-STNoTest)) { Update-STCards; return }
     if (-not $ST.Hw.IsAdmin) {
         Update-STCards
         Show-STMessage 'Administrator rights needed' 'Shadow Tweaks is running without administrator rights, so it can only look. Close it and open it again, then choose Yes when Windows asks.'
@@ -14933,7 +15947,7 @@ function Show-STApplied([string]$Title, [string]$Text, [int]$Count) {
     } @{ Title = $Title; Text = $Text; Weak = $weak }
 }
 function Complete-STApply($r, $err, $ops) {
-    if ($r -and $r.State) { Set-STState $r.State } else { Update-STCards }
+    if ($r -and $r.State) { Set-STState $r.State } else { Update-STCards; Start-STJob -Job @{ Kind = 'scan' } -Busy 'Checking every tweak...' -Done { param($r) if ($r) { Set-STState $r.State; Set-STHealth $r.Health } } }
     if ($UI.Loaded.Games -and @($ops | Where-Object { $_.Id -eq 'gamesgpu' }).Count) { Update-STGames }
     if ($UI.Loaded.MonOc -and @($ops | Where-Object { $_.Id -eq 'monitoroc' }).Count) { Update-STMonOc }
     if (@($ops | Where-Object { $_.Id -eq 'kbfilter' }).Count) { Update-STFilterNow }
@@ -14993,7 +16007,7 @@ $Global:STCost = @{
     nvpstate = @('Can lower FPS', 'In a laptop the graphics chip and the processor share the cooling. A chip that never rests heats both up, and then both slow down.', { $ST.Hw.IsLaptop })
     nagle = @('Can give you spikes', 'Your PC then answers every single packet of a download. On a home line that can fill the upload, and your ping spikes while something downloads. Games send with UDP, which this does not touch.')
     flowctl = @('Can give you spikes', 'When your router or switch cannot keep up, it can no longer ask your PC to wait. Packets get lost then, and lost packets are ping spikes.')
-    throttle = @('Can give you spikes and lower FPS', 'With few processor threads, a fast download then takes processor time away from your game.', { $ST.Hw.Threads -lt 8 })
+    throttle = @('Can add delay and give you spikes', 'A test found that the network driver then holds the processor clearly longer at a time, and nobody measured a lower ping. With few processor threads a fast download also takes time away from your game.')
     quietbattery = @('Lowers FPS on battery', 'Turns off processor boost on battery, so games run slower there.')
     idledisable = @('Can lower FPS', '')
     nvdlss = @('Can lower FPS', 'The newest DLSS is heavier. In the same DLSS mode it costs FPS, most of all on RTX 20 and RTX 30 cards.')
@@ -15035,7 +16049,7 @@ $Global:STCost = @{
     wifiscan = @('Can give you spikes if you walk around', 'With several access points your PC holds on to a far, weak one, which brings ping spikes.', { $ST.Hw.IsLaptop })
 }
 # Overclocks have no label. Their box says why they are not recommended for this PC, from what is known about it: at most two reasons.
-$Global:STOcIds = @('nvoc1', 'nvoc2', 'nvoc3', 'amdoc1', 'amdoc2', 'amdoc3', 'amduv1', 'amduv2', 'amdvramfast', 'gamesprio')
+$Global:STOcIds = @('nvoc1', 'nvoc2', 'nvoc3', 'amdoc1', 'amdoc2', 'amdoc3', 'amduv1', 'amduv2', 'amdvramfast', 'gamesprio', 'cpuco1', 'cpuco2', 'cpuco3')
 function Get-STOcCard([string]$Vendor) {
     $g = @($ST.Hw.Gpus | Where-Object { $_.Vendor -eq $Vendor } | Sort-Object { -not $_.Dedicated })[0]
     if (-not $g) { return }
@@ -15052,6 +16066,11 @@ function Get-STOcWhy([string]$Id) {
         $c = "Your processor has $($hw.Cores) cores and $($hw.Threads) threads"
         if ($hw.Threads -le 8) { return "$c. A game at High priority can take them away from sound, Discord and Windows, and then everything stutters, the game included. If that happens, turn it off." }
         return "$c. That is enough for a game and the programs next to it, so High priority gains little or nothing."
+    }
+    if ($Id -like 'cpuco*') {
+        $n = Get-STShortCpu $hw.Cpu
+        if ($hw.Cpu -match 'X3D') { return "Your $n runs near its top clock in most games already. Less voltage brings less heat, but hardly any extra FPS." }
+        return "Your $n already raises its clock by itself as far as heat and voltage allow. This adds a few percent at most, and a crash can come days later, when the PC has little to do."
     }
     $v = 'AMD'; if ($Id -like 'nv*') { $v = 'NVIDIA' }
     $g = Get-STOcCard $v; if (-not $g) { return '' }
@@ -15089,8 +16108,8 @@ function Get-STOcBest([string[]]$Ok) {
         $ids = @('nvpowermax', 'nvoc1'); if ($n -match 'RTX [345]0\d\d') { $ids = @('nvpowermax', 'nvoc2') }
         if ($small) { $ids = @('nvoc1') }
     } else {
-        # With the strong undervolt on, the gentle one has nothing left to do and does not count as available.
         $uv = @('amduv1', 'amduv2' | Where-Object { $Ok -contains $_ })[0]; if (-not $uv) { $uv = 'amdoc1' }
+        if ($Ok -contains 'amduv2' -and $UI.State['amduv2'].On) { $uv = 'amduv2' }
         $ids = @($uv, 'amdpowermax'); if ($small) { $ids = @($uv) }
     }
     $ids = @($ids | Where-Object { $Ok -contains $_ })
@@ -15171,6 +16190,7 @@ function Start-STAutoClean([bool]$More) {
     } $More
 }
 function Show-STApplyList([string]$Title, [string[]]$Ids, [string]$Text = '', [string]$Ok = 'Apply', [switch]$WithCleanup, [string]$Cancel = 'Cancel', [scriptblock]$Then = $null) {
+    if (-not (Test-STNoTest)) { return }
     $items = New-Object System.Collections.ArrayList
     if ($WithCleanup) {
         [void]$items.Add(@{ Key = 'clean:'; Label = 'Clean up leftovers'; Sub = 'Temp files, browser and Discord caches, crash reports and old Windows logs. Your documents, passwords and sign-ins stay.'; Meta = 'Deleted for good, cannot be put back' })
@@ -15233,7 +16253,7 @@ function Update-STPageDone($pg) {
     if (-not $all) { $pg.DoneBox.Visibility = 'Collapsed'; return }
     $pg.DoneBox.Visibility = 'Visible'; $full = ($on -eq $all)
     $pg.DoneText.Text = "$on of $all recommended on"; $pg.DoneText.Foreground = Get-STColor $(if ($full) { 'Good' } else { 'Muted' })
-    $pg.DoneBar.Width = 160 * $on / $all; $pg.DoneBar.Background = $(if ($full) { Get-STBrush '#3DDC97' } else { Get-STRes 'AccentGrad' })
+    $pg.DoneBar.Width = 148 * $on / $all; $pg.DoneBar.Background = $(if ($full) { Get-STBrush '#3DDC97' } else { Get-STRes 'AccentGrad' })
 }
 # The cards of one page, for a page that was built after the first look at Windows.
 function Update-STPageCards($pg) {
@@ -15393,6 +16413,7 @@ function Show-STTweak([string]$Id) {
     $entry = @($UI.Cards[$Id] | Where-Object { $_.Page -eq $t.Page }) + @($UI.Cards[$Id]) | Select-Object -First 1
     $pg = $UI.PageMap[$entry.Page]
     if ($pg.SearchBox) { $pg.SearchBox.Text = '' }
+    if ($pg.Bar) { foreach ($x in $pg.Bar.Children) { if ($x.Tag -is [hashtable] -and $x.Tag.F -eq 'All') { $x.IsChecked = $true } } }
     Show-STPage $entry.Page
     $entry.Card.Visibility = 'Visible'
     $UI.Win.UpdateLayout()
@@ -15562,18 +16583,19 @@ function Invoke-STRestorePoint {
     }
 }
 function Invoke-STUndoAll {
+    if (-not (Test-STNoTest)) { return }
     if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Undoing changes needs administrator rights.'; return }
     $c = Get-STCounts
     Show-STModal -Title 'Undo everything?' -Text "Puts back everything Shadow Tweaks changed: $($c.Applied) tweak(s), plus any startup apps and DNS servers you changed here. Settings you changed yourself in Windows are not touched." -Ok 'Undo everything' -OnOk {
         foreach ($id in @($UI.State.Keys)) { if ($UI.State[$id].Applied) { Set-STCardWork $id $false 1 } }
-        Stop-STBoostUi
+        Stop-STBoostUi; $UI.Rest = $null; Show-STRestNow
         Start-STJob -Job @{ Kind = 'undoall' } -Busy 'Putting everything back...' -Done {
             param($r, $err)
-            if ($r) { Set-STState $r.State; Set-STHealth $r.Health }
+            if ($r) { Set-STState $r.State; Set-STHealth $r.Health } else { Update-STCards; Start-STRescan }
             $errs = @(); if ($err) { $errs += $err }; if ($r -and $r.Errors) { $errs += @($r.Errors) }
             if ($errs.Count) { Show-STMessageAfter 'Some things could not be put back' ($errs -join "`n`n") }
             else { Set-STStatus 'Everything is back the way it was. Restart your PC to finish.'; Show-STMessageAfter 'All changes undone' 'Restart your PC so every setting takes effect again.' }
-            Reset-STLoaded
+            Reset-STLoaded; $pg = $UI.PageMap[$UI.Current]; if ($pg -and $pg.OnShow) { & $pg.OnShow $pg }
         }
     }
 }
@@ -16134,12 +17156,12 @@ function Add-STNetTools($pg) {
     $db.HorizontalAlignment = 'Left'
     [void]$dns.Child.Children.Add($db)
     [void]$dns.Child.Children.Add($UI.DnsResults)
-    [void]$sec.Wrap.Children.Add($dns)
+    [void]$sec.Wrap.Children.Add($dns); $UI.Spots.dns = $dns
 
     $nd = New-STCard 'Newest network driver' 'Old adapter drivers are a common cause of ping spikes and drops. After an update, turn the adapter tweaks on this page on again: a new driver starts with its own settings.' ([string][char]0xE839)
     $UI.NetDrvPanel = New-STPanel -Margin '0,8,0,0'
     [void]$nd.Child.Children.Add($UI.NetDrvPanel)
-    [void]$sec.Wrap.Children.Add($nd)
+    [void]$sec.Wrap.Children.Add($nd); $UI.Spots.driver = $nd
 
     $ping = New-STCard 'Ping test' 'Delay to your router, to public servers and to cloud regions where many game servers run. Lower is better. Jitter is how much it jumps around.' ([string][char]0xE839)
     $pb = New-STButton 'Run ping test' 'Primary' { Invoke-STCall 'Test-STPing' @() 'Running the ping test (about 20 seconds)...' { param($r, $err) Show-STPing $r $err } } $null ([string][char]0xE768) '0,12,0,0'
@@ -16265,6 +17287,84 @@ function Add-STProcTiles($pg) {
     $b.HorizontalAlignment = 'Left'
     [void]$c.Child.Children.Add($b)
     $pg.Top.Children.Insert(1, $c)
+    $c = New-STCard 'Fewest processes while you play' 'Closes what you do not need during a match and lets a few Windows services rest. The services and your sync programs come back after it by themselves. Windows 11 alone has about 80 even with everything extra off. The counts under 60 you see online come from stripped Windows versions without updates or security.' ([string][char]0xE7FC)
+    $c.Tag = 'full'
+    $UI.RestText = New-STText '' 13 'Text' -Wrap -Margin '0,10,0,0'
+    $w = New-STWrap -Margin '0,12,0,0'
+    $UI.RestGo = New-STButton 'Show the list' 'Primary' { Update-STProcGoal; Invoke-STCall 'Get-STRest' @() 'Looking for what can rest...' { param($r, $err) if ($err) { Show-STMessage 'Not counted' $err } else { Show-STRest $r.Result } } } $null ([string][char]0xE896) '0,0,10,8'
+    $UI.RestBack = New-STButton 'Put everything back' 'Ghost' { $x = $UI.Rest; Stop-STRestUi; if ($x -and $x.Game -and $UI.RestAuto) { $UI.Rest = @{ Game = $x.Game; Off = $true; Gone = $null } } } $null '' '0,0,10,8'
+    foreach ($b in $UI.RestGo, $UI.RestBack) { [void]$w.Children.Add($b) }
+    $cb = New-STCheckRow 'Do this by itself when a game starts' 'Uses your last choice from the list. Shadow Tweaks has to be open for it, minimized is fine. One minute after the game is closed, everything is put back.' $null $UI.RestAuto
+    $cb.Add_Click({ $UI.RestAuto = [bool]$this.IsChecked; Save-STUiPref @{ RestAuto = $UI.RestAuto }; Show-STRestNow; Update-STRestGames })
+    foreach ($x in $UI.RestText, $w, $cb) { [void]$c.Child.Children.Add($x) }
+    $pg.Top.Children.Insert(2, $c); Show-STRestNow
+}
+# ----- Fewest processes while you play (5.5) -----
+# Ticked by itself, or what the player chose the last time: "+Discord|-OneDrive".
+function Test-STRestPick($X) {
+    $k = @($X.P)[0]; $p = $UI.RestPick.Split('|')
+    return ($p -contains "+$k" -or ($p -notcontains "-$k" -and -not $X.Off))
+}
+function Show-STRest($r) {
+    $all = @(foreach ($i in $r.Items) { $x = $Global:STRest | Where-Object { @($_.P)[0] -eq $i.Key }; @{ N = $i.N; Key = $i.Key; Label = $x.N; Sub = $x.Why; Meta = "$(if ($i.N -eq 1) { 'One process' } else { "$($i.N) processes" }), $($i.MB) MB of memory"; Checked = (Test-STRestPick $x) } })
+    if (-not $all.Count) { Show-STMessage 'Fewest processes while you play' "Nothing of the list runs right now. $($r.All) processes are open: Windows, its security, drivers and programs Shadow Tweaks does not touch."; return }
+    $all = @($all | Sort-Object { -not $_.Checked }, { -$_.N }); $left = $r.All; foreach ($i in $all) { if ($i.Checked) { $left -= $i.N } }
+    $t = "$($r.All) processes run now, and about $left are left with the ticked ones. "
+    $save = 0; if (-not $UI.State['svchostsplit'].On) { $save = Get-STProcSaves 'svchostsplit' }
+    $t += $(if ($save -gt 5) { "Grouping the services, in the list above this one, takes away about $save more after a restart. " } else { 'What is left then is Windows, its security, drivers and programs Shadow Tweaks does not touch. ' })
+    $auto = $UI.RestAuto
+    Show-STModal -Title 'Fewest processes while you play' -Text "${t}Not ticked: you may miss it, so read the line first. A program that asks something stays open, so nothing gets lost." -Items $all -Ok $(if ($auto) { 'Save' } else { 'Close them now' }) -Data @($all | ForEach-Object { $_.Key }) -OnOk {
+        param($d, $keys)
+        $old = @($UI.RestPick.Split('|') | Where-Object { $_ -and $d -notcontains $_.Substring(1) })
+        $UI.RestPick = @($old + @($Global:STRest | Where-Object { $d -contains @($_.P)[0] } | ForEach-Object { $k = @($_.P)[0]; $on = $keys -contains $k; if ($on -eq [bool]$_.Off) { $(if ($on) { "+$k" } else { "-$k" }) } })) -join '|'
+        Save-STUiPref @{ RestPick = $UI.RestPick }
+        if ($UI.RestAuto) { Set-STStatus 'Saved. It starts by itself with your next game.'; return }
+        Start-STRestUi ([string[]]$keys)
+    }
+}
+# Closes the ticked ones. Game: the process of the game that just came to the front, or nothing when the button was pressed.
+function Start-STRestUi([string[]]$Keys, [string]$Game = '') {
+    if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Open Shadow Tweaks as administrator to let services rest.'; return }
+    $on = $UI.Rest -and -not $UI.Rest.Off; if (-not $Keys -and -not $on) { return }
+    # The names of your games tell when the last one is closed.
+    if (-not $on) { $UI.Rest = @{ At = Get-Date; Before = 0; After = 0; Stay = @(); Off = $false }; if (-not $UI.RestAuto) { Update-STRestGames } }
+    $UI.Rest.Game = $Game; $UI.Rest.Gone = $null; if (-not $Keys) { return }
+    Invoke-STCall 'Start-STRest' @($Keys, $Game) 'Closing what you do not need while you play...' {
+        param($r, $err)
+        if ($err) { Show-STMessage 'Not everything was closed' $err; return }
+        if (-not $UI.Rest) { return }
+        if (-not $UI.Rest.Before) { $UI.Rest.Before = $r.Result.Before }; $UI.Rest.After = $r.Result.After; $UI.Rest.Stay = @($r.Result.Stay)
+        Show-STRestNow
+    }
+}
+function Stop-STRestUi {
+    $UI.Rest = $null
+    Invoke-STCall 'Stop-STRest' @() 'Putting everything back...' { param($r, $err) Show-STRestNow; if ($UI.RestText) { $UI.RestText.Text = $(if ($err) { [string]$err } else { 'Everything is back.' }) } }
+}
+function Show-STRestNow {
+    if (-not $UI.RestText) { return }
+    $x = $UI.Rest; $on = $x -and -not $x.Off
+    $UI.RestBack.Visibility = $(if ($on) { 'Visible' } else { 'Collapsed' }); $UI.RestGo.Content = $(if ($UI.RestAuto) { 'Choose what closes' } else { 'Show the list' })
+    if (-not $on) { $UI.RestText.Text = $(if ($UI.RestAuto) { 'Waiting for your next game.' } else { 'More FPS only come from this when one of these programs was busy or your memory was almost full. It always frees memory.' }); return }
+    $t = "Since $($x.At.ToString('t')): $($x.Before) processes before, $($x.After) right after. "
+    if ($x.Stay.Count) { $t += "Still open, because it has a window that did not close: $($x.Stay -join ', '). " }
+    $UI.RestText.Text = $t + 'It is put back one minute after your game is closed, when you press the button, or when you close Shadow Tweaks.'
+}
+# The online games everybody plays, and every game found on this PC.
+function Update-STRestGames { if ($UI.RestAuto -or $UI.Rest) { Invoke-STCall 'Get-STGames' @() 'Reading your games...' { param($r, $err) if ($r) { Set-STGameNames $r.Result } } } }
+function Set-STGameNames($Games) { $UI.BarGames = @($Global:STQosGames + @($Games | Where-Object { $_.Exists } | ForEach-Object { $_.Exe }) | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) } | Select-Object -Unique) }
+# Every 5 seconds. It only looks at names of processes, never into a game.
+function Update-STRestTick {
+    $x = $UI.Rest; if ((-not $x -and -not $UI.RestAuto) -or -not $ST.Hw.IsAdmin) { return }
+    if ($x -and $x.Game) {
+        if (Get-Process -Name $x.Game -ErrorAction SilentlyContinue) { $x.Gone = $null; return }
+        if (-not $x.Gone) { $x.Gone = Get-Date; return }
+        # A minute, so a game that crashed and starts again keeps its quiet PC.
+        if (((Get-Date) - $x.Gone).TotalSeconds -ge 60) { if ($x.Off) { $UI.Rest = $null } else { Stop-STRestUi } }
+        return
+    }
+    $n = ([string](Get-STFront)).Split('|')[0]
+    if ($n -and $UI.BarGames -contains $n) { Start-STRestUi ([string[]]@($Global:STRest | Where-Object { ($UI.RestAuto -or $_.Shop) -and (Test-STRestPick $_) } | ForEach-Object { @($_.P)[0] })) $n }
 }
 function Get-STSinceText([int]$Now, $First) {
     if (-not $First) { return 'running right now' }
@@ -16293,15 +17393,6 @@ function Add-STProcTools($pg) {
     [void]$su.Child.Children.Add($UI.StartupPanel)
     [void]$sec.Wrap.Children.Add($su)
 
-    $bg = New-STCard 'Close background apps' 'Close apps that use memory and CPU in the background before you play. They start again normally next time.' ([string][char]0xE711)
-    $UI.BgPanel = New-STPanel -Margin '0,10,0,0'
-    [void]$bg.Child.Children.Add($UI.BgPanel)
-    $bw = New-STWrap -Margin '0,10,0,0'
-    [void]$bw.Children.Add((New-STButton 'Close selected' 'Primary' { Invoke-STCloseApps } $null '' '0,0,8,0'))
-    [void]$bw.Children.Add((New-STButton 'Refresh' 'Ghost' { Update-STBgApps } $null ([string][char]0xE72C)))
-    [void]$bg.Child.Children.Add($bw)
-    [void]$sec.Wrap.Children.Add($bg)
-
     $ax = New-STCard 'Pre-installed apps' 'Remove Windows apps you never use, for your account. You can reinstall any of them from the Microsoft Store.' ([string][char]0xE74D)
     $UI.AppxPanel = New-STPanel -Margin '0,10,0,0'
     [void]$ax.Child.Children.Add($UI.AppxPanel)
@@ -16321,7 +17412,7 @@ function Add-STProcTools($pg) {
     [void]$mem.Child.Children.Add($mb)
     [void]$sec.Wrap.Children.Add($mem)
     Add-STProcTiles $pg
-    Add-STOnShow $pg { param($p) if (-not $UI.Loaded.Proc) { $UI.Loaded.Proc = $true; Update-STStartup; Update-STBgApps; Update-STAppx; Update-STMem }; Update-STSvcCount; Update-STProcGoal }
+    Add-STOnShow $pg { param($p) if (-not $UI.Loaded.Proc) { $UI.Loaded.Proc = $true; Update-STStartup; Update-STAppx; Update-STMem }; Update-STSvcCount; Update-STProcGoal }
 }
 # Everything that takes processes away, in one list. Ticked: safe on this PC. Not ticked: turns off something some people use.
 $Global:STFewer = @('svchostsplit', 'svctelemetry', 'svcmaps', 'svcretail', 'svcfax', 'svctrkwks', 'svcupdaters', 'svcwmp', 'svcsensors', 'svcpca', 'location', 'svcinventory', 'svcai', 'svcrare', 'svcsync', 'svcvendor', 'svcappupdaters', 'svcdatausage', 'svcvpn', 'prelaunch',
@@ -16355,7 +17446,7 @@ function Update-STProcGoal {
         else {
             $save = Get-STProcSaves 'svchostsplit'
             if ($save -gt 5) { $t += "$($g.Hosts) of them are Windows' own service hosts. Grouped, about $($g.Groups) are left" + $(if ($UI.State['svchostsplit'].On) { '. That is already on here and starts with the next restart. ' } else { ' after a restart. ' }) }
-            if ($g.Own.Count) { $t += "Your programs with the most: $($g.Own -join ', '). Close the ones you do not need while you play." }
+            if ($g.Own.Count) { $t += "Your programs with the most: $($g.Own -join ', '). The next card can close most of them while you play." }
         }
         $UI.ProcGoal.Text = $t
     }
@@ -16364,6 +17455,7 @@ function Update-STProcGoal {
 $Global:STStartupKnown = '^(Steam|Discord|Epic|EADM|EADesktop|EA app|Ubisoft|Battle\.net|GalaxyClient|GogGalaxy|RiotClient|Rockstar|Spotify|com\.squirrel|electron\.app|Teams|MSTeams|Microsoft Teams|Skype|Zoom|Slack|Opera|MicrosoftEdgeAutoLaunch|GoogleChromeAutoLaunch|BraveSoftware|Adobe|Acro|CCXProcess|CCleaner|iTunes|Phone Link|YourPhone|Copilot|WhatsApp|Telegram|Cortana|XboxPcApp|GamingApp|Outlook|Viber|uTorrent|BitTorrent|SunJava|Overwolf|CurseForge|Blitz|Notion|Figma|Docker Desktop|Guilded|Twitch|Signal|Messenger|Amazon Games|Plex|Roblox)'
 $Global:STStartupSync = '^(OneDrive|Dropbox|GoogleDriveFS|iCloud)'
 function Show-STFewer($Startup) {
+    if (-not (Test-STNoTest)) { return }
     $yes = New-Object System.Collections.ArrayList; $no = New-Object System.Collections.ArrayList; $sum = 0
     $meta = { param([int]$n) if ($n -gt 1) { "$n processes right now" } elseif ($n) { 'One process right now' } }
     foreach ($id in $Global:STFewer) {
@@ -16442,20 +17534,6 @@ function New-STCheckRow([string]$Label, [string]$Sub, $Tag, [bool]$Checked) {
     if ($Sub) { [void]$sp.Children.Add((New-STText $Sub 11.5 'Faint' -Wrap)) }
     $cb.Content = $sp
     return $cb
-}
-function Update-STBgApps { Invoke-STCall 'Get-STBgApps' @() 'Looking for background apps...' { param($r, $err) Show-STBgApps $r $err } }
-function Show-STBgApps($r, $err) {
-    $p = $UI.BgPanel
-    $p.Children.Clear()
-    if ($err) { [void]$p.Children.Add((New-STText $err 12.5 'Warn' -Wrap)); return }
-    $items = @($r.Result)
-    if (-not $items.Count) { [void]$p.Children.Add((New-STText 'None of the usual background apps are running.' 12.5 'Muted')); return }
-    foreach ($a in $items) { [void]$p.Children.Add((New-STCheckRow ([string]$a.Name) "$($a.MB) MB of memory" ([string]$a.P) ([bool]$a.Def))) }
-}
-function Invoke-STCloseApps {
-    $names = @($UI.BgPanel.Children | Where-Object { $_ -is [System.Windows.Controls.CheckBox] -and $_.IsChecked } | ForEach-Object { [string]$_.Tag })
-    if (-not $names.Count) { Set-STStatus 'Tick the apps you want to close first.'; return }
-    Invoke-STCall 'Stop-STBgApps' @(, $names) 'Closing apps...' { param($r, $err) if ($err) { Show-STMessage 'Could not close every app' $err } else { Set-STStatus "Closed $($r.Result) app(s)." }; Update-STBgApps; Update-STMem }
 }
 function Update-STAppx { Invoke-STCall 'Get-STAppxInstalled' @() 'Reading pre-installed apps...' { param($r, $err) Show-STAppx $r $err } }
 function Show-STAppx($r, $err) {
@@ -16746,7 +17824,7 @@ function Show-STGfxDialog([bool]$Lag, [bool]$Potato) {
 }
 function Update-STGames { Invoke-STCall 'Get-STGames' @() 'Reading your games...' { param($r, $err) Show-STGames $r $err } }
 function Show-STGames($r, $err) {
-    if ($UI.BoostStrip) { Show-STBoostGames $r $err }
+    if ($UI.BoostStrip) { Show-STBoostGames $r $err } elseif ($r -and -not $err) { Set-STGameNames $r.Result }
     $p = $UI.GamesPanel
     $p.Children.Clear()
     if ($err) { [void]$p.Children.Add((New-STText $err 12.5 'Warn' -Wrap)); return }
@@ -16822,6 +17900,8 @@ $Global:STLinks = @(
     @{ Name = 'MSI Afterburner'; Desc = 'Graphics card monitoring, fan curves and frame caps.'; Url = 'https://www.msi.com/Landing/afterburner/graphics-cards' },
     @{ Name = 'CrystalDiskInfo'; Desc = 'Checks the health of your drives.'; Url = 'https://crystalmark.info/en/software/crystaldiskinfo/' },
     @{ Name = 'Process Explorer'; Desc = 'Microsoft''s detailed Task Manager.'; Url = 'https://learn.microsoft.com/en-us/sysinternals/downloads/process-explorer' },
+    @{ Name = 'Waveform bufferbloat test'; Desc = 'A second opinion on your ping while the line is full, in your browser.'; Url = 'https://www.waveform.com/tools/bufferbloat' },
+    @{ Name = 'PingPlotter'; Desc = 'Watches the whole way to a server for hours. Good proof for your internet provider.'; Url = 'https://www.pingplotter.com/' },
     @{ Name = 'Autoruns'; Desc = 'Microsoft''s full list of everything that starts with Windows.'; Url = 'https://learn.microsoft.com/en-us/sysinternals/downloads/autoruns' },
     @{ Name = 'Visual C++ Redistributable'; Desc = 'Runtime many games need. Fixes missing DLL errors.'; Url = 'https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist' },
     @{ Name = 'DirectX runtime'; Desc = 'Older DirectX files that some games still need.'; Url = 'https://www.microsoft.com/en-us/download/details.aspx?id=35' }
@@ -16836,72 +17916,56 @@ $Global:STShortcuts = @(
     @('Resource Monitor', 'exe', 'resmon.exe'), @('Performance options', 'exe', 'SystemPropertiesPerformance.exe'),
     @('Disk Cleanup', 'exe', 'cleanmgr.exe'), @('System Restore', 'exe', 'rstrui.exe'), @('Event Viewer', 'exe', 'mmc.exe', 'eventvwr.msc')
 )
-# Hidden: only Ctrl+Shift+G opens it, and it asks for the admin code every time the app was opened, because a PC the owner once helped with keeps the admin key.
+# The code generator is an app of its own, Shadow Keys. Only two admin keys can install it, and nothing in this file can make a key.
+function Get-STKeysApp { $d = [string](Get-STReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ShadowKeys' 'InstallLocation').Value; if ($d) { $f = Join-Path $d 'Shadow Keys.exe'; if (Test-Path -LiteralPath $f) { return $f } } }
+# Ctrl+Shift+G, only after an admin key.
 function Open-STGenerator {
-    Show-STPage 'Tools'; $pg = $UI.PageMap['Tools']
-    if (-not $UI.GenAsk) {
-        $ks = New-STSection $pg 'Code generator' '' $pg.Top -Full; $UI.GenWrap = $ks.Wrap
-        $c = New-STCard 'Enter the admin code' 'Only for the owner of Shadow Tweaks. It is forgotten when you close the app.'
-        $row = New-STWrap -Margin '0,12,0,0'
-        $UI.GenAsk = New-Object System.Windows.Controls.PasswordBox
-        $UI.GenAsk.Style = Get-STRes 'PwBox'; $UI.GenAsk.Width = 320; $UI.GenAsk.Height = 34; $UI.GenAsk.Margin = '0,0,10,8'
-        [System.Windows.Automation.AutomationProperties]::SetName($UI.GenAsk, 'Admin code')
-        $UI.GenAsk.Add_KeyDown({ if ($_.Key -eq 'Return') { $_.Handled = $true; try { Unlock-STGenerator } catch { Show-STError $_ } } })
-        [void]$row.Children.Add($UI.GenAsk)
-        $UI.GenGo = New-STButton 'Unlock' 'Primary' { try { Unlock-STGenerator } catch { Show-STError $_ } } $null '' '0,0,0,8'
-        [void]$row.Children.Add($UI.GenGo); [void]$c.Child.Children.Add($row)
-        $UI.GenNote = New-STText '' 13 '#FF8FA3' -Wrap; [void]$c.Child.Children.Add($UI.GenNote)
-        [void]$UI.GenWrap.Children.Add($c)
-    }
-    $UI.Win.UpdateLayout(); $b = $UI.GenAsk; if ($UI.AdminKey) { $b = $UI.MakeCode }; $b.BringIntoView(); [void]$b.Focus()
-}
-function Unlock-STGenerator {
-    $code = $UI.GenAsk.Password; $UI.GenAsk.Clear()
-    if ((Get-STKeyNumber $code) -ne 0) { $UI.GenNote.Text = 'This admin code is not right.'; return }
-    $UI.AdminKey = $code
-    $UI.GenWrap.Children.Clear(); [void]$UI.GenWrap.Children.Add((New-STGeneratorCard)); [void]$UI.MakeCode.Focus()
-}
-function New-STGeneratorCard {
-    $kc = New-STCard '1. Paste the PC codes you were sent' 'One on each line, as many as you like. You can write a name after a code. People see their PC code when they open Shadow Tweaks. Every PC gets its own key, which works only with the mainboard and the Windows drive of that PC.'
-    $UI.MakeCode = New-Object System.Windows.Controls.TextBox
-    $UI.MakeCode.Style = Get-STRes 'Input'; $UI.MakeCode.Tag = 'HW-XXXX-XXXX-XXXX  name'; $UI.MakeCode.Width = 460; $UI.MakeCode.HorizontalAlignment = 'Left'; $UI.MakeCode.MaxLength = 200000; $UI.MakeCode.Margin = '0,12,0,10'
-    $UI.MakeCode.AcceptsReturn = $true; $UI.MakeCode.MinHeight = 84; $UI.MakeCode.MaxHeight = 200; $UI.MakeCode.VerticalScrollBarVisibility = 'Auto'; $UI.MakeCode.VerticalContentAlignment = 'Top'
-    [System.Windows.Automation.AutomationProperties]::SetName($UI.MakeCode, 'PC codes')
-    [void]$kc.Child.Children.Add($UI.MakeCode)
-    $UI.MakeGo = New-STButton 'Make keys and save them as notes' 'Primary' { try { Invoke-STCodeGenerator } catch { $UI.MadeNote.Text = $_.Exception.Message } } $null '' '0,0,0,8'
-    $UI.MakeBoost = New-STButton 'Make Shadow Booster keys' 'Ghost' { try { Invoke-STCodeGenerator 'BOOST|' } catch { $UI.MadeNote.Text = $_.Exception.Message } } $null '' '10,0,0,8'
-    $UI.MakeBoost.ToolTip = 'For the same PC codes. A Shadow Booster key opens only the booster on the Network page, and a normal key does not open the booster.'
-    $gr = New-STWrap; [void]$gr.Children.Add($UI.MakeGo); [void]$gr.Children.Add($UI.MakeBoost)
-    [void]$kc.Child.Children.Add($gr)
-    $UI.MadeNote = New-STText '' 13 'Text' -Wrap -Margin '0,4,0,6'
-    [void]$kc.Child.Children.Add($UI.MadeNote)
-    $UI.MadeKey = New-Object System.Windows.Controls.TextBox
-    $UI.MadeKey.Style = Get-STRes 'Input'; $UI.MadeKey.IsReadOnly = $true; $UI.MadeKey.TextWrapping = 'Wrap'; $UI.MadeKey.Visibility = 'Collapsed'; $UI.MadeKey.MaxHeight = 220; $UI.MadeKey.VerticalScrollBarVisibility = 'Auto'
-    [System.Windows.Automation.AutomationProperties]::SetName($UI.MadeKey, 'The new keys')
-    [void]$kc.Child.Children.Add($UI.MadeKey)
-    return $kc
-}
-function Invoke-STCodeGenerator([string]$For = '') {
-    $app = 'Shadow Tweaks'; if ($For) { $app = 'Shadow Booster' }
-    $UI.MadeKey.Visibility = 'Collapsed'
-    $c = Get-STCodeList $UI.MakeCode.Text; $no = @()
-    if ($c.Old) { $no += "$($c.Old) code(s) start with PC and come from version 3.9 or older. Those people need version 4.0 first, which shows a new code that starts with HW." }
-    if ($c.Bad.Count) { $no += "No PC code in: $(@($c.Bad | Select-Object -First 3) -join ', '). A PC code looks like HW-ABCD-EFGH-2345." }
-    if (-not $c.List.Count) { if (-not $no.Count) { $no = @('Paste a PC code first. It looks like HW-ABCD-EFGH-2345.') }; $UI.MadeNote.Text = $no -join ' '; return }
-    $k = @(New-STPcKey @($c.List | ForEach-Object { $_.Code }) $UI.AdminKey $For)
-    for ($i = 0; $i -lt $k.Count; $i++) { $c.List[$i].Key = $k[$i] }
-    $UI.MadeKey.Text = $(if ($k.Count -eq 1) { $k[0] } else { @($c.List | ForEach-Object { "$("$($_.Code)  $($_.Name)".Trim())`r`n$($_.Key)" }) -join "`r`n`r`n" })
-    $UI.MadeKey.Visibility = 'Visible'
-    $say = "2. $($k.Count) $app keys made."; if ($k.Count -eq 1) { $say = "2. $app key made." }
-    try { [System.Windows.Clipboard]::SetText($UI.MadeKey.Text); $say += ' Copied, so you can paste it into your chat.' } catch { $say += ' Could not copy by itself: select it below.' }
-    try { $say += " Saved as notes: $(Save-STKeyNotes $c.List $app)" } catch { $say += " Could not save the notes: $($_.Exception.Message)" }
-    $UI.MadeNote.Text = (@($say) + $no) -join "`n"
+    if ($UI.KeyNo -ne 0) { return }
+    $f = Get-STKeysApp
+    if ($f) { Start-STAsUser $f; Set-STStatus 'Shadow Keys opens.' } else { Show-STMessage 'Shadow Keys is not on this PC' 'Keys are made in an app of its own now: Shadow Keys. Install it with your admin key. After that Ctrl+Shift+G opens it from here.' }
 }
 
 # ---------------------------------------------------------------------------
 #  Update log: every update with its day, the newest first
 # ---------------------------------------------------------------------------
 $Global:STNews = @(
+    @('5.8', 'Dec 30, 2026', @(
+        'Lowest Fortnite ping, new at the top of the Network page: a guide in three levels, from easy to advanced. Every step says what it does, if you need administrator rights, what the downside is, how you test it and how you undo it.'
+        'Which Fortnite region is the fastest for you? Pings every place Fortnite plays in and tells you what to pick in the game. The live ping on the Network page now measures to your place.'
+        'Before and after: records your ping, spikes, lost packets, speed and bufferbloat before a change and after it, and shows what really got better.'
+        'Test on my line: a network switch is turned off, on, off and on again while Shadow Tweaks measures your ping. What helps stays on, what hurts goes off. You find it in the details of the network switches that count at once.'
+        'Who uses my internet right now? Shows which program on this PC loads or sends, and how much.'
+        'Way to Fortnite: every station between you and the server with its ping and its lost packets, what it means, and a copy for your provider.'
+        'The details of every tweak now say why it can help in Fortnite, how to test it and how to undo it.'
+        'The spike test also finds damaged packets, packets that were sent again, and connections that went away for a moment. The Wi-Fi scan names a quieter channel when there is one and a nearer access point, and it has a signal meter.'
+        'New repair switch for old adapter tweaks that slow the network cable down.'
+        'Before a DNS server is changed, Shadow Tweaks checks that the new one answers from your network.')),
+    @('5.7', 'Dec 30, 2026', @(
+        'Shadow Booster starts much faster. On a network it knows, it takes the route that was the fastest there last time, measures it again and is ready. It measures every route again on another network, after three days, or when that route is not as good any more.'
+        'Before and after: the booster says how many milliseconds a route saves you, or that your normal route is already the fastest one.'
+        'Your last matches, a new card below the booster: ping, jitter, lost answers and spikes of every match you played with the boost on, and the average of every route. So you see if the boost really helps you.'
+        'The bufferbloat test on the Network page tells you the numbers for your router: what to set for download and upload in SQM or QoS, so your ping stays low while somebody downloads.')),
+    @('5.6', 'Dec 30, 2026', @(
+        'Everything was tested again: every button on every page, and undo with random settings on 8 kinds of PC. 49 faults were found and fixed. The ones you may have noticed:'
+        'The Windows shortcuts on the Tools page work. Their buttons did nothing.'
+        'Undo puts back exactly what was there: Wi-Fi settings of your own, power settings that two tweaks share, devices that were unplugged, DNS and game settings.'
+        'Turning a power plan off no longer takes other power tweaks with it. Turning "Lower screen resolution" off keeps your high refresh rate.'
+        'The list of your changes survives a power cut or a full drive. A damaged file could lose the backups before.'
+        'Closing the app waits for a running driver installation. When Windows shuts down, your normal route and the paused services come back first.'
+        'Shadow Booster says so when your normal route is not fully back, and tries it again. When your last match is over, it keeps your route.'
+        'Radeon RX Vega, Radeon VII and HD 7000 cards count as real graphics cards now, not as built-in ones, so they get the right tweaks.'
+        'Less work in the background: graphs, the busy ring and the polling rate test stop when a game is in front.'
+        'Stronger keys: 2048 bits instead of 1024. A key still works on one PC only, so a copy is worth nothing to a friend. The key you have stays good.'
+        'On Turkish Windows no key was accepted and many tweaks did not recognize the hardware. That is fixed. A damaged program file is put right by itself.')),
+    @('5.5', 'Dec 30, 2026', @(
+        'New on the Processes page: "Fewest processes while you play". Pick from a list what closes during a match, by hand or by itself when a game starts. The Windows services and your sync programs come back one minute after the game is closed.'
+        'Honest about the number: Windows 11 alone has about 80 processes even with everything extra off. The counts under 60 you see online come from stripped Windows versions without updates or security. The list says how many are left on your PC.'
+        'New on the CPU and power page: the temperature of your processor, now and the highest during your games. It needs the free driver PawnIO, which Shadow Tweaks gets and checks for you. Home and the Live monitor show it too.'
+        'New: Ryzen overclock in three steps (Curve Optimizer) for desktop PCs with a Ryzen 5000, 7000 or 9000. The processor needs less voltage, stays cooler and can hold its clock longer. After a crash it turns itself off.'
+        'New: "Processor test" finds a core that makes mistakes after an overclock, and "Measure speed" shows whether it helped.'
+        'Fixed: with "Group services into fewer processes" on, the Windows service for Xbox controllers could hang, so the Xbox button or a controller stopped working. Shadow Tweaks puts that right by itself. Restart your PC once after this update.'
+        'Fixed: when Shadow Tweaks had to start Explorer again, games opened from the desktop could run at a lower priority until you signed in again.'
+        'Out of the profiles, because they can add delay or spikes: "No network throttling during games and media", and "Lowest Wi-Fi roaming aggressiveness" where your Wi-Fi has more than one access point.')),
     @('5.4', 'Dec 30, 2026', @(
         'New on the Games page: "Fortnite aim". The DPI finder measures what your mouse really reports: slide it along a bank card, a dollar bill or a ruler. The sensitivity card shows your eDPI and how far you move the mouse for a full turn, and brings your sensitivity over from VALORANT, CS2, Apex or Overwatch 2.'
         'New on the Keyboard and mouse page: "Keyboard polling rate". A test times your keyboard (125 to 1000 Hz and more), and you pick the rate you want, from 125 to 8000 Hz. One button fetches the free polling rate driver hidusbf, checks it, switches it to the version that works with Memory integrity on and opens it.'
@@ -17105,6 +18169,8 @@ $Global:STSince = @{
     '4.7' = 'svcnahimic svchphelpers svcapple svcnvapp'
     '5.1' = 'bitslimit'
     '5.2' = 'wifi6band'
+    '5.5' = 'cpuco1 cpuco2 cpuco3'
+    '5.8' = 'nicrepair'
 }
 function Get-STSince([string]$Id) { foreach ($v in $Global:STSince.Keys) { if ($Global:STSince[$v].Split(' ') -contains $Id) { return $v } } }
 # "Came with update 2.4. Improved in update 4.7."
@@ -17152,7 +18218,7 @@ function Build-STTools {
         $b = New-STButton $s[0] 'Ghost' {
             $d = $this.Tag
             if ($d[1] -eq 'url') { Open-STUrl $d[2] } elseif ($d.Count -gt 3) { Start-STTool $d[2] $d[3] } else { Start-STTool $d[2] }
-        } (, $s) '' '0,0,8,8'
+        } $s '' '0,0,8,8'
         [void]$wr.Children.Add($b)
     }
     [void]$sc.Child.Children.Add($wr)
@@ -17164,7 +18230,8 @@ function Build-STTools {
     [void]$aw.Children.Add((New-STButton 'Update log' 'Ghost' { Show-STUpdateLog } $null ([string][char]0xE81C) '0,0,8,0'))
     [void]$aw.Children.Add((New-STButton 'Open data folder' 'Ghost' { Open-STUrl $ST.Data } $null ([string][char]0xE838) '0,0,8,0'))
     [void]$aw.Children.Add((New-STButton 'Open log' 'Ghost' { $f = Join-Path $ST.Data 'shadow.log'; if (Test-Path -LiteralPath $f) { Start-STTool 'notepad.exe' ('"' + $f + '"') } else { Set-STStatus 'The log is empty so far.' } } $null ([string][char]0xE8A5) '0,0,8,0'))
-    [void]$aw.Children.Add((New-STButton 'Check everything again' 'Ghost' { Start-STRescan -Full } $null ([string][char]0xE72C)))
+    [void]$aw.Children.Add((New-STButton 'Check everything again' 'Ghost' { Start-STRescan -Full } $null ([string][char]0xE72C) '0,0,8,0'))
+    if ($UI.KeyNo -eq 0 -and (Get-STKeysApp)) { [void]$aw.Children.Add((New-STButton 'Make keys' 'Ghost' { try { Open-STGenerator } catch { Show-STError $_ } } $null ([string][char]0xE8D7))) }
     [void]$ab.Child.Children.Add($aw)
     [void]$sec4.Wrap.Children.Add($ab)
     return $pg
@@ -17194,11 +18261,17 @@ $mem = New-Ctr 'Memory' 'Available MBytes' ''
 $disk = New-Ctr 'PhysicalDisk' '% Idle Time' '_Total'
 $cats = @{}
 foreach ($n in 'GPU Engine', 'GPU Adapter Memory', 'Network Interface') { try { $c = New-Object System.Diagnostics.PerformanceCounterCategory $n; [void]$c.ReadCategory(); $cats[$n] = $c } catch { } }
-$prev = @{}
+$prev = @{}; $heatAt = [DateTime]::MinValue
 while (-not $S.Stop) {
+    $want = [string]$S.Want; $now = [DateTime]::Now; $gap = [Math]::Min(6, ($now - $heatAt).TotalSeconds)
+    # The processor's temperature: every second on the pages that show it, every five seconds elsewhere and behind a game, for the highest one. One look takes a few microseconds.
+    if (($S.On -and $want -in 'Home', 'CPU', 'Live') -or $gap -ge 5) {
+        $heatAt = $now; $S.Temp = [ShadowCpu.Chip]::Temp(); if ($S.Temp -gt $S.TempMax) { $S.TempMax = $S.Temp }
+        # Hot: the seconds at its limit. A short peak means nothing.
+        $l = [ShadowCpu.Chip]::Limit; if ($l -gt 0 -and $S.Temp -ge $l - 1) { $S.Hot += $gap }
+    }
     if (-not $S.On) { Start-Sleep -Milliseconds 300; continue }
-    $want = [string]$S.Want
-    $r = @{ Time = [DateTime]::Now; For = $want }
+    $r = @{ Time = $now; For = $want; Temp = $S.Temp }
     if ($want -in 'GPU', 'Live') { try { $r.Sense = [ShadowFx.GpuSense]::Read([string]$S.Gpu) } catch { } }
     if ($cpu) { $r.Cpu = [double]$cpu.NextValue() }
     if ($cpuTime) { $r.CpuTime = [double]$cpuTime.NextValue() }
@@ -17243,7 +18316,7 @@ while (-not $S.Stop) {
             foreach ($pair in @(@('bytes received/sec', 'd'), @('bytes sent/sec', 'u'))) {
                 foreach ($i in @($all[$pair[0]].Values)) {
                     $n = [string]$i.InstanceName
-                    if ($n -match 'isatap|teredo|loopback|pseudo|6to4|kernel debug|hyper-v|vethernet|virtual|wan miniport') { continue }
+                    if ($n -match 'isatap|teredo|loopback|pseudo|6to4|kernel debug|hyper-v|vethernet|virtual|wan miniport|tunnel|wireguard|wintun|tap-') { continue }
                     $key = $pair[1] + '|' + $n
                     $next[$key] = $i.Sample
                     if (-not $prev.ContainsKey($key)) { continue }
@@ -17266,7 +18339,7 @@ function Start-STUsage([string]$Page = 'Home') {
     if ($Global:STLivePages -notcontains $Page) { $Page = 'Mini' }
     $active = [bool]$UI.Win.IsActive -or [bool]$UI.Snapshot
     if ($UI.Usage) { $UI.Usage.Data = $null; $UI.Usage.Want = $Page; $UI.Usage.On = $active; return }
-    $UI.Usage = [hashtable]::Synchronized(@{ On = $active; Stop = $false; Data = $null; Want = $Page; Gpu = [string]$ST.Hw.Gpu })
+    $UI.Usage = [hashtable]::Synchronized(@{ On = $active; Stop = $false; Data = $null; Want = $Page; Gpu = [string]$ST.Hw.Gpu; Temp = [double]::NaN; TempMax = 0.0; Hot = 0.0 })
     $rs = [runspacefactory]::CreateRunspace()
     $rs.Open()
     $ps = [powershell]::Create()
@@ -17282,6 +18355,8 @@ function Start-STUsage([string]$Page = 'Home') {
 function Set-STUsageOn([bool]$On) { if ($UI.Usage) { $UI.Usage.On = $On } }
 function Stop-STUsage { if ($UI.Usage) { $UI.Usage.Stop = $true }; if ($UI.UsageTimer) { $UI.UsageTimer.Stop() } }
 
+# "4.35 GHz right now" becomes "4.35 GHz, 62 °C" when there is a reading.
+function Add-STHeat([string]$Text, $d) { if ($d.Temp -gt 0) { return ('{0}, {1:N0} {2}C' -f ($Text -replace ' right now$'), $d.Temp, [char]176) }; return $Text }
 function Set-STGauge($g, [string]$Val, [string]$Sub, [double]$Pct, [string]$Unit = '') {
     if (-not $g) { return }
     $g.Set($Val, $Unit, $Sub)
@@ -17304,6 +18379,7 @@ function Update-STUsage {
         $sub = "$($ST.Hw.Threads) threads"
         $base = 0; if ($UI.Specs) { $base = [double]$UI.Specs.Cpu.BaseMHz }
         if ($base -gt 0 -and $d.Perf -gt 0) { $sub = '{0:N2} GHz right now' -f ($d.Perf / 100 * $base / 1000) }
+        $sub = Add-STHeat $sub $d
         $val = [double]$d.Cpu
         $idle = $UI.State['idledisable']
         if ($idle -and $idle.On -and $null -ne $d.CpuTime) {
@@ -17410,6 +18486,7 @@ function Update-STLiveBoard($d) {
         $val = [double]$d.Cpu; $sub = "$($hw.Threads) threads"
         $base = 0; if ($UI.Specs) { $base = [double]$UI.Specs.Cpu.BaseMHz }
         if ($base -gt 0 -and $d.Perf -gt 0) { $sub = '{0:N2} GHz right now' -f ($d.Perf / 100 * $base / 1000) }
+        $sub = Add-STHeat $sub $d
         $idle = $UI.State['idledisable']
         # Idle states off: show busy time, because utility reads 100% on an idle PC.
         if ($idle -and $idle.On -and $null -ne $d.CpuTime) { $val = [double]$d.CpuTime; $sub = 'busy time (idle is off)' }
@@ -17510,22 +18587,22 @@ function Add-STCpuHero($pg) {
     [void](Add-STHeroTool $h 'Exploded' 0xE81E $true { $UI.CpuScene.Exploded = [bool]$this.IsChecked; $UI.CpuScene.Refresh() } 'Lift the lid off')
     [void](Add-STHeroTool $h 'Orbit' 0xE72C $true { $UI.CpuScene.Orbit = [bool]$this.IsChecked; $UI.CpuScene.Refresh() } 'Turn slowly. You can also drag it yourself.')
     [void](Add-STHeroTool $h 'Reset view' 0xE777 $false { $this.IsChecked = $false; $UI.CpuScene.Reset() })
-    $UI.CpuTiles = Add-STHeroTiles $pg @(@('Load', 'Load', 0xE950, '#F036D8', 100), @('Clock', 'Speed', 0xEC4A, '#A855FF', 0), @('Proc', 'Processes', 0xE8FD, '#F36BE6', 0), @('Thr', 'Threads', 0xE9D9, '#8B5CFF', 0), @('Ram', 'Memory in use', 0xE964, '#3DDC97', 100))
+    $UI.CpuTiles = Add-STHeroTiles $pg @(@('Load', 'Load', 0xE950, '#F036D8', 100), @('Clock', 'Speed', 0xEC4A, '#A855FF', 0), @('Temp', 'Temperature', 0xE9CA, '#F5C451', 100), @('Proc', 'Processes', 0xE8FD, '#F36BE6', 0), @('Ram', 'Memory in use', 0xE964, '#3DDC97', 100))
 }
 function Update-STCpuTiles($d) {
     $t = $UI.CpuTiles
     if (-not $t) { return }
-    $val = [double]$d.Cpu; $sub = 'of the whole processor'
+    # Windows' own counters can be damaged. The load of the cores is read another way.
+    $val = 100 * [ShadowFx.Live]::Total; if ($null -ne $d.Cpu) { $val = [double]$d.Cpu }; $sub = 'of the whole processor'
     $idle = $UI.State['idledisable']
     if ($idle -and $idle.On -and $null -ne $d.CpuTime) { $val = [double]$d.CpuTime; $sub = 'busy time (idle is off)' }
     Set-STGauge $t.Load ('{0:N0}' -f [Math]::Min(100, $val)) $sub $val '%'
     $base = 0; if ($UI.Specs) { $base = [double]$UI.Specs.Cpu.BaseMHz }
     if ($base -gt 0 -and $d.Perf -gt 0) { $ghz = $d.Perf / 100 * $base / 1000; Set-STGauge $t.Clock ('{0:N2}' -f $ghz) ('base speed {0:N2} GHz' -f ($base / 1000)) $ghz 'GHz' }
     $p = [ShadowFx.Live]::Procs
-    if ($p -gt 0) {
-        Set-STGauge $t.Proc ([string]$p) 'running right now' $p
-        Set-STGauge $t.Thr ([string][ShadowFx.Live]::ThreadCount) 'in all programs' ([ShadowFx.Live]::ThreadCount)
-    }
+    if ($p -gt 0) { Set-STGauge $t.Proc ([string]$p) "with $([ShadowFx.Live]::ThreadCount) threads" $p }
+    if ($d.Temp -gt 0) { Set-STGauge $t.Temp ('{0:N0}' -f $d.Temp) ('highest so far {0:N0}' -f $UI.Usage.TempMax) $d.Temp "$([char]176)C" } else { $t.Temp.Set([string][char]0x2013, '', $(if ([ShadowCpu.Chip]::CanRead) { 'needs the driver below' } else { 'not readable on this processor' })) }
+    if ($UI.HeatText -and $d.Temp -gt 0) { $UI.HeatText.Text = Get-STHeatText }
     if ($null -ne $d.AvailMB -and $ST.Hw.RamKB -gt 0) {
         $total = $ST.Hw.RamKB / 1024; $used = [Math]::Max(0, $total - $d.AvailMB)
         Set-STGauge $t.Ram ('{0:N1}' -f ($used / 1024)) "of $($ST.Hw.RamGB) GB" (100 * $used / $total) 'GB'
@@ -17569,7 +18646,9 @@ function Add-STInputHero($pg) {
     [void](Add-STHeroTool $h 'Reset view' 0xE777 $false { $this.IsChecked = $false; $UI.KbmScene.Reset() })
 }
 function Add-STPadHero($pg) {
-    $sc = New-Object ShadowFx.PadScene
+    $UI.PadScene = $sc = New-Object ShadowFx.PadScene
+    # With still pictures on, the controller is looked for each time the page opens.
+    Add-STOnShow $pg { param($p) $UI.PadScene.Refresh() }
     $demo = 'Demo. Plug in or pair a controller to see your own input here.'
     $UI.PadHero = Add-STHero $pg $sc 500 0xE7FC 'No controller found' $demo
     $UI.PadHero.Mark('DEMO', $false)
@@ -17612,7 +18691,7 @@ function Add-STNetHero($pg) {
     $sc.Here = 'You (approx.)'
     $title = 'Your connection'; $sub = 'No connected network adapter found.'
     try {
-        $n = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -notin 'Loopback', 'Tunnel' -and $_.GetIPProperties().GatewayAddresses.Count } | Sort-Object Speed -Descending | Select-Object -First 1
+        $n = Get-STLineNic
         if ($n) {
             $kind = 'Ethernet'; if ([string]$n.NetworkInterfaceType -like 'Wireless*') { $kind = 'Wi-Fi' }
             $sp = ''; if ($n.Speed -ge 1e9) { $sp = ', {0:0.#} Gb/s link' -f ($n.Speed / 1e9) } elseif ($n.Speed -gt 0) { $sp = ', {0:0} Mb/s link' -f ($n.Speed / 1e6) }
@@ -17620,7 +18699,7 @@ function Add-STNetHero($pg) {
         }
     } catch { }
     $h = Add-STHero $pg $sc 430 0xE701 $title $sub
-    $UI.NetScene = $sc; $UI.NetHero = $h
+    $UI.NetScene = $sc; $UI.NetHero = $h; $sc.Ping.Target = Get-STSubHost $UI.Place
     $b = New-STButton 'Test servers' 'Primary' { try { Start-STServerTest } catch { Show-STError $_ } } $null ([string][char]0xE945)
     $b.Padding = '14,6'
     $b.ToolTip = 'Measures how long it takes to connect to 20 public cloud regions, where many games host their servers. Takes a few seconds.'
@@ -17646,7 +18725,7 @@ function Update-STNetTiles($d) {
     $pl = $sc.Ping; $none = [string][char]0x2013
     if ($pl.Count -gt 0) {
         $now = $pl.Now; $hist = $pl.History()
-        if ($now -ge 0) { $t.Ping.Set(('{0:N1}' -f $now), 'ms', ('average {0:N1} ms to 1.1.1.1' -f $pl.Average)) } else { $t.Ping.Set($none, '', 'no answer from 1.1.1.1') }
+        if ($now -ge 0) { $t.Ping.Set(('{0:N1}' -f $now), 'ms', ('average {0:N1} ms to {1}' -f $pl.Average, (Get-STSubName $UI.Place))) } else { $t.Ping.Set($none, '', "no answer from $(Get-STSubName $UI.Place)") }
         $t.Ping.Fill([double[]]@($hist | ForEach-Object { [Math]::Max(0, $_) }))
         if ($pl.Jitter -ge 0) { $t.Jitter.Set(('{0:N1}' -f $pl.Jitter), 'ms', 'change between replies'); $t.Jitter.Add($pl.Jitter) }
         $t.Loss.Set(('{0:N0}' -f [Math]::Max(0, $pl.Loss)), '%', "$($pl.Count) checks in the last minute"); $t.Loss.Add([Math]::Max(0, $pl.Loss))
@@ -17659,12 +18738,363 @@ function Update-STNetTiles($d) {
     }
 }
 
+# ---------------------------------------------------------------------------
+#  Lowest Fortnite ping (5.8): step by step from easy to advanced, and every step is measured
+# ---------------------------------------------------------------------------
+# The guide. Say: what to do and why it can help. Go: where the button leads.
+$RouterPw = 'Not needed on this PC, but you need the password of your router.'; $NoUndo = 'Nothing to undo, it only measures.'
+$Global:STSteps = [ordered]@{
+    'Beginner' = @(
+        @{ T = 'Use a network cable'; Go = 'record'; B = 'Compare before and after'; Adm = 'Not needed.'; Bad = 'A cable through the room.'; Undo = 'Pull the cable out. Windows goes back to Wi-Fi by itself.'
+           Say = 'Plug a cable (Cat 5e or better) from this PC into your router. On Wi-Fi every packet shares the air with phones and neighbors, so it waits, or it gets lost and is sent again. A cable takes less than 1 ms to the router and has none of that.'; Try = '"Before and after" on this page: record on Wi-Fi, plug in the cable, record again.' },
+        @{ T = 'Play in the nearest region'; Go = 'region'; B = 'Find my best region'; Adm = 'Not needed.'; Bad = 'Epic Games says that a place you pick yourself can mean a longer wait and a less even match.'; Undo = 'In Fortnite, set Matchmaking Region back to Auto.'
+           Say = 'Distance is the biggest part of your ping: there and back, a cable needs about 1 ms for every 100 km. The test pings every place Fortnite plays in and tells you what to pick in the game.'; Try = 'Play a match in each of the two fastest places and compare the ping the game shows.' },
+        @{ T = 'Stop what fills your line'; Go = 'who'; B = 'Who uses my internet?'; Adm = 'Needed for the list of programs.'; Bad = 'Downloads and backups wait until you are done.'; Undo = 'Start the programs again.'
+           Say = 'A download, an upload or a stream fills the line, and your game packets wait behind it. Look which program does that and pause it while you play. Steam and the Epic Games Launcher can also leave updates for the night: look in their settings under Downloads. Other devices at home count too.'; Try = '"Bufferbloat and speed test" shows what a full line does to your ping.' },
+        @{ T = 'Turn on the recommended switches'; Go = 'apply'; B = 'Show the switches'; Adm = 'Needed.'; Bad = 'The connection drops for a few seconds while the network adapter restarts. The details of each switch say more.'; Undo = 'Click a switch again and its old value comes back.'
+           Say = 'They keep the network adapter awake, stop Windows from searching for other Wi-Fi networks while you play and let game packets go first. That is against spikes, not against distance.'; Try = 'Record before, turn them on, restart the PC, record now. Or test them one at a time: see Advanced.' },
+        @{ T = 'Show ping and lost packets in the game'; Go = ''; B = ''; Adm = 'Not needed.'; Bad = 'A few small numbers in the corner of your screen.'; Undo = 'Set it back to Off.'
+           Say = 'In Fortnite: Settings, Game UI, HUD, Net Debug Stats: On. In a match you then see your real ping and your lost packets. Lost packets should stay at 0%.'; Try = 'This is the test: what it shows in a match is what counts.' })
+    'Middle' = @(
+        @{ T = 'Find your ping spikes'; Go = 'spike'; B = 'Open the spike test'; Adm = 'Not needed.'; Bad = 'None.'; Undo = $NoUndo
+           Say = 'Pings your router and the internet in the same moment for 90 seconds. That shows if the spikes start at home or behind your router, and why: a weak signal, scans, a bad cable or your own downloads.'; Try = 'Run it again after every change, at the same time of day.' },
+        @{ T = 'Check for bufferbloat'; Go = 'speed'; B = 'Open the bufferbloat test'; Adm = 'Not needed.'; Bad = 'Uses up to 350 MB of data.'; Undo = $NoUndo
+           Say = 'Fills your line on purpose and looks how far the ping climbs. That is the lag you get when somebody at home streams or downloads. A rise under 30 ms is good.'; Try = 'Run it three times. The numbers should be close to each other.' },
+        @{ T = 'Let the router put game packets first'; Go = 'router'; B = 'Router settings'; Adm = $RouterPw; Bad = 'It takes about 10% of your speed, and a weak router can get slower than that.'; Undo = 'Turn it off again in the router.'
+           Say = 'Only when the test above shows a rise of 30 ms or more: turn on SQM (Smart Queue) in your router with the numbers from the test. Take CAKE, or FQ-CoDel when your speed falls far below the limit you typed in. A router without SQM often has QoS or a list of devices: put this PC first there.'; Try = 'Run the bufferbloat test again. Still 30 ms or more? Take 5% less.' },
+        @{ T = 'Give your Wi-Fi a quiet channel'; Go = 'scan'; B = 'Look at my Wi-Fi'; Adm = $RouterPw; Bad = 'All devices at home lose Wi-Fi for a moment.'; Undo = 'Set the channel back to Auto in the router.'
+           Say = 'Only when you play on Wi-Fi. The scan names a quieter channel when there is one. Set it in the router, use 5 GHz or 6 GHz, and put the router high up and in the open, best in the same room. An extender without its own cable sends everything twice through the air, so leave it out when you can.'; Try = '"Find my ping spikes" before and after.' },
+        @{ T = 'Get the newest drivers'; Go = 'driver'; B = 'Show my network driver'; Adm = 'Needed.'; Bad = 'A new network driver starts with its own settings, so turn the adapter switches on again. Now and then a new driver is worse.'; Undo = 'Device Manager, your adapter, Driver, Roll Back Driver.'
+           Say = 'The network driver first, because old ones cause drops and spikes. Then the chipset and graphics drivers, and keep Fortnite itself up to date.'; Try = 'Record before, install, record now.' },
+        @{ T = 'Close overlays and background programs'; Go = 'page:Processes'; B = 'Open Processes'; Adm = 'Needed to close all of them.'; Bad = 'Messages of friends no longer show up inside the game.'; Undo = 'Turn the overlay on again and start the programs.'
+           Say = 'Every overlay draws into your game, and every program behind it can load something. Turn off the overlays you do not need (Discord: Settings, Game Overlay), and let Shadow Tweaks close the rest while you play.'; Try = 'Show FPS in Fortnite: watch the lowest numbers in busy fights.' },
+        @{ T = 'A faster DNS server, only for menus'; Go = 'dns'; B = 'Compare DNS servers'; Adm = 'Needed to change it.'; Bad = 'Some providers show a few of their own pages only through their own DNS.'; Undo = 'Pick Automatic.'
+           Say = 'DNS looks up names like www.epicgames.com. A quick server opens launchers and pages sooner. It does not lower your ping in a match, whatever you read elsewhere.'; Try = '"Test DNS speed" compares Cloudflare, Google, Quad9, OpenDNS and the one you have.' })
+    'Advanced' = @(
+        @{ T = 'Test one switch at a time'; Go = 'switch'; B = 'Go to a switch'; Adm = 'Needed.'; Bad = 'Takes 3 to 6 minutes for each switch, and the connection drops for a few seconds at every change. Not while you play.'; Undo = 'Click the switch again.'
+           Say = 'Open the details of a network switch. Those that count at once have a button "Test on my line": Shadow Tweaks turns the switch off, on, off and on again and measures the ping to Fortnite each time. What helps stays on, what hurts goes off. For all others take "Before and after".'; Try = 'This is the test.' },
+        @{ T = 'Look at the whole way to Fortnite'; Go = 'way'; B = 'Show my way'; Adm = 'Not needed.'; Bad = 'None.'; Undo = $NoUndo
+           Say = 'Shows every station between you and the server with its ping and its lost packets, like Tracert, PathPing and WinMTR together. So you see if the problem is at home, at your provider or behind it.'; Try = 'Look again in the evening, when lines are busy.' },
+        @{ T = 'Go around a bad route'; Go = 'booster'; B = 'Open Shadow Booster'; Adm = 'Needed.'; Bad = 'Needs a Shadow Booster key. On the route through Cloudflare all traffic of this PC takes that way while the boost is on.'; Undo = 'Stop the boost, and your normal route is back.'
+           Say = 'When the way makes a detour, another route can be shorter. Shadow Booster measures them all and only takes one that is really faster.'; Try = 'Its card shows the ping before and after.' },
+        @{ T = 'One router, not two'; Go = 'way'; B = 'Show my way'; Adm = $RouterPw; Bad = 'A wrong setting can cut your whole home off. Write down what was there.'; Undo = 'Set the box back to router mode.'
+           Say = 'Does your way show two routers at home? Set the box of your provider to bridge mode, or your own router to access point mode. That hardly changes the ping. It helps against a strict NAT type and failing voice chat, and SQM only works on the box at the line.'; Try = 'Look at the way again: one home address at the top.' },
+        @{ T = 'Give your provider proof'; Go = 'way'; B = 'Show my way'; Adm = 'Not needed.'; Bad = 'It can take days until something changes.'; Undo = 'Nothing to undo.'
+           Say = 'When lost packets or a detour start behind your home, no setting on this PC helps. Look at the way while it is bad, press "Copy for my provider" and send it to them.'; Try = 'Look at the way again afterwards.' },
+        @{ T = 'Look for leftovers in the network adapter'; Go = 'page:Tools'; B = 'Open Tools'; Adm = 'Needed.'; Bad = 'What you uninstall is gone. Leave the parts of Windows and of your antivirus alone.'; Undo = 'Install the program again.'
+           Say = 'Old VPNs, virtual machines (VirtualBox, VMware), Npcap and network boosters such as cFosSpeed, GameFirst or LAN Manager put a part of their own into your adapter, and every packet goes through it. Uninstall what you no longer use in Windows: Settings, Apps. "Network connections" on the Tools page shows what is left, in the properties of your adapter.'; Try = 'Record before, uninstall it, restart the PC, record now.' },
+        @{ T = 'Check it yourself in the command prompt'; Go = 'cmd'; B = 'Show the commands'; Adm = 'Not needed.'; Bad = 'None.'; Undo = $NoUndo
+           Say = 'Ping, tracert, pathping, ipconfig and netstat with one click each, and what their numbers mean.'; Try = 'They should say the same as the tests above.' })
+}
+# What a kind of tweak can do for you in Fortnite, and how you find out if it did.
+$Global:STAreaFn = @{
+    delay = 'What you press shows on the screen a little sooner. That counts in build fights and close fights.|On NVIDIA, the statistics of the NVIDIA app show the PC latency while you play: compare 5 minutes with it and 5 without it on the same Creative map. On other cards only your own feeling can tell, so change one thing at a time.'
+    aim = 'The same movement of your hand always turns the view equally far, so your aim can get used to it.|Move the mouse across the pad once slowly and once fast, over the same distance. The view has to end at the same spot.'
+    keys = 'Quick presses for building and editing arrive the way you make them.|Press your build and edit keys in quick turns on a Creative map and watch that none is missing.'
+    fps = 'More pictures per second show an enemy a little sooner and make tracking easier.|Turn on Show FPS in Fortnite and compare the same 5 minutes on a Creative map, with it and without it.'
+    smooth = 'When pictures come unevenly, Fortnite feels like lag even with a good ping.|Turn on Show FPS in Fortnite and watch the lowest numbers in busy fights, with it and without it.'
+    ping = 'The server hears sooner, or more evenly, what you do: builds, edits, pickups and shots.|"Before and after" at the top of the Network page, and Net Debug Stats in Fortnite.'
+    wifi = 'Many ping spikes start in the Wi-Fi at home. A steady connection keeps your builds and shots in time.|"Find my ping spikes" on the Network page, once with it and once without it.'
+    band = 'On a full line your game packets wait behind downloads, and the ping jumps.|"Bufferbloat and speed test" and "Who uses my internet right now?" on the Network page.'
+    cpu = 'Fortnite needs a quick processor, most of all in Performance mode and in late circles.|"Measure speed" on the CPU page, and Show FPS at the same spot on a Creative map.'
+    share = 'When another program wants the processor in the middle of a fight, the game goes first.|Show FPS in Fortnite while Discord, a browser or a stream runs next to it, with it and without it.'
+    bolt = 'The PC stays at full power while you play and does not slow down between two fights.|The Live page shows the clock speed of the processor while you play. It should stay high.'
+    gpu = 'The graphics card gets through its work faster, so you get more FPS or a shorter wait for each picture.|Show FPS in Fortnite on the same Creative map, with it and without it.'
+    procs = 'Less runs next to the game, so there are fewer small interruptions.|The number of processes on the Processes page right after a restart, with it and without it.'
+    mem = 'With enough free memory Fortnite reads less from the drive in the middle of a fight.|The Live page shows the memory in use while you play.'
+    disk = 'Fortnite starts and loads faster. The FPS in a running match stay the same.|Time how long Fortnite takes from the start to the lobby, twice with it and twice without it.'
+    usb = 'Mouse, keyboard and headset do not doze off between two fights.|Leave the device alone for a minute and then touch it. It should react at once.'
+    pad = 'Sticks and buttons reach the game the way you move them.|The tiles on the Controller page show the update rate and where the sticks rest.'
+    screen = 'You see fast movement more clearly.|Turn slowly and then fast in Fortnite and look at the edges, with it and without it.'
+    heat = 'A cooler PC holds its speed for a whole evening.|The Live page shows temperatures and clock speeds. Compare after 20 minutes of play.'
+    batt = 'This is for the time away from the charger. In a match it does not help.|Windows Settings, Power and battery, shows how long the battery lasts.'
+    eye = 'It does not help in a match. It is for your privacy.|There is nothing to measure: the setting itself is the result.'
+    lock = 'It does not make the game faster. It decides how well your PC is protected.|Start Fortnite once afterwards: its anti-cheat has to accept the setting.'
+    win = 'Windows gets calmer or quicker around the game. Your ping and your aim stay the same.|Use Windows for a day with it. If you miss something, switch it off.'
+    sound = 'Steps and shots reach you sooner or more clearly.|Listen to the same steps on a Creative map, with it and without it.'
+    calm = 'Nothing pulls you out of a fight: no message and no window in front of the game.|Play a few matches. Nothing should come in front of the game.'
+    fix = 'A crash or a frozen picture costs the match. This takes one cause away.|Watch for a few days if the problem still comes. If nothing changed, switch it off again.'
+}
+# These are not felt in a match, and the line on their card says what they are good for. Some say it in that line themselves.
+$Global:STNoGain = 'nagle throttle wpadoff settingsync chromelight promoapps tcprepair hiberfile searchlocal hovertime alttab tscsync compatdata crossdevice kbrepeat voicelisten hotspots nvdxgi kbfilter edgeai chromeai officequiet fxthumbs names83 dynlight mmcssfull maintwake'.Split(' ')
+$Global:STNoGainSay = 'not expect|too small to feel|not proven|no proven|mixed results|no extra speed|nobody has measured|gain is tiny'
+# The words for the whole area do not fit these.
+$Global:STOwnFn = @{
+    amdafmf = 'Not for Fortnite: the extra pictures are made up, and they add delay. It is for story games.|Nothing to test in Fortnite. In a story game, turn around slowly and look if it is smoother.'
+    pwrbright = 'The screen does not get darker by itself in the middle of a fight.|Cover the light sensor next to the camera with a finger. The screen has to stay as bright as it was.'
+    quietbattery = 'It does not help in a match: on battery the processor gets slower. It is for a cool and quiet laptop away from the charger.|Use the laptop on battery for an hour. The fans should stay quieter, and the battery should last longer.'
+    hooktimeout = 'It only helps while an overlay or a macro tool hangs: that can then hold your mouse up for 100 ms at most.|There is no test for it. If a hotkey or push-to-talk stops working, switch this off.'
+    ipv4first = 'When the IPv6 way of your provider is the slower one, your PC takes the other.|Net Debug Stats in Fortnite, before and after. The pings of Shadow Tweaks always use IPv4, so they cannot show it.'
+}
+$Global:STCommands = @(
+    @('ipconfig /flushdns', 'Forgets the stored addresses of servers. Helps when a page or a game does not find its server after a change. It does not change your ping.'),
+    @('ipconfig /all', 'Shows your adapters, your address, your router (Default Gateway) and your DNS servers.'),
+    @('ping -n 30 {to}', '30 pings to the Fortnite place you picked, or to 1.1.1.1 as long as you have not picked one. The last line shows the lowest, highest and average time. Lost should be 0.'),
+    @('ping -6 -n 10 2606:4700:4700::1111', 'The same over IPv6, the newer kind of address. "General failure" or no answer means that your line has none. That is fine: games then use IPv4.'),
+    @('tracert {to}', 'Every station on the way with three times. A star is a station that does not answer, and that is normal.'),
+    @('pathping -n {to}', 'Takes about 25 seconds for each station, so 5 minutes or more. Lost packets only count when the last station loses them too.'),
+    @('netstat -e', 'What your adapter sent and received since Windows started. "Errors" should stay at 0.'))
+
+function Get-STLineKind { $n = $null; try { $n = Get-STLineNic } catch { }; if ($n -and [string]$n.NetworkInterfaceType -like 'Wireless*') { return 'Wi-Fi' }; return 'Cable' }
+function Open-STRouter {
+    $a = ''; try { $a = [string]@((Get-STLineNic).GetIPProperties().GatewayAddresses | ForEach-Object { [string]$_.Address } | Where-Object { $_ -match '^\d+\.' -and $_ -ne '0.0.0.0' })[0] } catch { }
+    if ($a) { Open-STUrl "http://$a" } else { Show-STMessage 'Router not found' 'This PC is not connected to a router right now.' }
+}
+# Scrolls the Network page to one of its cards.
+function Move-STTo([string]$Key) {
+    $c = $UI.Spots[$Key]; if (-not $c) { return }
+    if ($UI.Current -ne 'Network') { Show-STPage 'Network' }
+    $UI.Win.UpdateLayout(); $r = $UI.PageMap['Network'].Root
+    $r.ScrollToVerticalOffset([Math]::Max(0.0, $r.VerticalOffset + $c.TranslatePoint((New-Object System.Windows.Point -ArgumentList 0, 0), $r).Y - 12))
+}
+function New-STPick([string]$Text, [string]$Group, $Tag, [bool]$On, [scriptblock]$Do) {
+    $r = New-Object System.Windows.Controls.RadioButton; $r.Style = Get-STRes 'Chip'; $r.GroupName = $Group; $r.Margin = '0,0,6,6'; $r.Content = $Text; $r.Tag = $Tag; $r.IsChecked = $On; $r.Add_Checked($Do); return $r
+}
+function Add-STLowPing($pg) {
+    $UI.Spots = @{}; $UI.TryBtn = @{}; $UI.Place = ''; $old = Get-STUiPref; if ($old -and $Global:STSub.Contains([string]$old.Place)) { $UI.Place = [string]$old.Place }
+    $sec = New-STSection $pg 'Lowest Fortnite ping' 'One step at a time, from easy to advanced. Everything is measured on your own line, so you see what helps and what does not. No tweak gets below the time the distance to the server takes.' $pg.Top -Full
+    foreach ($c in @((New-STStepCard), (New-STPlaceCard), (New-STRecordCard), (New-STLineCard), (New-STWayCard), (New-STCommandCard))) { [void]$sec.Wrap.Children.Add($c) }
+}
+function New-STStepCard {
+    $c = New-STCard 'Step by step' 'Start at the top. Do one step, look if it helped, then take the next one.' ([string][char]0xE8FD)
+    $w = New-STWrap -Margin '0,12,0,0'; foreach ($l in $Global:STSteps.Keys) { [void]$w.Children.Add((New-STPick $l 'steps' $l ($l -eq 'Beginner') { try { Show-STSteps ([string]$this.Tag) } catch { Show-STError $_ } })) }
+    $UI.StepPanel = New-STPanel; [void]$c.Child.Children.Add($w); [void]$c.Child.Children.Add($UI.StepPanel); Show-STSteps 'Beginner'; return $c
+}
+function Show-STSteps([string]$Level) {
+    $p = $UI.StepPanel; $p.Children.Clear(); $n = 0
+    foreach ($s in $Global:STSteps[$Level]) {
+        $n++; [void]$p.Children.Add((New-STText "$n. $($s.T)" 14 'Text' 'SemiBold' -Wrap -Margin '0,14,0,0')); [void]$p.Children.Add((New-STText $s.Say 12.5 '#DAD0E4' -Wrap -Margin '0,3,0,0'))
+        $more = New-STRows @(@('Administrator rights', $s.Adm), @('Downside', $s.Bad), @('How to test it', $s.Try), @('How to undo it', $s.Undo)); $more.Visibility = 'Collapsed'
+        $w = New-STWrap -Margin '0,6,0,0'; if ($s.Go) { [void]$w.Children.Add((New-STButton $s.B 'Ghost' { try { Open-STStep ([string]$this.Tag) } catch { Show-STError $_ } } $s.Go '' '0,0,12,0')) }
+        [void]$w.Children.Add((New-STButton 'Rights, downside, test and undo' 'Link' { if ($this.Tag.Visibility -eq 'Visible') { $this.Tag.Visibility = 'Collapsed' } else { $this.Tag.Visibility = 'Visible' } } $more))
+        [void]$p.Children.Add($w); [void]$p.Children.Add($more)
+    }
+}
+function Open-STStep([string]$Go) {
+    if ($Go -like 'page:*') { Show-STPage $Go.Substring(5) }
+    elseif ($Go -eq 'apply') { Show-STApplyPage 'Network' }
+    elseif ($Go -eq 'switch') {
+        $l = 'eee', 'pktcoalesce', 'intmod'; if ((Get-STLineKind) -eq 'Wi-Fi') { $l = 'wifisteady', 'wifipower', 'nicsaving', 'pktcoalesce' }
+        $id = @($l | Where-Object { $UI.State[$_] -and -not $UI.State[$_].Avail })[0]
+        if (-not $id) { Show-STMessage 'No switch to test' 'Your network adapter has none of the settings that can be tested.'; return }
+        Show-STTweak $id; $e = @($UI.Cards[$id] | Where-Object { $_.Page -eq 'Network' })[0]; if ($e -and $e.Det.Visibility -ne 'Visible') { Switch-STDetails $e }
+    } else { Move-STTo $Go }
+}
+# Nothing else may use or change the network while a test measures it.
+function Test-STNoTest([switch]$Speed) { if (-not ($UI.Rec -or $UI.Trying -or ($Speed -and $UI.Speed))) { return $true }; Show-STMessage 'A test is running' 'This would spoil what it measures. Wait until it is done, or stop it on the Network page.'; return $false }
+# A test that waits behind other work could not be stopped, so it only starts when nothing else runs.
+function Test-STFree {
+    if (-not (Test-STNoTest -Speed)) { return $false }; if (-not $UI.Running) { return $true }
+    Show-STMessage 'Shadow Tweaks is busy' 'Something else is still running, and it would disturb the test. Try again when it is done.'; return $false
+}
+# ----- The place to play in
+function New-STPlaceCard {
+    $c = New-STCard 'Which Fortnite region is the fastest for you?' 'Pings every place Fortnite plays in, straight from this PC, and tells you what to pick in the game. This step counts most, because distance is the biggest part of your ping.' ([string][char]0xE774); $UI.Spots.region = $c
+    $b = New-STButton 'Find my best region' 'Primary' { Invoke-STCall 'Test-STPlaces' @() 'Pinging all Fortnite places...' { param($r, $err) Show-STPlaces $r.Result $err } } $null ([string][char]0xE945) '0,12,0,0'; $b.HorizontalAlignment = 'Left'; [void]$c.Child.Children.Add($b)
+    $UI.PlacePanel = New-STPanel -Margin '0,8,0,0'; [void]$c.Child.Children.Add($UI.PlacePanel); if ($UI.Place) { Show-STPlaces @() }
+    return $c
+}
+function Show-STPlaces($List, $err) {
+    $p = $UI.PlacePanel; $p.Children.Clear(); if ($err) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); if (-not $UI.Place) { return } }
+    $l = @($List | Where-Object { $_ }); $rows = @()
+    foreach ($x in @($l | Select-Object -First 6)) {
+        $q = $Global:STSub[$x.Code].Split('|'); $ms = $x.Low; if ($x.Ping -ge 0) { $ms = $x.Ping }; $name = $q[1]; if (-not $rows.Count) { $name = @("$($q[1]) (fastest)", 'Good') }
+        $jit = ''; $lost = ''; if ($x.Ping -ge 0) { $jit = '{0:N1} ms' -f $x.Jitter; $lost = '{0:N0}%' -f $x.Loss }
+        $rows += , @($name, $q[0], @(('{0:N0} ms' -f $ms), (Get-STMsColor $ms 40 90)), $jit, $lost)
+    }
+    if ($l.Count) { [void]$p.Children.Add((New-STTable @('PLACE', 'REGION IN FORTNITE', 'PING', 'JITTER', 'LOST') $rows @(210, 160, 80, 80, 0))); if (-not $UI.Place) { Set-STPlaceNow $l[0].Code } }
+    [void]$p.Children.Add((New-STText 'Your place. The tests on this page measure to it:' 12.5 'Muted' -Wrap -Margin '0,10,0,6'))
+    $w = New-STWrap; $codes = @($l | ForEach-Object { $_.Code }); foreach ($k in @(@($codes) + @($Global:STSub.Keys | Where-Object { $codes -notcontains $_ }))) { [void]$w.Children.Add((New-STPick (Get-STSubName $k) 'places' $k ($k -eq $UI.Place) { try { Set-STPlaceNow ([string]$this.Tag) } catch { Show-STError $_ } })) }
+    [void]$p.Children.Add($w); $UI.PlaceSay = New-STPanel; [void]$p.Children.Add($UI.PlaceSay); Show-STPlaceSay
+    # A saved place stays until somebody picks another one. 1 or 2 ms are chance.
+    $ms = { param($x) if ($x.Ping -ge 0) { $x.Ping } else { $x.Low } }; $own = @($l | Where-Object { $_.Code -eq $UI.Place })[0]
+    if ($l.Count -and $l[0].Code -ne $UI.Place -and (-not $own -or (& $ms $own) - (& $ms $l[0]) -gt 2)) { $UI.PlaceSay.Children.Insert(0, (New-STText "$(Get-STSubName $l[0].Code) is faster for you now. Click it above to use it." 13 'Warn' -Wrap -Margin '0,4,0,0')) }
+    if ($l.Count) { Set-STStatus "The fastest Fortnite place for you is $(Get-STSubName $l[0].Code)." }
+}
+function Set-STPlaceNow([string]$Code) { $UI.Place = $Code; Save-STUiPref @{ Place = $Code }; if ($UI.NetScene) { $UI.NetScene.Ping.Target = Get-STSubHost $Code }; Show-STPlaceSay }
+function Show-STPlaceSay {
+    $p = $UI.PlaceSay; if (-not $p) { return }; $p.Children.Clear(); if (-not $UI.Place) { return }; $q = $Global:STSub[$UI.Place].Split('|')
+    $t = "In Fortnite: Settings, Game, Language and Region. Set Matchmaking Region to $($q[0]), not to Auto"; if (@($Global:STSub.Values | Where-Object { $_.Split('|')[0] -eq $q[0] }).Count -gt 1) { $t += ", and then Subregion Preference to $($q[1]). It can only be changed when the region is not on Auto" }
+    [void]$p.Children.Add((New-STText "$t." 13 'Text' -Wrap -Margin '0,4,0,0'))
+    [void]$p.Children.Add((New-STText 'Epic Games says that a place you pick yourself can mean a longer wait and a less even match. A ping can also be a little slower than your game packets, so compare with the number Fortnite shows in a match.' 12 'Muted' -Wrap -Margin '0,4,0,0'))
+}
+# The tests below need a place to measure to.
+function Test-STPlaceSet {
+    if ($UI.Place) { return $true }
+    Show-STModal -Title 'Pick your place first' -Text 'This test measures the ping to the place you play Fortnite in. Find it first, that takes about 20 seconds.' -Ok 'Find my best region' -OnOk { Move-STTo 'region'; Invoke-STCall 'Test-STPlaces' @() 'Pinging all Fortnite places...' { param($r, $err) Show-STPlaces $r.Result $err } }
+    return $false
+}
+# ----- Before and after
+$Global:STRecSeconds = 60
+function New-STRecordCard {
+    $c = New-STCard 'Before and after' 'Writes down the numbers of your line: one minute of ping to Fortnite, then the speed test. Record once before you change something and once after it, at the same time of day. So you see what a change really did.' ([string][char]0xE9D9); $UI.Spots.record = $c
+    [void]$c.Child.Children.Add((New-STText 'Each one takes about 80 seconds and up to 350 MB of data. Pause downloads and streams first.' 12 'Faint' -Wrap -Margin '0,8,0,0')); $w = New-STWrap -Margin '0,12,0,0'
+    $UI.RecBtn = @{ RecA = (New-STButton 'Record before' 'Ghost' { try { Start-STRecord 'RecA' } catch { Show-STError $_ } } $null '' '0,0,10,8'); RecB = (New-STButton 'Record now' 'Primary' { try { Start-STRecord 'RecB' } catch { Show-STError $_ } } $null '' '0,0,10,8') }
+    foreach ($k in 'RecA', 'RecB') { [void]$w.Children.Add($UI.RecBtn[$k]) }
+    $UI.RecSay = New-STText '' 12.5 'Muted' -Wrap; $UI.RecPanel = New-STPanel; foreach ($x in $w, $UI.RecSay, $UI.RecPanel) { [void]$c.Child.Children.Add($x) }
+    Show-STRecords; return $c
+}
+function Set-STRecLook([string]$Say) { $UI.RecSay.Text = $Say; foreach ($k in 'RecA', 'RecB') { $UI.RecBtn[$k].Content = $(if ($UI.Rec) { 'Stop' } elseif ($k -eq 'RecA') { 'Record before' } else { 'Record now' }) } }
+function Start-STRecord([string]$Slot) {
+    if ($UI.Rec) {
+        $UI.Rec.Off = $true; $Global:Sync.Stop = $true; if ($UI.Speed) { $UI.Speed.S.Stop = $true } elseif (-not $UI.Running) { $UI.Rec = $null; Set-STRecLook 'Stopped. Nothing was recorded.' }; return
+    }
+    if (-not (Test-STFree) -or -not (Test-STPlaceSet)) { return }
+    $UI.Rec = @{ Slot = $Slot; Place = $UI.Place; Boost = [bool]$UI.Boost; M = $null; Off = $false }; Set-STRecLook "Step 1 of 2: your ping to Fortnite $(Get-STSubName $UI.Place), $Global:STRecSeconds seconds..."
+    Invoke-STCall 'Measure-STSteady' @($UI.Place, $Global:STRecSeconds, "Measuring your ping to $(Get-STSubName $UI.Place):") 'Measuring your ping...' { param($r, $err) Step-STRecord $r $err }
+}
+function Step-STRecord($r, $err) {
+    $x = $UI.Rec; if (-not $x) { return }; if ($r -and -not $err) { $x.M = @($r.Result | Where-Object { $_ })[0] }
+    if ($err -or $x.Off -or -not $x.M) { $UI.Rec = $null; Set-STRecLook $(if ($err) { "Not recorded: $err" } else { 'Stopped. Nothing was recorded.' }); return }
+    Set-STRecLook 'Step 2 of 2: speed, and your ping while the line is full...'
+    # Without the speed test the ping part still counts.
+    try { Start-STSpeed } catch { Save-STRecord $null }
+}
+function Save-STRecord($S) {
+    $x = $UI.Rec; $UI.Rec = $null; $m = $x.M; $k = $x.Slot; $n = { param($q) if ($null -eq $q) { '-1' } else { '{0:0.0}' -f [double]$q } }
+    if ($x.Off) { Set-STRecLook 'Stopped. Nothing was recorded.'; return }
+    if ([bool]$x.Boost -ne [bool]$UI.Boost) { Set-STRecLook 'Not recorded: Shadow Booster started or stopped in the middle. Record again.'; return }
+    $v = @((Get-Date).ToString('yyyy-MM-dd HH:mm'), (Get-STLineKind), $x.Place, $(if ($UI.Boost) { 'on' } else { 'off' })) + @('Avg', 'Low', 'High', 'Jit', 'Lost', 'Spikes', 'Even' | ForEach-Object { & $n $m[$_] }) + @('idleMs', 'downMs', 'upMs', 'downMbps', 'upMbps' | ForEach-Object { if ($S -and -not $S.Error) { & $n $S[$_] } else { '-1' } })
+    $on = @($UI.State.Keys | Where-Object { $t = $ST.ById[$_]; $UI.State[$_].On -and $t -and ($t.Page -eq 'Network' -or $t.Group -match 'network') } | Sort-Object)
+    Save-STUiPref @{ $k = ($v + ($on -join ' ')) -join '|' }
+    Set-STRecLook $(if ($S -and $S.Error) { "Recorded without the speed test: $(([string]$S.Error).TrimEnd('.'))." } else { 'Recorded.' }); if ($UI.PrefMem) { $UI.RecSay.Text += ' Kept until you close the app, because it runs without administrator rights.' }; Show-STRecords
+}
+# Two records side by side. The ping of one and the same line also changes from minute to minute, so small differences count as chance.
+function Get-STRecRows([string]$One, [string]$Two) {
+    $x = $One.Split('|'); $y = $Two.Split('|'); $jit = [Math]::Max(2.0, [Math]::Max([double]$x[7], [double]$y[7]))
+    # Name, place in the record, unit, the smallest change that counts (minus: part of the value before), 1 when more is better
+    foreach ($q in @(@('Average ping', 4, 'ms', $jit, 0), @('Lowest ping', 5, 'ms', 2, 0), @('Highest ping', 6, 'ms', 10, 0), @('Jitter', 7, 'ms', 1, 0), @('Lost packets', 8, '%', 1, 0), @('Spikes in the minute', 9, '', 2, 0), @('Steady, within 5 ms', 10, '%', 5, 1),
+            @('Ping on a free line', 11, 'ms', 2, 0), @('Ping while downloading', 12, 'ms', 10, 0), @('Ping while uploading', 13, 'ms', 10, 0), @('Download', 14, 'Mbps', -0.1, 1), @('Upload', 15, 'Mbps', -0.1, 1))) {
+        $u = [double]$x[$q[1]]; $v = [double]$y[$q[1]]; $least = [double]$q[3]; if ($least -lt 0) { $least = -$least * $u }; $d = $v - $u; $say = 'no real change'; $col = 'Muted'
+        if ($u -lt 0 -or $v -lt 0) { $say = 'not measured' }
+        elseif ($d -ne 0 -and [Math]::Abs($d) -ge $least) { $say = ('{0:0.#} {1} ' -f [Math]::Abs($d), $q[2]).Replace(' %', '%').Replace('  ', ' ') + $(if ($d -lt 0) { 'less' } else { 'more' }); $col = 'Bad'; if (($d -gt 0) -eq ($q[4] -eq 1)) { $col = 'Good' } }
+        $f = { param($z) if ($z -lt 0) { '-' } else { ('{0:0.#} {1}' -f $z, $q[2]).Replace(' %', '%').Trim() } }
+        , @($q[0], (& $f $u), (& $f $v), @($say, $col))
+    }
+}
+# What else was different between the two records
+function Get-STRecNotes([string]$One, [string]$Two) {
+    $x = $One.Split('|'); $y = $Two.Split('|')
+    if ($x[2] -ne $y[2]) { , @('Warn', "Not the same place: $(Get-STSubName $x[2]) before, $(Get-STSubName $y[2]) now. The ping cannot be compared.") }
+    if ($x[1] -ne $y[1]) { , @('Info', "Connection: $($x[1]) before, $($y[1]) now.") }
+    if ($x[3] -ne $y[3]) { , @('Info', "Shadow Booster: $($x[3]) before, $($y[3]) now.") }
+    $a = @($x[16].Split(' ') | Where-Object { $_ }); $b = @($y[16].Split(' ') | Where-Object { $_ }); $nm = { param($l) @($l | ForEach-Object { if ($ST.ById[$_]) { $ST.ById[$_].Name } else { $_ } }) -join ', ' }
+    $new = @($b | Where-Object { $a -notcontains $_ }); $gone = @($a | Where-Object { $b -notcontains $_ })
+    if ($new.Count) { , @('Info', "Turned on in between: $(& $nm $new).") }; if ($gone.Count) { , @('Info', "Turned off in between: $(& $nm $gone).") }
+    $h = [Math]::Abs(([datetime]$x[0]).TimeOfDay.TotalHours - ([datetime]$y[0]).TimeOfDay.TotalHours)
+    if ([Math]::Min($h, 24 - $h) -gt 3) { , @('Info', 'The two were recorded at different times of day. In the evening many lines are slower.') }
+}
+function Show-STRecords {
+    $p = $UI.RecPanel; $p.Children.Clear(); $o = Get-STUiPref; if (-not $o) { return }
+    $a1 = [string]$o.RecA; $b1 = [string]$o.RecB; $when = { param($r) ([datetime]$r.Split('|')[0]).ToString('MMM d, h:mm tt') }
+    if (-not $a1 -and -not $b1) { return }
+    if (-not $a1 -or -not $b1) {
+        $r = "$a1$b1"; $rows = @(Get-STRecRows $r $r | ForEach-Object { , @($_[0], $_[1]) })
+        [void]$p.Children.Add((New-STTable @('VALUE', (& $when $r)) $rows @(200, 0))); [void]$p.Children.Add((New-STText $(if ($a1) { 'Now change something, and then press "Record now".' } else { 'Press "Record before" too, so that there is something to compare with.' }) 12.5 'Muted' -Wrap -Margin '0,8,0,0')); return
+    }
+    [void]$p.Children.Add((New-STTable @('VALUE', "BEFORE ($(& $when $a1))", "NOW ($(& $when $b1))", 'CHANGE') @(Get-STRecRows $a1 $b1) @(200, 190, 190, 0)))
+    Add-STFindings $p @(Get-STRecNotes $a1 $b1)
+}
+# ----- One switch, tested on this line
+# Only switches that change the network adapter: what they do to the ping can be measured at once.
+function Test-STTryable($t) { return ([string]$t.Note -eq 'Reconnects' -or $t.Id -in 'wifisteady', 'wifipower') }
+function Set-STTryLook { foreach ($k in @($UI.TryBtn.Keys)) { $UI.TryBtn[$k].Content = $(if ($UI.Trying -eq $k) { 'Stop the test' } else { 'Test on my line' }) } }
+function Start-STTry([string]$Id) {
+    if ($UI.Trying -eq $Id) { $Global:Sync.Stop = $true; Set-STStatus 'Stopping the test and putting the switch back...'; return }
+    if (-not (Test-STFree)) { return }
+    if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Testing a switch changes a Windows setting. Start Shadow Tweaks as administrator.'; return }
+    if ($UI.Boost) { Show-STMessage 'Stop the boost first' 'The boost can change the route during the test, and then the numbers cannot be compared.'; return }
+    if (-not (Test-STPlaceSet)) { return }
+    $sec = 25; if ((Get-STLineKind) -eq 'Wi-Fi') { $sec = 60 }
+    Show-STModal -Title "Test on my line: $($ST.ById[$Id].Name)" -Text "Shadow Tweaks turns this switch off, on, off and on again and measures the ping to Fortnite $(Get-STSubName $UI.Place) for $sec seconds each time. It helps: it stays on. It hurts: it goes off. No difference: it stays the way it is now.`n`nThe connection drops for a few seconds at every change, so do not play, call or download meanwhile. It takes about $(if ($sec -eq 60) { '6' } else { '3' }) minutes." -Ok 'Start the test' -Data @{ Id = $Id; Sec = $sec } -OnOk {
+        param($d) if (-not (Test-STFree)) { return }; $UI.Trying = $d.Id; Set-STTryLook
+        Invoke-STCall 'Compare-STSwitch' @($d.Id, $UI.Place, $d.Sec) 'Testing the switch...' { param($r, $err, $ctx) Show-STTry $ctx $r.Result $err } $d.Id
+    }
+}
+function Show-STTry([string]$Id, $d, $err) {
+    $UI.Trying = ''; Set-STTryLook; if ($err -or -not $d) { Show-STMessage 'The test did not finish' "$err"; Start-STRescan; return }
+    Set-STState $d.State; $rows = @(); $n = 0
+    foreach ($x in $d.Runs) { $n++; $rows += , @("$n", $(if ($x.On) { 'on' } else { 'off' }), ('{0:N1} ms' -f $x.Avg), ('{0:N1} ms' -f $x.Jit), ('{0:N0}%' -f $x.Lost)) }
+    if ($d.Is -or $n -eq 4) { Save-STUiPref @{ "Try_$Id" = "$((Get-Date).ToString('MMM d'))|$($d.Text -replace ' The switch is .*$')" }; foreach ($e in @($UI.Cards[$Id])) { if ($e.TryText) { $e.TryText.Text = Get-STTried $Id } } }
+    $b = New-STPanel; if ($n) { [void]$b.Children.Add((New-STTable @('RUN', 'SWITCH', 'PING', 'JITTER', 'LOST') $rows @(60, 90, 100, 100, 0))) }
+    Show-STModal -Title "Tested: $($ST.ById[$Id].Name)" -Text $d.Text -Body $b -NoCancel
+}
+function Get-STTried([string]$Id) { $o = Get-STUiPref; $v = ''; if ($o) { $v = [string]$o."Try_$Id" }; if ($v) { $a, $t = $v.Split('|', 2); return "Tested on your line on ${a}: $t" }; return 'Turns it off, on, off and on again and measures the ping to Fortnite each time.' }
+# What every tweak says about itself in its details: why, how, rights, downside, test and undo.
+function Get-STDetailRows($t) {
+    $fx = Get-STEffect $t.Id; $why, $test = ([string]$Global:STAreaFn[$fx.Kind]).Split('|')
+    if ($Global:STOwnFn[$t.Id]) { $why, $test = $Global:STOwnFn[$t.Id].Split('|') }
+    elseif ($t.Id -in $Global:STNoGain -or $fx.Text -match $Global:STNoGainSay) { $why = $(if ($fx.Text -match 'not expect') { $fx.Text } else { "Do not expect a difference in a match. $($fx.Text)" }); $test = 'No test in Fortnite is known to show it. If you miss something, switch it off.' }
+    $then = @{ 'Restart' = ' Then restart the PC.'; 'Sign out' = ' Then sign out of Windows and in again.'; 'Reconnects' = ' The connection drops for a few seconds, so not in the middle of a match.' }[[string]$t.Note]
+    $bad = 'Nothing more than what the text on this card says.'; if ($t.Warn) { $bad = 'See the warning on this card.' }
+    return @(@('Why it can help in Fortnite', $why), @('How to turn it on', "Click the switch on this card.$then"), @('Administrator rights', 'Needed. Shadow Tweaks asks for them when it starts.'), @('Downside', $bad), @('How to test it', $test), @('How to undo it', "Click the switch again. The value from before Shadow Tweaks changed it comes back.$then"))
+}
+# The cards are narrow, so every heading stands above its text.
+function New-STDetailLines($t) { $p = New-STPanel; foreach ($r in Get-STDetailRows $t) { [void]$p.Children.Add((New-STText $r[0] 11.5 'Faint' 'SemiBold' -Margin '0,9,0,1')); [void]$p.Children.Add((New-STText $r[1] 12 '#CBC0D6' -Wrap)) }; return $p }
+# ----- Who uses the line
+function New-STLineCard {
+    $c = New-STCard 'Who uses my internet right now?' 'Looks for 3 seconds which programs of this PC send and receive, and how much. Press it while your ping is bad.' ([string][char]0xE839); $UI.Spots.who = $c
+    $b = New-STButton 'Look now' 'Primary' { Invoke-STCall 'Get-STLineUse' @() 'Looking who uses your internet...' { param($r, $err) Show-STLineUse $r.Result $err } } $null ([string][char]0xE768) '0,12,0,0'; $b.HorizontalAlignment = 'Left'; [void]$c.Child.Children.Add($b)
+    $UI.WhoPanel = New-STPanel -Margin '0,8,0,0'; [void]$c.Child.Children.Add($UI.WhoPanel); return $c
+}
+function Show-STLineUse($List, $err) {
+    $p = $UI.WhoPanel; $p.Children.Clear(); if ($err) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }
+    $rows = @(); $all = 0.0; $mb = { param($v) if ($v -lt 0.01) { '-' } else { '{0:0.0#} Mbit/s' -f $v } }
+    foreach ($x in @($List | Where-Object { $_ })) { $all += $x.Down + $x.Up; $rows += , @($x.Name, (& $mb $x.Down), (& $mb $x.Up)) }
+    if ($rows.Count) { [void]$p.Children.Add((New-STTable @('PROGRAM', 'RECEIVES', 'SENDS') $rows @(320, 130, 0))) }
+    # In a tunnel everything counts twice: at the program, and again at the tunnel.
+    $vpn = $false; try { $vpn = @(Get-STTunnels).Count -gt 0 } catch { }; if ($vpn) { $all /= 2 }
+    $f = @('Good', 'This PC uses very little right now. Does your ping still jump? Then look at the other devices at home: consoles, TVs and phones load in the background. Many routers show a list of them.')
+    if ($all -ge 5) { $f = @('Warn', ('This PC moves {0:0.#} Mbit/s right now. Pause what is at the top while you play. Fortnite itself needs less than 1 Mbit/s in a match.' -f $all)) }
+    Add-STFindings $p @(, $f); if ($vpn) { Add-STFindings $p @(, @('Info', 'A VPN or another tunnel is on. What goes through it is in this list twice: at the program and at the tunnel.')) }
+}
+# ----- The way
+function New-STWayCard {
+    $c = New-STCard 'Way to Fortnite' 'Every station between you and the server, with its ping and its lost packets. It shows if the problem is at home, at your provider or behind it. Takes about 25 seconds.' ([string][char]0xE707); $UI.Spots.way = $c
+    $b = New-STButton 'Show my way' 'Primary' { try { if (Test-STPlaceSet) { Invoke-STCall 'Get-STWayNow' @($UI.Place) 'Looking at your way to Fortnite...' { param($r, $err) Show-STWayNow $r.Result $err } } } catch { Show-STError $_ } } $null ([string][char]0xE768) '0,12,0,0'; $b.HorizontalAlignment = 'Left'; [void]$c.Child.Children.Add($b)
+    $UI.WayPanel = New-STPanel -Margin '0,8,0,0'; [void]$c.Child.Children.Add($UI.WayPanel); return $c
+}
+function Show-STWayNow($d, $err) {
+    $p = $UI.WayPanel; $p.Children.Clear(); if ($err -or -not $d) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }
+    $rows = @(); $n = 0; $say = @("Way to Fortnite $($d.To), $((Get-Date).ToString('yyyy-MM-dd HH:mm')) (40 pings to every station)")
+    foreach ($x in $d.Rows) {
+        $n++; $no = $x.Avg -lt 0; $c1 = 'Text'; if ($x.Lost -ge 5) { $c1 = 'Warn' }
+        $r = @("$n", $(if ($x.Ip) { $x.Ip } else { 'no answer' }), $(if ($no) { '-' } else { '{0:N0} ms' -f $x.Avg }), $(if ($no) { '-' } else { '{0:N0} ms' -f $x.High }), $(if ($no) { '-' } else { '{0:N0}%' -f $x.Lost }), $x.Name)
+        $say += '{0,2}  {1,-15}  {2,7}  {3,7}  {4,5}  {5}' -f $r; $r[4] = @($r[4], $c1); $rows += , $r
+    }
+    [void]$p.Children.Add((New-STTable @('', 'ADDRESS', 'PING', 'HIGHEST', 'LOST', 'NAME') $rows @(36, 130, 80, 80, 70, 0))); Add-STFindings $p $d.Findings
+    $say += @($d.Findings | ForEach-Object { $_[1] }); $b = New-STButton 'Copy for my provider' 'Ghost' { try { [System.Windows.Clipboard]::SetText([string]$this.Tag); $this.Content = 'Copied' } catch { Set-STStatus 'Could not copy. Try again.' } } ($say -join "`r`n") '' '0,12,0,0'; $b.HorizontalAlignment = 'Left'; [void]$p.Children.Add($b)
+}
+# ----- The command prompt
+function New-STCommandCard {
+    $c = New-STCard 'Command prompt checks' 'The checks of Windows itself, one click each. The window stays open until you press a key.' ([string][char]0xE756); $UI.Spots.cmd = $c
+    foreach ($x in $Global:STCommands) {
+        $b = New-STButton ($x[0] -replace ' (\{to\}|\S+:\S+)$', '') 'Ghost' { $to = '1.1.1.1'; try { $to = [string][ShadowRoute]::Find((Get-STSubHost $UI.Place)) } catch { }; Start-STTool 'cmd.exe' "/c title Shadow Tweaks & $(([string]$this.Tag).Replace('{to}', $to)) & echo. & pause" } $x[0] '' '0,12,0,0'; $b.HorizontalAlignment = 'Left'
+        $b.Width = 150; $l = New-Object System.Windows.Controls.DockPanel; [System.Windows.Controls.DockPanel]::SetDock($b, 'Left'); $s = New-STText $x[1] 12 'Muted' -Wrap -Margin '14,12,0,0'; $s.VerticalAlignment = 'Center'
+        [void]$l.Children.Add($b); [void]$l.Children.Add($s); [void]$c.Child.Children.Add($l)
+    }
+    return $c
+}
+# ----- The signal, once a second for 2 minutes, while somebody turns the antenna or moves the laptop. It is read from the adapter, nothing is searched for.
+function Switch-STSignal {
+    if ($UI.SigTimer) { $UI.SigTimer.Stop(); $UI.SigTimer = $null; $UI.SigBtn.Content = 'Signal meter'; return }
+    $if = @(Get-STWlanIfs | Where-Object { $_.State -eq 1 })[0]; if (-not $if) { $UI.SigText.Text = 'You are not connected to Wi-Fi.'; return }
+    $UI.SigBtn.Content = 'Stop'; $UI.SigTimer = New-Object System.Windows.Threading.DispatcherTimer; $UI.SigTimer.Interval = [TimeSpan]::FromSeconds(1); $UI.SigTimer.Tag = @{ Guid = $if.Guid; Until = (Get-Date).AddMinutes(2); Best = -200 }
+    $UI.SigTimer.Add_Tick({
+        try {
+            $d = $this.Tag; if ($UI.Current -ne 'Network' -or (Get-Date) -gt $d.Until) { Switch-STSignal; return }
+            $q = [ShadowWifi]::Connection($d.Guid).Split([char]0x1F); $v = [int64]$q[12]; if ($v -ge 0 -or $v -lt -120) { if ([int]$q[5] -le 0) { $UI.SigText.Text = 'No signal can be read right now: this PC is not connected, or Windows hides it.'; $UI.SigText.Foreground = Get-STColor 'Muted'; return }; $v = [int]([int]$q[5] / 2 - 100) }; $d.Best = [Math]::Max($d.Best, $v)
+            $w = 'too weak for games'; $col = 'Bad'; if ($v -ge -60) { $w = 'very good'; $col = 'Good' } elseif ($v -ge -67) { $w = 'good enough for games'; $col = 'Good' } elseif ($v -ge -75) { $w = 'weak: packets get lost and sent again'; $col = 'Warn' }
+            $UI.SigText.Text = "$v dBm now, $w. Best so far: $($d.Best) dBm."; $UI.SigText.Foreground = Get-STColor $col
+        } catch { Switch-STSignal; $UI.SigText.Text = 'The signal cannot be read.' }
+    }); $UI.SigTimer.Start(); $UI.SigText.Text = 'Reading the signal...'
+}
 # Shadow Booster: closed until its own key is typed in. An admin key opens it too.
 function Add-STBooster($pg) {
-    $sec = New-STSection $pg 'Shadow Booster' 'Aims at 10 ms: finds the fastest route to the game server, shows it on the map, and checks 10 things that raise your ping.' $pg.Top -Full
-    $UI.BoostWrap = $sec.Wrap
+    $sec = New-STSection $pg 'Shadow Booster' 'Finds the fastest route to the game server that your line allows, shows it on the map, and checks 10 things that raise your ping.' $pg.Top -Full
+    $UI.BoostWrap = $sec.Wrap; $UI.Spots.booster = $sec.Header
     $open = ($UI.KeyNo -eq 0)
-    if (-not $open) { $v = Get-STAIValue 'Booster'; if ($v) { try { $open = (Get-STKeyNumber (Unprotect-STText $v) 'BOOST|') -ge 0 } catch { } } }
+    if (-not $open) { try { $open = (Get-STSavedKey 'Booster' 'BOOST|') -ge 0 } catch { } }
     [void]$UI.BoostWrap.Children.Add($(if ($open) { New-STBoostCard } else { New-STBoostLock }))
     Add-STOnShow $pg { param($p) if (-not $UI.Loaded.BoostGames) { $UI.Loaded.BoostGames = $true; Update-STBoostGames } }
 }
@@ -17677,7 +19107,7 @@ function New-STBoostLock {
     [void]$c.Child.Children.Add($r)
     $w = New-STWrap -Margin '0,12,0,0'
     $UI.BoostKey = New-Object System.Windows.Controls.TextBox
-    $UI.BoostKey.Style = Get-STRes 'Input'; $UI.BoostKey.Tag = 'Paste your Shadow Booster key here'; $UI.BoostKey.Width = 420; $UI.BoostKey.Height = 34; $UI.BoostKey.MaxLength = 500; $UI.BoostKey.Margin = '0,0,10,8'
+    $UI.BoostKey.Style = Get-STRes 'Input'; $UI.BoostKey.Tag = 'Paste your Shadow Booster key here'; $UI.BoostKey.Width = 420; $UI.BoostKey.Height = 34; $UI.BoostKey.MaxLength = 4000; $UI.BoostKey.Margin = '0,0,10,8'
     [System.Windows.Automation.AutomationProperties]::SetName($UI.BoostKey, 'Your Shadow Booster key')
     $UI.BoostKey.Add_KeyDown({ if ($_.Key -eq 'Return') { $_.Handled = $true; try { Submit-STBoostKey } catch { Show-STError $_ } } })
     [void]$w.Children.Add($UI.BoostKey)
@@ -17687,11 +19117,12 @@ function New-STBoostLock {
     return $c
 }
 function Submit-STBoostKey {
-    if ((Get-STKeyNumber $UI.BoostKey.Text 'BOOST|') -lt 0) {
+    $n = Get-STKeyNumber $UI.BoostKey.Text 'BOOST|'
+    if ($n -lt 0) {
         $UI.BoostNote.Text = 'This key does not open Shadow Booster on this PC. It has to be a Shadow Booster key that was made for the PC code above.'
         $UI.BoostKey.SelectAll(); [void]$UI.BoostKey.Focus(); return
     }
-    try { Set-STAIValue 'Booster' (Protect-STText $UI.BoostKey.Text) } catch { Write-STLog "The booster key could not be saved: $($_.Exception.Message)" }
+    try { Save-STKey 'Booster' $UI.BoostKey.Text $n } catch { Write-STLog "The booster key could not be saved: $($_.Exception.Message)" }
     $UI.BoostWrap.Children.Clear(); [void]$UI.BoostWrap.Children.Add((New-STBoostCard))
 }
 function New-STBoostCard {
@@ -17706,34 +19137,37 @@ function New-STBoostCard {
     $UI.BoostGo = New-STButton 'Boost' 'Primary' { try { Switch-STBoost } catch { Show-STError $_ } } $null '' '0,0,10,8'; $UI.BoostGo.MinWidth = 130
     $UI.BoostGet = New-STButton 'Add the Cloudflare route (free)' 'Ghost' {
         Show-STModal -Title 'Add Cloudflare WARP?' -Text "This route goes through the network of Cloudflare, with their free program WARP.`n`nThis opens the download from Cloudflare. Install it, then come back and press Boost. While this route is on, all internet traffic of this PC goes through Cloudflare." -Ok 'Open the download' -OnOk { Open-STUrl 'https://downloads.cloudflareclient.com/v1/download/windows/ga' }
-    } $null '' '0,0,0,8'
+    } $null '' '0,0,10,8'
+    $UI.BoostKeyGo = New-STButton 'Enter a booster key for the relays' 'Ghost' { $UI.BoostWrap.Children.Clear(); [void]$UI.BoostWrap.Children.Add((New-STBoostLock)) } $null '' '0,0,10,8'; $UI.BoostKeyGo.Visibility = 'Collapsed'
     $UI.BoostFind = New-STButton 'Find the server of my match' 'Ghost' {
         Show-STModal -Title 'Find the server of your match' -Text "Start a match first. While it runs, switch here with Alt+Tab and press the button below.`n`nFor 3 seconds Shadow Tweaks looks at which address your game sends to, like Resource Monitor in Windows. It does not touch the game. Stay quiet in voice chat for that moment.`n`nAfter the match press Boost: every route is then measured to this server." -Ok 'My match is running' -OnOk { Find-STGameUi }
     } $null '' '0,0,10,8'
-    $UI.BoostAgain = New-STButton 'Find a faster route' 'Ghost' { try { if ($UI.Boost) { $to = ''; if ($UI.Match) { $to = [string]$UI.Match.Code }; $UI.Boost.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop(); Start-STBoostUi $to } } catch { Show-STError $_ } } $null '' '0,0,10,8'; $UI.BoostAgain.Visibility = 'Collapsed'
-    [void]$g.Children.Add($UI.BoostGo); [void]$g.Children.Add($UI.BoostAgain); [void]$g.Children.Add($UI.BoostFind); [void]$g.Children.Add($UI.BoostGet); [void]$c.Child.Children.Add($g)
+    $UI.BoostAgain = New-STButton 'Find a faster route' 'Ghost' { try { if ($UI.Boost -and (Test-STNoTest)) { $to = ''; if ($UI.Match) { $to = [string]$UI.Match.Code }; Save-STMatch; $UI.Boost.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop(); Start-STBoostUi $to $true } } catch { Show-STError $_ } } $null '' '0,0,10,8'; $UI.BoostAgain.Visibility = 'Collapsed'
+    [void]$g.Children.Add($UI.BoostGo); [void]$g.Children.Add($UI.BoostAgain); [void]$g.Children.Add($UI.BoostFind); [void]$g.Children.Add($UI.BoostGet); [void]$g.Children.Add($UI.BoostKeyGo); [void]$c.Child.Children.Add($g)
     $UI.BoostSay = New-STText '' 13 'Text' -Wrap -Margin '0,4,0,4'; [void]$c.Child.Children.Add($UI.BoostSay)
     $UI.BoostMatch = New-STText '' 13 '#3DDC97' -Wrap -Margin '0,0,0,4'; $UI.BoostMatch.Visibility = 'Collapsed'; [void]$c.Child.Children.Add($UI.BoostMatch)
     $UI.BoostBar = New-Object System.Windows.Controls.Grid; $UI.BoostBar.Height = 46; $UI.BoostBar.Margin = '0,6,0,8'; $UI.BoostBar.Visibility = 'Collapsed'; [void]$c.Child.Children.Add($UI.BoostBar)
     $UI.BoostTiles = New-STTiles $c.Child @(@('Now', 'Ping to the server', 0xE9D9, '#3DDC97', 0), @('Avg', 'Average', 0xE9D9, '#7FDBFF', 0), @('Jit', 'Jitter', 0xE9E9, '#F36BE6', 0), @('Spk', 'Spikes', 0xE7BA, '#FF6B7D', 0), @('Los', 'No answer', 0xE7BA, '#FFB774', 0))
     $UI.BoostWhere = New-STText '' 12.5 'Muted' -Wrap -Margin '0,8,0,0'; [void]$c.Child.Children.Add($UI.BoostWhere)
-    $pref = Get-STUiPref; $UI.BarOn = -not ($pref -and $pref.BarOn -eq $false); $UI.BarAlways = [bool]($pref -and $pref.BarAlways); $UI.AutoFind = -not ($pref -and $pref.AutoFind -eq $false); $UI.BoostRam = [bool]($pref -and $pref.BoostRam)
+    $pref = Get-STUiPref; $UI.BarOn = -not ($pref -and $pref.BarOn -eq $false); $UI.BarAlways = [bool]($pref -and $pref.BarAlways); $UI.AutoFind = -not ($pref -and $pref.AutoFind -eq $false); $UI.BoostRam = [bool]($pref -and $pref.BoostRam); $UI.BoostTwo = [bool]($pref -and $pref.BoostTwo)
     [void]$c.Child.Children.Add((New-STText 'Booster settings' 13.5 'Text' 'SemiBold' -Margin '0,16,0,0'))
-    $UI.BarGames = @($Global:STQosGames | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) })
     foreach ($x in @('BarOn', 'Show the server and your ping at the top of the screen while you play', 'While the boost is on, a small bar shows the place, your ping right now and the route. It comes up for 8 seconds when your game comes to the front and when the boost changes something, so it costs nothing while you play. It is a window of its own and never touches the game. A few older games in exclusive fullscreen hide every window, this one too.'),
                    @('BarAlways', 'Keep the bar on the screen all the time', 'Not recommended, because Windows then has to mix the bar into the picture of the game all the time, and on some PCs that adds delay.'),
                    @('AutoFind', 'Find the server of my match by itself', 'While the boost is on and your game is in front, Shadow Tweaks looks about every 2 minutes, for 3 seconds, at which address the game sends to, like Resource Monitor in Windows. The bar and the ping above then show the real server of your match. It never touches the game and works at low priority.'),
-                   @('BoostRam', 'Clear memory when the boost starts', 'Empties the standby memory of Windows, like the button on the Processes page. It only helps when memory is almost full. With enough free memory it changes nothing you can feel.')) {
+                   @('BoostRam', 'Clear memory when the boost starts', 'Empties the standby memory of Windows, like the button on the Processes page. It only helps when memory is almost full. With enough free memory it changes nothing you can feel.'),
+                   @('BoostTwo', 'Send every game packet over two routes at once', 'Only with the Shadow relays. Every packet goes out twice, straight to the relay and over a second one, and the copy that arrives first counts. That helps against lost packets and spikes on the way through the internet. It does not help against spikes of your own Wi-Fi, and it uses twice the data.')) {
         $cb = New-STCheckRow $x[1] $x[2] $x[0] ([bool]$UI[$x[0]]); $cb.Margin = '0,10,0,0'; $UI["$($x[0])Box"] = $cb
         $cb.Add_Click({ $k = [string]$this.Tag; $UI[$k] = [bool]$this.IsChecked; Save-STUiPref @{ $k = $UI[$k] }; $UI.BarAlwaysBox.IsEnabled = $UI.BarOn; if ($k -like 'Bar*') { $UI.BarPeek = (Get-Date).AddSeconds(6) }; Update-STBar })
         [void]$c.Child.Children.Add($cb)
     }
-    $UI.BarAlwaysBox.IsEnabled = $UI.BarOn
+    $UI.BarAlwaysBox.IsEnabled = $UI.BarOn; $UI.BoostTwoBox.Visibility = 'Collapsed'
     [void]$c.Child.Children.Add((New-STText 'PC boost' 13.5 'Text' 'SemiBold' -Margin '0,16,0,0')); $UI.BoostPc = New-STPanel; [void]$c.Child.Children.Add($UI.BoostPc)
     [void]$all.Children.Add($c)
     $k = New-STCard '10 things that raise your ping' 'Boost measures all ten, fixes what a program can fix and tells you the rest.' ([string][char]0xE9D9)
     $UI.CheckGrid = New-Object System.Windows.Controls.Primitives.UniformGrid; $UI.CheckGrid.Columns = 2; $UI.CheckGrid.Margin = '-4,12,-4,0'; [void]$k.Child.Children.Add($UI.CheckGrid)
     $UI.BoostTip = New-STText '' 13 'Muted' -Wrap -Margin '0,8,0,0'; [void]$k.Child.Children.Add($UI.BoostTip); [void]$all.Children.Add($k)
+    $h = New-STCard 'Your last matches' 'So you can see if the boost helps you. Shadow Tweaks writes them down by itself while the boost is on and finds the server of your match. The list stays on this PC.' ([string][char]0xE81C)
+    $UI.MatchBox = New-STPanel -Margin '0,8,0,0'; [void]$h.Child.Children.Add($UI.MatchBox); [void]$all.Children.Add($h)
     $d = New-STCard 'Your own server in Dallas' 'GearUP Booster and ExitLag are fast because they rent servers near the games. This gives you one too: a small server in Dallas that only you use. Boost measures the way through it and takes it when it is the fastest.' ([string][char]0xE774)
     $UI.DalBox = New-STPanel -Margin '0,12,0,0'; [void]$d.Child.Children.Add($UI.DalBox); [void]$all.Children.Add($d)
     if (-not $UI.BoostTimer) {
@@ -17741,7 +19175,7 @@ function New-STBoostCard {
         $UI.BoostTimer.Interval = [TimeSpan]::FromSeconds(1)
         $UI.BoostTimer.Add_Tick({ try { Update-STBoost } catch { $this.Stop(); Show-STError $_ } })
     }
-    Set-STBoostLook; Show-STChecks; Show-STDallas; Set-STRouteMap; Set-STBoostPc; if ($UI.Loaded.BoostGames) { Update-STBoostGames }
+    Set-STBoostLook; Show-STChecks; Show-STMatches; Show-STDallas; Set-STRouteMap; Set-STBoostPc; if ($UI.Loaded.BoostGames) { Update-STBoostGames }
     return $all
 }
 # The map: before the boost the straight line to the region that is picked, afterwards every measured route with its cities.
@@ -17757,11 +19191,12 @@ function Set-STRouteMap([switch]$Busy) {
     if (-not $to) { $m.Say = $(if ($name) { "Press Boost to see the way to $name" } elseif ($code) { 'Press Boost to find the nearest Fortnite server' } else { 'Press Boost to find the nearest server' }); $l = New-Object ShadowFx.RouteLine; $l.Add($you, $me.Lat, $me.Lon, -1); [void]$lines.Add($l) }
     elseif (-not $b) { $m.Say = "Press Boost to see the way to $name"; $l = New-Object ShadowFx.RouteLine; $l.Add($you, $me.Lat, $me.Lon, -1); $l.Add($name, $to.Lat, $to.Lon, -1); [void]$lines.Add($l) }
     else {
-        foreach ($k in @(@('Normal', 'Normal route'), @('Warp', 'Cloudflare route'), @('Dallas', 'Your Dallas server'))) {
+        foreach ($k in @(@('Normal', 'Normal route'), @('Warp', 'Cloudflare route'), @('Dallas', 'Your Dallas server'), @('Relay', $(if ($b.Via.Two) { 'Shadow relay, two routes' } else { 'Shadow relay' })))) {
             $q = $b[$k[0]]; if (-not $q) { continue }
             $l = New-Object ShadowFx.RouteLine; $l.Name = $k[1]; $l.Ms = $q.Ping; $l.Use = ($b.Use -eq $k[0]); $l.Add($you, $me.Lat, $me.Lon, -1)
             if ($k[0] -eq 'Normal') { foreach ($s in $b.Way) { if ((Get-STKm $s $to) -gt 80 -and (Get-STKm $s $me) -gt 80) { $l.Add($s.Name, $s.Lat, $s.Lon, $s.Ms) } } }
             elseif ($k[0] -eq 'Warp') { if ($b.Entry) { $l.Add("Cloudflare, $($b.Entry.Name)", $b.Entry.Lat, $b.Entry.Lon, -1) } }
+            elseif ($k[0] -eq 'Relay') { $l.Add("Shadow relay, $($b.Via.City)", $b.Via.Lat, $b.Via.Lon, $b.Via.Hop) }
             else { $l.Add('Your server, Dallas', 32.8, -96.8, $b.Hop) }
             $l.Add($name, $to.Lat, $to.Lon, $q.Ping); [void]$lines.Add($l)
         }
@@ -17888,7 +19323,8 @@ function Show-STBoostParts($Parts, [array]$Advice) {
 }
 # The tweaks belong to the boost: what is still off comes first, once per start of the app.
 function Switch-STBoost {
-    if ($UI.Boost) { Stop-STBoostUi; return }
+    if ($UI.Boost -and -not $UI.Rec) { Stop-STBoostUi; return }
+    if (-not (Test-STNoTest)) { return }
     $ids = @(Get-STPingTweaks)
     if ($ids.Count -and -not $UI.BoostAsked -and $ST.Hw.IsAdmin) {
         $UI.BoostAsked = $true
@@ -17907,18 +19343,54 @@ function Find-STGameUi {
         $UI.BoostSay.Text = "Found: $($x.Name) plays on $($x.Ip)$(if ($x.City) { " near $($x.City)" }). Play your match to the end, then press Boost: every route is measured to this server."
     }
 }
-function Start-STBoostUi([string]$To = '') {
+# Before and after, with measured numbers only.
+function Get-STBoostGain($B) {
+    $n = $B.Normal; $u = $B[$B.Use]; if ($B.Use -eq 'Normal' -or $n.Ping -lt 0) { return }
+    $o = @(); if ($n.Ping - $u.Ping -ge 0.5) { $o += '{0:N0} ms less' -f [Math]::Max(1.0, $n.Ping - $u.Ping) }; if ($n.Jitter - $u.Jitter -ge 0.5) { $o += 'steadier' }; if ($n.Loss -gt $u.Loss) { $o += 'fewer lost answers' }
+    return ('Before: {0:N0} ms. Now: {1:N0} ms.' -f $n.Ping, $u.Ping) + $(if ($o.Count) { " That is $($o -join ', ')." })
+}
+# What a relay needs to know: where the signed list is, and the booster key that was made for this PC. An admin key opens the booster, but it opens no relay.
+function Get-STRelayPass {
+    $k = ''; $pc = ''; try { $pc = Get-STPcCode; if ($v = Get-STAIValue 'Booster') { $k = Get-STKeyText (Unprotect-STText $v) } } catch { Write-STLog "boost: key: $($_.Exception.Message)" }
+    return @{ Url = $Global:STUpdateUrl; Public = $Global:STUpdatePublic; Pc = $pc; Key = $k; Two = [bool]$UI.BoostTwo }
+}
+function Start-STMatchLog { $x = $UI.Match; if ($x -and $UI.Boost -and -not $UI.MatchLog) { $UI.MatchLog = @{ At = Get-Date; T = $UI.Boost.Totals; Name = $x.Name; City = $x.City; Use = $(if ($x.Out) { 'Normal' } else { [string]$UI.BoostInfo.Use }) } } }
+# ----- Your last matches. Each one is a line of text: start, game, city, route, minutes, ping, jitter, percent without an answer, spikes.
+function Save-STMatch {
+    $m = $UI.MatchLog; $UI.MatchLog = $null; if (-not $m -or -not $UI.Boost) { return }
+    $t = $UI.Boost.Totals; $d = @(for ($i = 0; $i -lt 6; $i++) { $t[$i] - $m.T[$i] })
+    # A server is switched off when the match is over. The checks after that say nothing about the match.
+    $l = @($UI.Boost.Last()); $k = 0; while ($k -lt $l.Count -and $l[$l.Count - 1 - $k] -lt 0) { $k++ }; $all = $d[0] - $k; $lost = [Math]::Max(0.0, $d[1] - $k)
+    if ($all -lt 120 -or $all -le $lost) { return }
+    $line = "$($m.At.ToString('s'))|$($m.Name)|$($m.City)|$($m.Use)|" + ('{0:0}|{1:0.0}|{2:0.0}|{3:0.0}|{4:0}' -f ((Get-Date) - $m.At).TotalMinutes, ($d[2] / ($all - $lost)), ($d[4] / [Math]::Max(1.0, $d[5])), (100 * $lost / $all), $d[3])
+    Save-STUiPref @{ Matches = [string[]]@(@(@((Get-STUiPref).Matches) + $line) | Where-Object { $_ } | Select-Object -Last 40) }; Show-STMatches
+}
+function Show-STMatches {
+    $p = $UI.MatchBox; if (-not $p) { return }; $p.Children.Clear(); $names = @{ Normal = 'normal route'; Warp = 'Cloudflare route'; Dallas = 'your Dallas server'; Relay = 'Shadow relay' }
+    $all = @(@((Get-STUiPref).Matches) | Where-Object { $_ } | ForEach-Object { $a, $n, $c, $u, $min, $ms, $j, $no, $s = ([string]$_).Split('|'); [pscustomobject]@{ At = [datetime]$a; Name = $n; City = $c; Use = $u; Min = [int]$min; Ms = [double]$ms; Jit = [double]$j; No = [double]$no; Spk = [int]$s } })
+    if (-not $all.Count) { [void]$p.Children.Add((New-STText 'No match yet. A match counts from 2 minutes on.' 13 'Muted' -Wrap)); return }
+    foreach ($g in @($all | Group-Object City | Sort-Object Count -Descending)) {
+        # The same place on different routes: that is the honest answer to what a route is worth.
+        $by = @($g.Group | Group-Object Use | ForEach-Object { $x = $_.Group; [pscustomobject]@{ Name = $names[[string]$_.Name]; N = $_.Count; Ms = ($x | Measure-Object Ms -Average).Average; Spk = 60 * ($x | Measure-Object Spk -Sum).Sum / [Math]::Max(1, ($x | Measure-Object Min -Sum).Sum) } } | Sort-Object Ms)
+        [void]$p.Children.Add((New-STText "$(if ($g.Name) { "Near $($g.Name)" } else { 'Unknown city' }): $(@($by | ForEach-Object { '{0} {1:N0} ms on average, {2:N0} spikes an hour, {3} match{4}' -f $_.Name, $_.Ms, $_.Spk, $_.N, $(if ($_.N -ne 1) { 'es' }) }) -join '; ')." 13 'Text' -Wrap -Margin '0,0,0,4'))
+    }
+    [void]$p.Children.Add((New-STRows @($all | Sort-Object At -Descending | Select-Object -First 10 | ForEach-Object { , @($_.At.ToString('MMM d, h:mm tt'), ('{0}{1}: {2:N0} ms, jitter {3:N1} ms, {4:N1}% without an answer, {5} spike{6}, {7} minutes, {8}' -f $_.Name, $(if ($_.City) { " near $($_.City)" }), $_.Ms, $_.Jit, $_.No, $_.Spk, $(if ($_.Spk -ne 1) { 's' }), $_.Min, $names[$_.Use])) })))
+}
+function Start-STBoostUi([string]$To = '', [bool]$Fresh = $false) {
     $region = $UI.BoostRegion; if ($To) { $region = $To }
     $UI.BoostInfo = $null; Set-STBoostLook $true; Show-STBoostParts $null @(); Set-STRouteMap -Busy
     $UI.BoostSay.Text = 'Measuring. Your connection can stop for a few seconds.'
-    Invoke-STCall 'Start-STBoost' @($region, (Get-STDallasCode), [bool](Get-STUiPref).WarpTerms) 'Shadow Booster looks for the fastest route...' {
+    Invoke-STCall 'Start-STBoost' @($region, (Get-STDallasCode), [bool](Get-STUiPref).WarpTerms, $Fresh, (Get-STRelayPass)) 'Shadow Booster looks for the fastest route...' {
         param($r, $err)
         if ($err) { Set-STBoostLook; Set-STRouteMap; $UI.BoostSay.Text = "Not boosted. $err"; return }
         $b = $r.Result; $place = $b.Place; $UI.BoostInfo = $b
         $UI.Boost = New-Object ShadowRoute $b.To, $b.Port; $UI.Boost.Home = [string]$b.Gate
         $UI.Boost.Start(); $UI.BarPeek = (Get-Date).AddSeconds(6); $UI.BoostBase = [double]$b[$b.Use].Ping; $UI.FindAt = (Get-Date).AddSeconds(40); $UI.BoostWorse = $false; $UI.BoostAt = $UI.BoostFixAt = Get-Date; $UI.BoostDown = $false; $UI.BoostTimer.Start()
-        $names = [ordered]@{ Normal = 'Your normal route'; Warp = 'Cloudflare route'; Dallas = 'Your Dallas server' }
+        $names = [ordered]@{ Normal = 'Your normal route'; Warp = 'Cloudflare route'; Dallas = 'Your Dallas server'; Relay = "Shadow relay$(if ($b.Via) { " in $($b.Via.City)$(if ($b.Via.Two) { ', two routes at once' })" })" }
         $say = @("Boost is on for $place. Keep Shadow Tweaks open while you play; you can minimize it.")
+        if ($x = Get-STBoostGain $b) { $say += $x }
+        if ($UI.BoostTwo -and $b.Relays -gt 1 -and $b.Relay -and -not $b.Via.Two) { $say += 'Two routes at once did not come up on this PC, so the relay is used over one route.' }
+        if ($b.Again) { $say += "Quick start: this route was the fastest one on $(([datetime]$b.Again).ToString('MMM d, h:mm tt')), and it was measured again just now. Press Find a faster route to measure all of them." }
         if ($b.Asked) { $say += "$($b.Asked) does not answer right now, so this is the nearest place that does." }
         if ($b.Better) { $say += 'Lower ping: {0} answers in {1:N0} ms, {2} in {3:N0} ms. If your game lets you choose, pick that region in the game and here.' -f $b.Better.Place, $b.Better.Ms, $place, $b.Better.Mine }
         foreach ($k in $names.Keys) {
@@ -17926,22 +19398,23 @@ function Start-STBoostUi([string]$To = '') {
             if ($b.Why[$k]) { $say += "$($names[$k]) could not be used: $($b.Why[$k])" }
         }
         if ($b.Use -ne 'Normal') { $say += 'If a game does not let you in, press Stop boost: a few games do not allow such a route.' }
-        elseif ($b.Warp -or $b.Dallas) { $say += 'Your normal route is the fastest one, so nothing was changed.' }
+        elseif ($b.Again -or $b.Warp -or $b.Dallas -or $b.Relay) { $say += 'Your normal route is the fastest one, so nothing was changed.' }
         elseif (-not $b.Why.Count) { $say += 'Only one route could be measured. Add another route to compare: Cloudflare, or your own Dallas server below.' }
         if ($b.Advice.Count) { $say += [string]$b.Advice[0] }
         $UI.BoostSay.Text = $say -join "`n"
         Show-STBoostParts $b.Parts $b.Advice; Set-STRouteMap; Show-STChecks; Show-STDallas
-        Set-STBoostLook; Set-STStatus "Shadow Booster is on: $place."
+        Set-STBoostLook; Set-STStatus "Shadow Booster is on: $place."; if ($b.Relays -gt 1) { $UI.BoostTwoBox.Visibility = 'Visible' }; if ($b.NeedKey) { $UI.BoostKeyGo.Visibility = 'Visible' }
+        if ($b.Again) { $UI.BoostAgain.Visibility = 'Visible'; Invoke-STCall 'Get-STBoostChecks' @($b) 'Checking 10 things that raise your ping...' { param($r, $err) if ($UI.BoostInfo -and -not $err) { $UI.BoostInfo.Checks = @($r.Result); Show-STChecks } } }
         if ($UI.BoostRam) { Invoke-STCall 'Clear-STStandby' @() 'Clearing memory...' { param($r, $err) if ($err) { Write-STLog "boost: memory: $err" } } }
         if ($b.Terms -and -not $UI.TermsAsked) {
             $UI.TermsAsked = $true
-            Show-STModal -Title 'Use the Cloudflare route too?' -Text "Cloudflare WARP is installed, but its terms were never accepted, so this route could not be measured.`n`nThe terms: cloudflare.com/application/terms`nPrivacy: cloudflare.com/application/privacypolicy`n`nWith the button below you accept them, and Shadow Booster connects and measures again." -Ok 'I accept, boost again' -Cancel 'Not now' -OnOk { Save-STUiPref @{ WarpTerms = $true }; if ($UI.Boost) { $UI.Boost.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop() }; Start-STBoostUi }
+            Show-STModal -Title 'Use the Cloudflare route too?' -Text "Cloudflare WARP is installed, but its terms were never accepted, so this route could not be measured.`n`nThe terms: cloudflare.com/application/terms`nPrivacy: cloudflare.com/application/privacypolicy`n`nWith the button below you accept them, and Shadow Booster connects and measures again." -Ok 'I accept, boost again' -Cancel 'Not now' -OnOk { Save-STUiPref @{ WarpTerms = $true }; if ($UI.Boost) { $UI.Boost.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop() }; Start-STBoostUi '' $true }
         }
     }
 }
 function Stop-STBoostUi {
     $b = $UI.Boost; if (-not $b) { return }
-    $b.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop()
+    Save-STMatch; $b.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop()
     $sum = 'Boost is off. It ran for {0:N0} minutes' -f ((Get-Date) - $UI.BoostAt).TotalMinutes
     if ($b.Average -ge 0) { $sum += (' with {0:N0} ms on average, {1} spike(s) and {2} time(s) without an answer.' -f $b.Average, $b.Spikes, $b.Lost) } else { $sum += '.' }
     $w = Get-STBoostWhere $b; if ($w) { $sum += "`n$w" }
@@ -17950,15 +19423,17 @@ function Stop-STBoostUi {
     Invoke-STCall 'Stop-STBoost' @() 'Putting your normal route back...' { param($r, $err) Set-STBoostLook; if ($err) { $UI.BoostSay.Text += "`n$err" } }
 }
 function Repair-STBoostUi {
-    $b = $UI.BoostInfo; $UI.BoostFixAt = (Get-Date).AddHours(1)
+    $b = $UI.BoostInfo; $UI.BoostFixAt = (Get-Date).AddHours(1); Save-STMatch
     Invoke-STCall 'Repair-STBoost' @($b.Region, $b.Use) 'No answer. Shadow Booster looks for another way...' {
         param($r, $err)
         $UI.BoostFixAt = (Get-Date).AddSeconds(30); if (-not $UI.Boost) { return }
         if ($err) { $UI.BoostSay.Text = "Boost is on, but the server does not answer. $err"; return }
-        $x = $r.Result; $b = $UI.BoostInfo; $was = $b.Use; $b.Use = $x.Use; $on = "Boost is on for $($b.Place)."
+        $x = $r.Result
+        if ($x.Gone) { $UI.BoostDown = $false; $UI.BoostFixAt = (Get-Date).AddMinutes(2); $UI.BoostSay.Text = 'Boost is on. The server of your last match is closed, so its ping cannot be shown. Your route stays as it is.'; return }
+        $b = $UI.BoostInfo; $was = $b.Use; $b.Use = $x.Use; $on = "Boost is on for $($b.Place)."
         if ($x.To) { $UI.Boost.Move($x.To, $x.Port); $b.To = $x.To; $b.Port = $x.Port; $UI.BoostBase = [double]$b[$b.Use].Ping; $UI.Match = $null; $UI.MatchSeen = ''; $UI.BoostMatch.Visibility = 'Collapsed' }
         $UI.BoostDown = -not $x.To; $UI.BarUntil = (Get-Date).AddSeconds(8)
-        if ($was -ne $x.Use) { $on += " The $(if ($was -eq 'Warp') { 'Cloudflare route' } else { 'Dallas server' }) stopped answering, so you are on your normal route now." }
+        if ($was -ne $x.Use) { $on += " The $(@{ Warp = 'Cloudflare route'; Dallas = 'Dallas server'; Relay = 'Shadow relay' }[[string]$was]) stopped answering, so you are on your normal route now." }
         $UI.BoostSay.Text = $(if ($x.To) { $on } else { 'Boost is on, but there is no internet right now. It goes on by itself as soon as it is back.' })
         Set-STRouteMap
     }
@@ -18010,7 +19485,7 @@ function Update-STBar {
         $was = [double]$UI.BoostBase; $c = '#3DDC97'; if ($ms -lt 0) { $c = '#FF6B7D' } elseif ($was -ge 0 -and $ms -gt $was + [Math]::Max(5.0, $was * 0.25)) { $c = '#FFB774' }
         $t.Dot.Fill = $t.Ping.Foreground = Get-STBrush $c; $UI.Bar.Content.BorderBrush = Get-STRes 'Accent'
         $t.Place.Text = $(if ($UI.Match) { Get-STMatchPlace $UI.Match } else { [string]$b.Place }); $t.Ping.Text = $(if ($ms -ge 0) { '{0:N0} ms' -f $ms } elseif ($l.Count) { 'no answer' } else { 'measuring' })
-        $t.Route.Text = [string]@{ Normal = 'your normal route'; Warp = 'Cloudflare route'; Dallas = 'your Dallas server' }[[string]$b.Use]
+        $t.Route.Text = [string]@{ Normal = 'your normal route'; Warp = 'Cloudflare route'; Dallas = 'your Dallas server'; Relay = 'Shadow relay' }[$(if ($UI.Match.Out) { 'Normal' } else { [string]$b.Use })]
         if (-not $UI.Bar.IsVisible) { $UI.Bar.Show() }
         # A game that keeps itself on top gets in front of the bar when it is clicked. This puts the bar back, without taking the keyboard.
         $UI.Bar.Topmost = $false; $UI.Bar.Topmost = $true
@@ -18027,13 +19502,14 @@ function Find-STMatchUi {
         $x = $r.Result; if (-not $x -or -not $UI.Boost) { return }
         if ($x.Seen) { $UI.MatchSeen = [string]$x.Seen; $UI.FindAt = (Get-Date).AddSeconds(30); return }
         # The two looks that name a new server must follow each other.
-        $UI.MatchSeen = ''; if ($x.None) { return }
-        $UI.FindAt = (Get-Date).AddMinutes(2); if ($x.Same) { return }
-        $UI.Match = $x; Save-STUiPref @{ Game = $x.Code }
+        $UI.MatchSeen = ''; if ($x.None) { Save-STMatch; return }
+        $UI.FindAt = (Get-Date).AddMinutes(2); if ($x.Same) { Start-STMatchLog; return }
+        Save-STMatch; $UI.Match = $x; Save-STUiPref @{ Game = $x.Code }
         # The ping is measured to this server from now on, and its first answers are the new normal.
         if ($x.To) { $UI.Boost.Move($x.To, $x.Port); $UI.BoostBase = -1.0 }
+        Start-STMatchLog
         $UI.BarUntil = (Get-Date).AddSeconds(8); $UI.BoostAgain.Visibility = 'Visible'
-        $UI.BoostMatch.Text = "Your match: $(Get-STMatchPlace $x), address $($x.Ip). " + $(if ($x.To -eq $x.Ip) { 'The ping here and in the bar is the one to this server now.' } elseif ($x.To) { 'It answers no ping, so the ping here and in the bar is the one to the last stop before it.' } else { 'Nothing there answers a test, so the ping stays the one to the place you picked.' }) + ' After the match, press Find a faster route: every route is then measured to this server.'
+        $UI.BoostMatch.Text = "Your match: $(Get-STMatchPlace $x), address $($x.Ip). " + $(if ($x.To -eq $x.Ip) { 'The ping here and in the bar is the one to this server now.' } elseif ($x.To) { 'It answers no ping, so the ping here and in the bar is the one to the last stop before it.' } else { 'Nothing there answers a test, so the ping stays the one to the place you picked.' }) + ' After the match, press Find a faster route: every route is then measured to this server.' + $(if ($x.Out) { ' This server is not in the networks the relay carries, so your match runs over your normal route.' })
         $UI.BoostMatch.Visibility = 'Visible'; Update-STBar
     }
 }
@@ -18070,7 +19546,7 @@ function Show-STBoostGames($r, $err) {
     $w = $UI.BoostStrip; if (-not $w) { return }; $w.Children.Clear()
     $all = @(); if ($r -and -not $err) { $all = @($r.Result | Where-Object { $_.Exists }) }
     # The bar also comes up for a game of this list that runs in a window.
-    $UI.BarGames = @($Global:STQosGames + @($all | ForEach-Object { $_.Exe }) | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) } | Select-Object -Unique)
+    Set-STGameNames $all
     # The online games everybody plays come first. The strip stays short: "Any game" covers the rest.
     $list = @($all | Sort-Object @{ Expression = { $Global:STQosGames -notcontains [IO.Path]::GetFileName($_.Exe) } }, Name | Select-Object -First 11)
     if (@($list | ForEach-Object { $_.Exe }) -notcontains $UI.BoostGame) { $UI.BoostGame = '' }
@@ -18117,7 +19593,8 @@ function Update-STBoost {
     Update-STBar
     # A match that runs gets its real server into the bar. Asked again every few minutes, because every match has another one.
     if ($UI.AutoFind -and $UI.BarGame -and $ST.Hw.IsAdmin -and -not $UI.Running -and (Get-Date) -gt $UI.FindAt) { Find-STMatchUi }
-    if ($UI.Current -ne 'Network') { return }
+    # Five graphs a second cost a game something, and nobody looks at them then: the bar shows the ping.
+    if ($UI.Current -ne 'Network' -or ($UI.BarGame -and -not $UI.Win.IsActive)) { return }
     $UI.BoostWhere.Text = Get-STBoostWhere $b
     $t = $UI.BoostTiles; $now = $l[$l.Count - 1]; $good = [double[]]@($l | ForEach-Object { [Math]::Max(0.0, $_) })
     if ($UI.RouteMap) { $UI.RouteMap.Ping = $now }
@@ -18134,7 +19611,7 @@ function Add-STHomeUsage($pg) {
     $w = New-STWrap; $w.Tag = 'full'
     [void]$pg.Wraps.Add($w)
     [void]$pg.Body.Children.Add($w)
-    $w.ToolTip = 'Updates every second while this page is open and Shadow Tweaks is the active window. In a game nothing here runs.'
+    $w.ToolTip = 'Updates every second while this page is open and Shadow Tweaks is the active window. In a game only the processor temperature is read, once every 5 seconds.'
     $UI.Gauges = New-STTiles $w @(@('Cpu', 'Processor', 0xE950, '#F036D8', 100), @('Gpu', 'Graphics', 0xE7F4, '#A855FF', 100), @('Ram', 'Memory', 0xE964, '#F36BE6', 100), @('Disk', 'Drive', 0xEDA2, '#8B5CFF', 100), @('Net', 'Network', 0xE701, '#3DDC97', 0), @('Proc', 'Processes', 0xE8FD, '#F036D8', 0))
 }
 function Add-STHomeSpecs($pg) {
@@ -18437,6 +19914,7 @@ function Update-STFilterNow {
     $UI.FkWarn.Text = $warn; $UI.FkWarn.Visibility = $(if ($warn) { 'Visible' } else { 'Collapsed' })
 }
 function Set-STFilterFromUi {
+    if (-not (Test-STNoTest)) { return }
     $v = Get-STFilterUi; if (-not $v) { return }
     if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Open Shadow Tweaks as administrator to change Windows settings.'; return }
     Invoke-STCall 'Set-STFilterPref' @($v[0], $v[1]) 'Saving your key repeat...' { param($r, $err) if ($err) { Show-STError $err } }
@@ -18518,6 +19996,7 @@ function Update-STQueueText {
     if ($q) { $UI.QueueNowText.Text = "Now: MouseDataQueueSize = $($q.Mouse), KeyboardDataQueueSize = $($q.Kb) (Windows uses 100 when they are not set)." }
 }
 function Set-STQueueFromUi {
+    if (-not (Test-STNoTest)) { return }
     if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Open Shadow Tweaks as administrator to change driver settings.'; return }
     $m = [int]$UI.QueueSel.Mouse; $k = [int]$UI.QueueSel.Kb
     Invoke-STCall 'Set-STQueuePref' @($m, $k) 'Saving your polling rates...' { param($r, $err) if ($err) { Show-STError $err } }
@@ -18529,14 +20008,15 @@ function Set-STQueueFromUi {
 # ----- Overclock guides: what no Windows setting can do -----
 # First match counts. Text: what this processor allows, then gentle, medium and strong.
 $Global:STCpuOc = @(
-    @('Ryzen.*(9\d{3}X3D)', 'Unlocked. Its speed is set by heat and voltage, so Curve Optimizer helps the most.', 'PBO: Advanced, limits on Auto, Curve Optimizer all cores Negative 10', 'the same with Negative 20 and Boost Override +100 MHz', 'Negative 30 and Boost Override +200 MHz'),
-    @('Ryzen.*(X3D)', 'AMD locked its clocks. Curve Optimizer still works in most BIOSes: less voltage, less heat, and it holds its boost longer.', 'Curve Optimizer all cores Negative 10', 'Negative 20', 'Negative 30'),
-    @('Ryzen \d (5|7|8|9)\d{3}', 'Unlocked. Precision Boost Overdrive (PBO) lets it boost by itself, which beats a fixed clock in games.', 'PBO: Advanced, limits on Auto, Curve Optimizer all cores Negative 10', 'the same with Negative 20 and Boost Override +100 MHz', 'Negative 30 and Boost Override +200 MHz'),
+    @('Ryzen.*(9\d{3}X3D)', 'Unlocked. Its speed is set by heat and voltage, so Curve Optimizer helps the most.', 'PBO: Advanced, limits on Auto, Curve Optimizer all cores Negative 10', 'the same with Negative 20 and Boost Override +100 MHz', 'Boost Override +200 MHz, and Negative 30 only core by core: one weak core is enough to crash'),
+    @('Ryzen.*(X3D)', 'AMD locked its clocks. Curve Optimizer still works in most BIOSes: less voltage, less heat, and it holds its boost longer.', 'Curve Optimizer all cores Negative 10', 'Negative 20', 'Negative 30, but core by core: one weak core is enough to crash'),
+    @('Ryzen \d (5|7|8|9)\d{3}', 'Unlocked. Precision Boost Overdrive (PBO) lets it boost by itself, which beats a fixed clock in games.', 'PBO: Advanced, limits on Auto, Curve Optimizer all cores Negative 10', 'the same with Negative 20 and Boost Override +100 MHz', 'Boost Override +200 MHz, and Negative 30 only core by core: one weak core is enough to crash'),
     @('Ryzen \d 3\d{3}', 'Unlocked, but this generation has no Curve Optimizer. The gain is small.', 'PBO: Enabled', 'PBO: Enabled with Boost Override +100 MHz', 'Boost Override +200 MHz'),
     @('Ryzen', 'Unlocked. This generation gains the most from fast memory.', 'PBO or Core Performance Boost: Enabled', 'memory profile (XMP or DOCP) on', 'a fixed all-core clock, 100 MHz at a time'),
-    @('1[34]th Gen.*(K|KF|KS)$|i[579]-1[34]\d{3}K', 'Unlocked, but Intel had to fix damage from too much voltage on these. First update the BIOS to microcode 0x12B or newer. More clock is not worth the risk here.', 'Intel Default Settings: Performance profile, memory profile (XMP) on', 'the Extreme profile, if your board offers it for this processor', 'stop here: do not raise voltage or ratios'),
+    @('1[34]th Gen.*(K|KF|KS)$|i[579]-1[34]\d{3}K', 'Unlocked, but Intel had to fix damage from too much voltage on these. First update the BIOS to microcode 0x12F or newer. More clock is not worth the risk here.', 'Intel Default Settings: Performance profile, memory profile (XMP) on', 'the Extreme profile, if your board offers it for this processor', 'stop here: do not raise voltage or ratios'),
     @('Ultra \d 2\d{2}K', 'Unlocked. Intel''s 200S Boost raises the clocks between the chip''s parts and the memory, and keeps the warranty.', 'memory profile (XMP) on', '200S Boost: Enabled', 'the same with P-core ratio +1'),
     @('i[3579]-\d{4,5}K|i[79]-\d{4,5}X', 'Unlocked, on a Z-series board.', 'memory profile (XMP) on, Multi-Core Enhancement on Auto', 'P-core ratio +1 on all cores, voltage on Adaptive', 'ratio +2, only with strong cooling'),
+    @('1[34]th Gen|i[3579]-1[34]\d{3}', 'Intel locked its clocks, and it had to fix damage from too much voltage on this generation. First update the BIOS to microcode 0x12F or newer.', 'memory profile (XMP) on', 'Intel Default Settings: Performance profile', 'nothing more: more power is not worth the risk here'),
     @('Intel|Core|Pentium|Celeron', 'Intel locked its clocks: only K and KF processors can be overclocked. Memory and power limits still help.', 'memory profile (XMP) on', 'long power limit (PL1) as high as the short one (PL2), if your cooler can take it', 'nothing more: the clock itself cannot be raised'))
 function Get-STCpuOc {
     if ($ST.Hw.IsLaptop) { return @('', 'Laptop makers lock the processor''s clocks and voltage, and heat is the limit. These raise its real speed:', 'the maker''s performance mode, plugged in', 'the back raised or a cooling pad, clean fans', 'fresh thermal paste, if you have opened a laptop before') }
@@ -18553,7 +20033,7 @@ function New-STBiosButton {
 }
 function New-STCpuOcCard {
     $x = @(Get-STCpuOc)
-    $card = New-STCard $(if ($ST.Hw.IsLaptop) { 'More real speed' } else { 'Overclock in the BIOS' }) "$($ST.Hw.Cpu). The clock itself can only be raised in the BIOS. Programs that do it from Windows need a kernel driver, and anti-cheats block those." ([string][char]0xE950)
+    $card = New-STCard $(if ($ST.Hw.IsLaptop) { 'More real speed' } else { 'Overclock in the BIOS' }) "$($ST.Hw.Cpu). The BIOS is the place for a full overclock. $(if ([ShadowCpu.Chip]::HasCurve -and -not $ST.Hw.IsLaptop) { 'The Ryzen overclock below sets the most useful part of it, the Curve Optimizer, from Windows.' } else { 'Windows itself cannot raise the clock of this processor.' })" ([string][char]0xE950)
     if ($x.Count -gt 4) {
         [void]$card.Child.Children.Add((New-STBullet $x[1] ([string][char]0xE946)))
         $n = 1
@@ -18565,6 +20045,111 @@ function New-STCpuOcCard {
     [void]$w.Children.Add((New-STButton 'BIOS guide' 'Ghost' { Show-STPage 'BIOS' } $null ([string][char]0xE7C3) '0,12,8,0'))
     [void]$card.Child.Children.Add($w)
     return $card
+}
+# ----- Processor: temperature and test (5.5) -----
+function Get-STHeatText {
+    if (-not [ShadowCpu.Chip]::CanRead) { return 'Shadow Tweaks cannot read the temperature of this processor. It reads Intel processors and AMD Ryzen.' }
+    $u = $UI.Usage; $deg = "$([char]176)C"; $s = $UI.Pawn
+    if ($u -and $u.Temp -gt 0) {
+        $t = '{0:N0} {2} now. The highest since you opened Shadow Tweaks is {1:N0} {2}, games included.' -f $u.Temp, $u.TempMax, $deg
+        $l = [ShadowCpu.Chip]::Limit
+        if ($l -gt 0 -and $u.Hot -ge 30) { $t += " It spent $(if ($u.Hot -ge 120) { "$([int]($u.Hot / 60)) minutes" } else { "$([int]$u.Hot) seconds" }) at its limit of $l $deg and slowed itself down there. That does not break it, but in a game it costs FPS: clean the fans and the cooler, and check that air can get in." }
+        elseif ($l -gt 0) { $t += " It slows itself down at $l $deg, so that is $(if ($u.TempMax -le $l - 10) { 'fine' } else { 'warm, but it still runs at full speed' })." }
+        return $t
+    }
+    if (-not $s) { return 'Looking for a reading...' }
+    if ($s.Driver -and $s.Mods) { return "The driver is there, but the processor gave no reading. Restart the PC and look again. An anti-cheat such as FACEIT can also keep the driver closed. If nothing helps, remove PawnIO $($s.Driver) in Windows Settings under Apps and get it here again." }
+    return 'Windows has no way of its own to read the temperature of the processor, so every program that shows it needs a driver. Get the free driver PawnIO here, and the temperature shows up on this page, on Home and on the Live monitor. The Ryzen overclock below uses the same driver.'
+}
+function Show-STHeat($r, $err) {
+    if ($err) { $UI.HeatText.Text = $err; return }
+    $UI.Pawn = $s = $r.Result
+    $UI.HeatText.Text = Get-STHeatText
+    $UI.HeatGet.Visibility = $(if (($s.Driver -and $s.Mods) -or -not [ShadowCpu.Chip]::CanRead) { 'Collapsed' } else { 'Visible' }); $UI.HeatOut.Visibility = $(if ($s.Own) { 'Visible' } else { 'Collapsed' })
+}
+function Start-STPawn {
+    if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Open Shadow Tweaks as administrator to install the processor driver.'; return }
+    Show-STModal -Title 'Get the processor driver?' -Text ("PawnIO is a free, open-source driver by namazso. FanControl and LibreHardwareMonitor use it too. It is signed, it only runs parts its author has signed, and it works with Memory integrity on.`n`n" +
+        "Shadow Tweaks downloads it (3.5 MB) from its author's page on GitHub, checks that it is exactly the file it knows, and installs it.`n`n" +
+        "Read this first: the FACEIT anti-cheat refuses to start with old versions of this driver. Shadow Tweaks gets version 2.2.0, and FACEIT players report that it works. No problem with Fortnite is known, but Epic has not said anything about this driver, so nobody can promise it. If a game complains, press Remove the driver here and restart the PC.") -Ok 'Download and install' -OnOk {
+        Invoke-STCall 'Install-STPawn' @() 'Installing the processor driver...' { param($r, $err) if ($err) { Show-STMessage 'The driver was not installed' $err; return }; Show-STHeat $r $null; Start-STRescan }
+    }
+}
+function Add-STCpuTools($pg) {
+    $sec = New-STSection $pg 'Temperature and stability' 'How hot your processor gets, and whether it makes mistakes after an overclock.' $pg.Top
+    $sec.Wrap.Tag = 'half'
+    $c = New-STCard 'Processor temperature' 'A processor that gets too hot slows itself down, and your FPS drop with it.' ([string][char]0xE9CA)
+    $UI.HeatText = New-STText (Get-STHeatText) 13 'Text' -Wrap -Margin '0,10,0,0'
+    $w = New-STWrap -Margin '0,12,0,0'
+    $UI.HeatGet = New-STButton 'Get the driver' 'Primary' { try { Start-STPawn } catch { Show-STError $_ } } $null ([string][char]0xE896) '0,0,10,8'
+    $UI.HeatOut = New-STButton 'Remove the driver' 'Ghost' { Invoke-STCall 'Uninstall-STPawn' @() 'Removing the processor driver...' { param($r, $err) if ($err) { Show-STMessage 'The driver was not removed' $err; return }; Show-STHeat $r $null; Start-STRescan } } $null ([string][char]0xE74D) '0,0,10,8'
+    foreach ($b in $UI.HeatGet, $UI.HeatOut) { $b.Visibility = 'Collapsed'; [void]$w.Children.Add($b) }
+    foreach ($x in $UI.HeatText, $w) { [void]$c.Child.Children.Add($x) }
+    [void]$sec.Wrap.Children.Add($c)
+
+    $c = New-STCard 'Processor test' 'Every core works through sums whose results are known, first alone and then all together. A wrong result means too little voltage or too much clock.' ([string][char]0xE9D9)
+    $UI.CpuTestText = New-STText 'Run it after every step of an overclock. Close your games first. The fans get loud, and the PC can crash if the overclock is too much, so save your work.' 13 'Text' -Wrap -Margin '0,10,0,0'
+    $w = New-STWrap -Margin '0,12,0,0'
+    $UI.CpuTestGo = New-STButton 'Test, 3 minutes' 'Primary' { try { Switch-STCpuTest 3 } catch { Show-STError $_ } } $null ([string][char]0xE768) '0,0,10,8'
+    $UI.CpuTestLong = New-STButton "Long test, $(6 * ([ShadowFx.Live]::Cores + 3)) minutes" 'Ghost' { try { Switch-STCpuTest (6 * ([ShadowFx.Live]::Cores + 3)) } catch { Show-STError $_ } } $null '' '0,0,10,8'
+    $UI.CpuSpeedGo = New-STButton 'Measure speed' 'Ghost' { Invoke-STCall 'Measure-STCpu' (Get-STCpuMasks) 'Measuring your processor for 8 seconds...' { param($r, $err) if ($err) { Show-STMessage 'Not measured' $err } else { Show-STCpuSpeed $r.Result } } } $null ([string][char]0xEC4A) '0,0,10,8'
+    foreach ($b in $UI.CpuTestGo, $UI.CpuTestLong, $UI.CpuSpeedGo) { [void]$w.Children.Add($b) }
+    foreach ($x in $UI.CpuTestText, $w) { [void]$c.Child.Children.Add($x) }
+    [void]$sec.Wrap.Children.Add($c)
+    Add-STOnShow $pg { param($p) Invoke-STCall 'Get-STPawnState' @() 'Looking for the processor driver...' { param($r, $err) Show-STHeat $r $err } }
+}
+# One place of the processor for each core, all places, and the core each place belongs to. Fast cores come first.
+function Get-STCpuMasks {
+    $of = [int[]]@([ShadowFx.Live]::CoreOf | Select-Object -First 64)
+    $all = [uint64[]]@(for ($i = 0; $i -lt $of.Count; $i++) { [uint64][Math]::Pow(2, $i) })
+    $first = [uint64[]]@(for ($c = 0; $c -lt [ShadowFx.Live]::Cores; $c++) { $i = [Array]::IndexOf($of, $c); if ($i -ge 0) { $all[$i] } })
+    return @($first, $all, $of)
+}
+function Switch-STCpuTest([int]$Minutes) {
+    if ($UI.CpuTest) { [ShadowCpu.Test]::Stop = $true; return }
+    $m = Get-STCpuMasks
+    $n = $m[0].Count + 3; $each = [int][Math]::Max(5, $Minutes * 60 / $n)
+    $UI.CpuTest = @{ At = Get-Date; Cores = $m[0].Count; Min = $Minutes; Max = 0.0; Secs = $n * $each }
+    [ShadowCpu.Test]::Start($m[0], $m[1], $m[2], $each)
+    $UI.CpuTestGo.Content = 'Stop'; $UI.CpuTestLong.Visibility = $UI.CpuSpeedGo.Visibility = 'Collapsed'
+    if (-not $UI.CpuTestTimer) {
+        $UI.CpuTestTimer = New-Object System.Windows.Threading.DispatcherTimer; $UI.CpuTestTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+        $UI.CpuTestTimer.Add_Tick({ try { Update-STCpuTest } catch { Show-STError $_ } })
+    }
+    $UI.CpuTestTimer.Start(); Update-STCpuTest
+}
+# The cores with a wrong result, as "core 3 and core 7".
+function Get-STCpuBad { $b = [ShadowCpu.Test]::Bad; return (@(for ($i = 0; $i -lt $b.Count; $i++) { if ($b[$i]) { "core $($i + 1)" } }) -join ' and ') }
+function Update-STCpuTest {
+    $x = $UI.CpuTest; $bad = Get-STCpuBad; $heat = ''
+    if ($UI.Usage -and $UI.Usage.Temp -gt 0) { if ($UI.Usage.Temp -gt $x.Max) { $x.Max = $UI.Usage.Temp }; $heat = ' {0:N0} {1}C now, highest {2:N0} {1}C.' -f $UI.Usage.Temp, [char]176, $x.Max }
+    if ([ShadowCpu.Test]::On -and -not $bad) {
+        $n = [ShadowCpu.Test]::At; $what = 'All cores work together.'; if ($n -ge 0) { $what = "Core $($n + 1) of $($x.Cores) works alone." }
+        $UI.CpuTestText.Text = "$what $([Math]::Min(99, [int](100 * ((Get-Date) - $x.At).TotalSeconds / $x.Secs)))% done, no mistakes so far.$heat"
+        return
+    }
+    # One mistake is enough: the test ends there.
+    $cut = [ShadowCpu.Test]::Part -lt 1; [ShadowCpu.Test]::Stop = $true; $UI.CpuTestTimer.Stop(); $UI.CpuTest = $null
+    $UI.CpuTestGo.Content = 'Test, 3 minutes'; $UI.CpuTestLong.Visibility = $UI.CpuSpeedGo.Visibility = 'Visible'
+    $on = @($Global:STCoSteps.Keys | Where-Object { $UI.State[$_].On })
+    if ($bad) {
+        $UI.CpuTestText.Text = "Your processor made a mistake on $bad.$heat " + $(if ($on.Count) { "$($ST.ById[$on[0]].Name) is turned off again. Try one step lower." } else { 'Without an overclock here, look in the BIOS: undo the Curve Optimizer, the overclock or the memory profile (XMP, EXPO) there, one after the other.' })
+        if ($on.Count) { Start-STApply @(@{ Id = $on[0]; On = $false }) -Must }
+        return
+    }
+    if ($cut) { $UI.CpuTestText.Text = "Stopped. No mistakes until then.$heat"; return }
+    $UI.CpuTestText.Text = "No mistakes in $($x.Min) minutes.$heat Looking whether Windows noticed any hardware errors..."
+    Invoke-STCall 'Get-STHwErrors' @($x.At) 'Looking for hardware errors...' {
+        param($r, $err, $heat)
+        if ($r -and [int]$r.Result) { $UI.CpuTestText.Text = "No wrong results, but Windows logged $([int]$r.Result) hardware error(s) during the test. That is a processor or memory at its limit: go one step down.$heat"; return }
+        $UI.CpuTestText.Text = "No mistakes$(if (-not $err) { ', and Windows logged no hardware errors' }).$heat That is a good sign, not a proof: a weak spot can take 6 minutes on one core to show, and programs with AVX load it in another way. Only days of games without a crash are a proof."
+    } $heat
+}
+function Show-STCpuSpeed($s) {
+    $t = 'Speed: {0:N0} points with one core, {1:N0} with all cores.' -f $s.One, $s.All
+    if ($s.Was) { $t += ' The first time ({0}) it was {1:N0} and {2:N0}, so {3:+0.0;-0.0;0.0}% and {4:+0.0;-0.0;0.0}%. Under 2% is chance.' -f $s.Was.Date, $s.Was.One, $s.Was.All, (100 * ($s.One / $s.Was.One - 1)), (100 * ($s.All / $s.Was.All - 1)) }
+    else { $t += ' Measure again after an overclock to see what it brought.' }
+    $UI.CpuTestText.Text = $t
 }
 function Add-STInputOc($pg) {
     $sec = New-STSection $pg 'Mouse and keyboard overclock' 'More reports per second and less waiting inside the device. These settings live in the device itself, so its own app changes them. Measure with Start test at the top.'
@@ -18940,7 +20525,7 @@ function Add-STNetScan($pg) {
     $b = New-STButton 'Scan again' 'Ghost' { Update-STNetScan } $null ([string][char]0xE72C) '0,12,0,0'
     $b.HorizontalAlignment = 'Left'
     [void]$card.Child.Children.Add($b)
-    [void]$sec.Wrap.Children.Add($card)
+    [void]$sec.Wrap.Children.Add($card); $UI.Spots.scan = $card
 
     $fc = New-STCard 'Find my ping spikes' 'Pings your router and the internet together for 90 seconds, twice a second, and tells you where the spikes start and why: 2.4 GHz, a weak signal, scans and the app behind them, an old driver, a change of access point, your own downloads, or something behind your router.' ([string][char]0xE9D9)
     $b = New-STButton 'Start (90 seconds)' 'Primary' { Invoke-STCall 'Test-STSpikes' @() 'Looking for ping spikes...' { param($r, $err) Show-STSpikes $r.Result $err } } $null ([string][char]0xE768) '0,12,0,0'
@@ -18948,7 +20533,7 @@ function Add-STNetScan($pg) {
     [void]$fc.Child.Children.Add($b)
     $UI.SpikePanel = New-STPanel
     [void]$fc.Child.Children.Add($UI.SpikePanel)
-    [void]$sec.Wrap.Children.Add($fc)
+    [void]$sec.Wrap.Children.Add($fc); $UI.Spots.spike = $fc
 
     $sp = New-STCard 'Bufferbloat and speed test' 'Measures your speed and how much your ping rises while the connection is full. A big rise is bufferbloat: the lag spikes you get when someone streams, uploads or downloads.' ([string][char]0xE9D9)
     [void]$sp.Child.Children.Add((New-STText 'Takes about 20 seconds and uses up to 350 MB of data, through Cloudflare''s public speed test servers. Pause downloads and streams first for a fair result.' 12 'Faint' -Wrap -Margin '0,8,0,0'))
@@ -18959,20 +20544,22 @@ function Add-STNetScan($pg) {
     [void]$sp.Child.Children.Add($UI.SpeedStatus)
     $UI.SpeedPanel = New-STPanel
     [void]$sp.Child.Children.Add($UI.SpeedPanel)
-    [void]$sec.Wrap.Children.Add($sp)
+    [void]$sec.Wrap.Children.Add($sp); $UI.Spots.speed = $sp
 
     $tips = New-STSection $pg 'Router settings for the lowest ping' 'Bufferbloat happens inside the router, so the real fix is a router setting. Windows settings cannot stop the router''s buffer from filling up.' $pg.Bottom -Full
     $tc = New-STCard 'What to change on your router' '' ([string][char]0xE839)
     foreach ($t in @(
-        'Turn on SQM (Smart Queue Management). Routers call it Smart Queue, Adaptive QoS, Bandwidth control, or QoS with fq_codel or CAKE. Set its limits to about 90% of your measured download and upload speeds, then test again here.',
+        'Turn on SQM (Smart Queue Management). Routers call it Smart Queue, Adaptive QoS, Bandwidth control, or QoS with fq_codel or CAKE. Set its limits to about 90% of your measured download and upload speeds, then test again here. Take CAKE when you can choose. Does your speed fall far below the limit? Then the router is too slow for it: take FQ-CoDel.',
         'If the router has a gaming QoS or device priority list, put this PC first. Keep WMM on in its Wi-Fi settings: without it no packet can go first on Wi-Fi.',
-        'Use a cable to the router. If you cannot, use 5 GHz or 6 GHz, a mesh point near the PC, or a powerline adapter as a last resort.',
-        'Router Wi-Fi: a channel few neighbors use, 80 MHz width on 5 GHz, 20 MHz on 2.4 GHz, and WPA2-AES or WPA3 security.',
-        'Update the router firmware, and avoid cheap Wi-Fi extenders: each hop adds delay.',
+        'Use a cable to the router. If you cannot, use 5 GHz or 6 GHz, a mesh point near the PC that has its own cable to the router, or a powerline adapter as a last resort. A mesh point without a cable sends everything twice through the air, which adds ping.',
+        'Router Wi-Fi: a channel few neighbors use (on 5 GHz 36 to 48 or 149 to 161. The ones between must go silent when they hear radar), 80 MHz width on 5 GHz, 20 MHz on 2.4 GHz, and WPA2-AES or WPA3 security.',
+        'Update the router firmware, and avoid cheap Wi-Fi extenders: each hop adds delay. A router whose processor is at 100% while you test adds ping too: turn off what you do not use there, such as traffic statistics.',
         'Pause game launcher downloads, cloud backups and streams on other devices during ranked matches.')) {
         [void]$tc.Child.Children.Add((New-STBullet $t))
     }
-    [void]$tips.Wrap.Children.Add($tc)
+    [void]$tc.Child.Children.Add((New-STText 'Your router shows its own processor load, its firmware and who is connected. This button opens its page in your browser. The password is often on a sticker on the router.' 12.5 'Muted' -Wrap -Margin '0,12,0,0'))
+    $b = New-STButton 'Open my router' 'Ghost' { try { Open-STRouter } catch { Show-STError $_ } } $null ([string][char]0xE8A7) '0,10,0,0'; $b.HorizontalAlignment = 'Left'; [void]$tc.Child.Children.Add($b)
+    [void]$tips.Wrap.Children.Add($tc); $UI.Spots.router = $tc
     Add-STOnShow $pg { param($p) if (-not $UI.Loaded.Scan) { $UI.Loaded.Scan = $true; Update-STNetScan } }
 }
 function Show-STSpikes($s, $err) {
@@ -18984,14 +20571,15 @@ function Show-STSpikes($s, $err) {
         $rt = 'not measured'; if ($s.Router -ge 0) { $rt = "$($s.Router) ms" }
         [void]$p.Children.Add((New-STRows @(@('Usual ping', "$($s.Ping) ms to the internet, router $rt"), @('Highest ping', "$($s.Max) ms"), @('Lost', "$($s.Lost) of $($s.Sent)"), @('Spikes', "$($s.Spikes) over $($s.Ping + 20) ms or lost", $c))))
     }
-    Add-STFindings $p $s.Findings
-    $ids = @($s.Findings | ForEach-Object { $_[2] } | Where-Object { $_ -and (Test-STCanApply $_) } | Select-Object -Unique)
-    if ($ids.Count) {
-        $b = New-STButton "Turn on what helps ($($ids.Count))" 'Primary' { Show-STApplyList 'Against your ping spikes' @($this.Tag) } $ids '' '0,12,0,0'
-        $b.HorizontalAlignment = 'Left'
-        [void]$p.Children.Add($b)
-    }
+    Add-STFindings $p $s.Findings; Add-STFindFix $p $s.Findings
     Set-STStatus 'Ping spike test finished.'
+}
+function Add-STFindFix($Panel, $List) {
+    $ids = @($List | ForEach-Object { $_[2] } | Where-Object { $_ -and (Test-STCanApply $_) } | Select-Object -Unique)
+    if (-not $ids.Count) { return }
+    $b = New-STButton "Turn on what helps ($($ids.Count))" 'Primary' { Show-STApplyList 'What helps your connection' @($this.Tag) } $ids '' '0,12,0,0'
+    $b.HorizontalAlignment = 'Left'
+    [void]$Panel.Children.Add($b)
 }
 function Update-STNetScan { Invoke-STCall 'Get-STNetScan' @() 'Scanning your connection (a few seconds)...' { param($r, $err) Show-STNetScan $r.Result $err } }
 function Show-STNetScan($s, $err) {
@@ -19037,7 +20625,12 @@ function Show-STNetScan($s, $err) {
     if (@($s.Dns).Count) { [void]$rows.Add(@('DNS servers', (@($s.Dns) -join ', '))) }
     [void]$p.Children.Add((New-STRows @($rows)))
     [void]$p.Children.Add((New-STText 'WHAT IT MEANS' 10.5 'Faint' 'SemiBold' -Margin '0,12,0,0'))
-    Add-STFindings $p $s.Findings
+    Add-STFindings $p $s.Findings; Add-STFindFix $p $s.Findings
+    if ($UI.SigTimer) { Switch-STSignal }
+    if ($w) {
+        $UI.SigBtn = New-STButton 'Signal meter' 'Ghost' { try { Switch-STSignal } catch { Show-STError $_ } } $null '' '0,12,14,0'; $UI.SigText = New-STText 'Shows the signal once a second for 2 minutes. Turn the antenna or move the PC and watch the number.' 12.5 'Muted' -Wrap -Margin '0,18,0,0'
+        $sw = New-STWrap; [void]$sw.Children.Add($UI.SigBtn); [void]$sw.Children.Add($UI.SigText); [void]$p.Children.Add($sw)
+    }
     Set-STStatus 'Connection scan finished.'
 }
 
@@ -19050,7 +20643,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/5.4";
+    public string Agent = "ShadowTweaks/5.8";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -19118,7 +20711,7 @@ try {
     foreach ($ph in $phases) {
         if ($S.Stop) { break }
         $S.Phase = $ph.Name
-        $lat = New-Object System.Collections.ArrayList
+        $lat = New-Object System.Collections.ArrayList; $miss = 0
         $xfer = [bool]$ph.Url
         $sw = [Diagnostics.Stopwatch]::StartNew()
         if ($xfer) { $sp.Start([string]$ph.Url, [bool]$ph.Up, 4, [long]$ph.Cap, [int]$ph.Chunk) }
@@ -19128,7 +20721,7 @@ try {
             if ($xfer -and $b1 -lt 0 -and $t -ge 1.0) { $b1 = $sp.Bytes; $t1 = $t }
             $rtt = -1.0
             try { $r = $ping.Send([string]$S.Host, 1000); if ($r.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) { $rtt = [double]$r.RoundtripTime } } catch { }
-            if ($rtt -ge 0 -and (-not $xfer -or $t -ge 1.0)) { [void]$lat.Add($rtt) }
+            if (-not $xfer -or $t -ge 1.0) { if ($rtt -ge 0) { [void]$lat.Add($rtt) } else { $miss++ } }
             $S.Live = $rtt
             $S.Progress = [int](100 * ($done + [math]::Min($t, $ph.Secs)) / $total)
             if ($xfer) {
@@ -19158,7 +20751,7 @@ try {
         $x = @($lat | Sort-Object)
         $med = -1.0; if ($x.Count) { $med = [double]$x[[int][math]::Floor(($x.Count - 1) / 2)] }
         $S[$ph.Name + 'Ms'] = $med
-        $S[$ph.Name + 'N'] = $x.Count
+        $S[$ph.Name + 'N'] = $x.Count; $S[$ph.Name + 'Lost'] = $miss; if ($x.Count) { $S[$ph.Name + 'Max'] = [double]$x[-1] }
         $done += $ph.Secs
     }
     $S.Progress = 100
@@ -19171,6 +20764,7 @@ finally {
 '@
 function Start-STSpeed {
     if ($UI.Speed) { $UI.Speed.S.Stop = $true; $UI.SpeedStatus.Text = 'Stopping...'; return }
+    if ($UI.Trying -or ($UI.Rec -and -not $UI.Rec.M)) { Show-STMessage 'Another test is running' 'Wait until it is done, because two tests at once disturb each other.'; return }
     if (-not ('ShadowSpeed' -as [type])) { Add-Type -IgnoreWarnings -TypeDefinition $Global:STSpeedCode }
     $base = 'https://speed.cloudflare.com'; if ($env:SHADOW_SPEED_URL) { $base = $env:SHADOW_SPEED_URL.TrimEnd('/') }
     $hostName = '1.1.1.1'; if ($env:SHADOW_PING_HOST) { $hostName = $env:SHADOW_PING_HOST }
@@ -19223,6 +20817,7 @@ function Update-STSpeed {
     $stopped = [bool]$S.Stop -and -not ($S.Progress -ge 100)
     Stop-STSpeed
     Show-STSpeed $S $stopped
+    if ($UI.Rec) { if ($stopped -and -not $S.Error) { $S.Error = 'it was stopped' }; Save-STRecord $S }
 }
 function Show-STSpeed($S, [bool]$Stopped) {
     $p = $UI.SpeedPanel
@@ -19233,15 +20828,16 @@ function Show-STSpeed($S, [bool]$Stopped) {
     $idle = [double]$S.idleMs
     $rise = { param($ms) if ($idle -lt 0 -or $null -eq $ms -or [double]$ms -lt 0) { return $null }; return [math]::Max(0, [math]::Round([double]$ms - $idle)) }
     $dr = & $rise $S.downMs; $ur = & $rise $S.upMs
-    $fmt = { param($ms, $r) if ($null -eq $ms -or [double]$ms -lt 0) { return 'no answer' }; $t = "$([math]::Round([double]$ms)) ms"; if ($null -ne $r) { $t += " (+$r ms)" }; return $t }
+    $fmt = { param($ms, $r, $k) if ($null -eq $ms -or [double]$ms -lt 0) { return 'no answer' }; $t = "$([math]::Round([double]$ms)) ms"; if ($null -ne $r) { $t += " (+$r ms)" }; if ($null -ne $S["${k}Max"]) { $t += ", highest $([math]::Round($S["${k}Max"])) ms" }; if ($S["${k}Lost"]) { $t += ", $($S["${k}Lost"]) lost" }; return $t }
     $col = { param($r) if ($null -eq $r) { return 'Faint' }; if ($r -lt 30) { return 'Good' }; if ($r -lt 60) { return 'Warn' }; return 'Bad' }
     $rows = @(
         @('Normal ping', $(if ($idle -ge 0) { "$([math]::Round($idle)) ms to $($S.Host)" } else { 'no answer (ping may be blocked)' })),
         @('Download', $(if ($S.downMbps) { "$($S.downMbps) Mbps" } else { '-' })),
-        @('Ping while downloading', (& $fmt $S.downMs $dr), (& $col $dr)),
+        @('Ping while downloading', (& $fmt $S.downMs $dr 'down'), (& $col $dr)),
         @('Upload', $(if ($S.upMbps) { "$($S.upMbps) Mbps" } elseif ($S.upError) { "not measured: $($S.upError)" } else { '-' })),
-        @('Ping while uploading', (& $fmt $S.upMs $ur), (& $col $ur)))
+        @('Ping while uploading', (& $fmt $S.upMs $ur 'up'), (& $col $ur)))
     [void]$p.Children.Add((New-STRows $rows))
+    if (@('downN', 'upN' | Where-Object { $null -ne $S[$_] -and $S[$_] -lt 10 }).Count) { [void]$p.Children.Add((New-STText 'Only a few pings came back while the line was full, so take the numbers with care and test again.' 12 'Muted' -Wrap -Margin '0,6,0,0')) }
     $worst = @(@($dr, $ur) | Where-Object { $null -ne $_ } | Sort-Object -Descending)
     if (-not $worst.Count) { [void]$p.Children.Add((New-STText 'Ping did not answer during the test, so bufferbloat could not be graded. Your speeds are above.' 12.5 'Muted' -Wrap -Margin '0,10,0,0')); return }
     $UI.LoadRise = [double]$worst[0]; Show-STChecks
@@ -19250,8 +20846,8 @@ function Show-STSpeed($S, [bool]$Stopped) {
     $row = New-STPanel 'Horizontal' -Margin '0,12,0,0'
     [void]$row.Children.Add((New-STText $g 34 $gc 'SemiBold' -Margin '0,0,16,0'))
     $msg = @{
-        'A+' = 'Excellent. Your ping barely moves when the connection is full.'
-        'A'  = 'Very good. Small rises under load that you will hardly notice.'
+        'A+' = 'Excellent. Your ping barely moves when the connection is full. You do not need SQM or QoS.'
+        'A'  = 'Very good. Small rises under load that you will hardly notice. You do not need SQM or QoS.'
         'B'  = 'Good, but downloads or streams can add some lag. Router SQM would make it steadier.'
         'C'  = 'Bufferbloat: expect lag spikes when someone downloads or streams. Turn on SQM on your router (see Router settings below).'
         'D'  = 'Heavy bufferbloat. Games will lag whenever the connection is busy. Turn on SQM on your router.'
@@ -19260,6 +20856,8 @@ function Show-STSpeed($S, [bool]$Stopped) {
     $tx.MaxWidth = 760; $tx.VerticalAlignment = 'Center'
     [void]$row.Children.Add($tx)
     [void]$p.Children.Add($row)
+    # A little less than the line can do: the packets then wait in the router, where SQM sorts them, and not in the modem.
+    if ($worst[0] -ge 30 -and $S.downMbps -and $S.upMbps) { [void]$p.Children.Add((New-STText ('Your numbers for the router: turn on SQM, Smart Queue or QoS and set download to {0:0.#} Mbps and upload to {1:0.#} Mbps. That is 90% of what was just measured. Pick CAKE or FQ-CoDel when it lets you choose. Then test again. Does the ping still rise? Take 5% less.' -f (0.9 * $S.downMbps), (0.9 * $S.upMbps)) 13 'Text' -Wrap -Margin '0,10,0,0')) }
 }
 
 # ---------------------------------------------------------------------------
@@ -21647,13 +23245,15 @@ $Global:STGameGuides = @(
         'Window Mode: Fullscreen.',
         'Rendering Mode: Performance - Lower Graphical Fidelity. It gives the most FPS and the lowest delay on every PC. DirectX 12 looks better: only for a strong PC, when looks matter more to you.',
         'NVIDIA Reflex Low Latency: On + Boost.',
-        'Frame Rate Limit: Unlimited. If the picture tears, set it to your monitor''s refresh rate.',
+        'Frame Rate Limit: Unlimited. If the picture tears, set it to your monitor''s refresh rate. If your FPS jumps up and down, set a number your PC can hold in a busy fight.',
+        'Matchmaking Region (Game, Language and Region): your nearest place, not Auto. "Which Fortnite region is the fastest for you?" on the Network page finds it.',
+        'Net Debug Stats (Game UI, HUD): On while you test. You then see your ping and your lost packets in a match.',
         'View Distance: Medium or Far. Textures: to fit your video memory. Shadows, Effects and Post Processing: Low.',
         '3D Resolution: 100%. If the FPS is still too low, go down 10% at a time, as Epic advises.',
         'Motion Blur: Off. Show FPS: On while you test.',
         'On DirectX 12, the first matches after an update stutter while shaders are built. Judge smoothness after that.')
        Key = @(, @('refresh', 'Fortnite in Performance mode can run far above 144 FPS.'))
-       Notes = @() },
+       Notes = @(, @('Info', 'Tournaments need Secure Boot, TPM 2.0 and IOMMU (VT-d on Intel) since February 2026. Normal matches do not. The BIOS page shows if Secure Boot and the TPM are on.')) },
     @{ Id = 'apex'; Name = 'Apex Legends'; Exe = 'r5apex'
        About = 'Source engine on DirectX 11 or 12. Fights are fast, so steady frame times matter more than looks.'
        Settings = @(
@@ -21970,7 +23570,7 @@ $Global:STBiosGuide = [ordered]@{
         @('Warn', 'Precision Boost Overdrive (PBO) and Curve Optimizer: optional extra speed with good cooling. Negative curve values can crash games, so change one step at a time and test.'))
     'Intel Core processors' = @(
         @('', 'XMP: turn on Profile 1 so memory runs at its rated speed.'),
-        @('Bad', '13th and 14th gen Core i5, i7 and i9: update the BIOS to Intel microcode 0x12B or newer and use the Intel Default Settings profile. Older microcode can damage these processors over time.'),
+        @('Bad', '13th and 14th gen Core i5, i7 and i9: update the BIOS to Intel microcode 0x12F or newer (0x12B is the least) and use the Intel Default Settings profile. Older microcode can damage these processors over time.'),
         @('', 'Turbo Boost and Turbo Boost Max 3.0: Enabled. Intel Speed Shift (HWP): Enabled, so the processor changes speed in microseconds.'),
         @('', 'Resizable BAR: Enabled, with Above 4G Decoding on and CSM off. Intel Arc graphics need it.'),
         @('', 'C-states: leave them on Auto. Turning them off adds heat and power use for very little gain.'),
@@ -22064,12 +23664,14 @@ function Get-STBiosChecks($s) {
         if ($r.Count -gt 0) { [void]$rows.Add(@('Memory sticks', "$($r.Count) x, $ch", $cc)) }
     }
     $cpu = [string]$hw.Cpu
-    if ($cpu -match 'i[579]-1[34]\d{3}' -and -not $hw.IsLaptop) {
+    # Model 183 is the kind that can damage itself. An i5-13400 or 14500 often is another one with a similar name.
+    if ($cpu -match 'i[579]-1[34]\d{3}' -and -not $hw.IsLaptop -and [ShadowCpu.Chip]::Model -eq 183) {
         $mc = [long]$s.Microcode
         if ($mc -gt 0) {
             $hex = '0x{0:X}' -f $mc
-            if ($mc -ge 0x12B) { [void]$rows.Add(@('Intel microcode', "$hex (fixed version)", 'Good')) }
-            else { [void]$rows.Add(@('Intel microcode', "$hex (too old)", 'Bad')); [void]$find.Add(@('Bad', "Your processor runs microcode $hex. Intel's fix for 13th and 14th gen instability is 0x12B or newer: update your BIOS soon, because older microcode can damage the processor over time.")) }
+            if ($mc -ge 0x12F) { [void]$rows.Add(@('Intel microcode', "$hex (fixed version)", 'Good')) }
+            elseif ($mc -ge 0x12B) { [void]$rows.Add(@('Intel microcode', "$hex (main fix; 0x12F is newer)", 'Good')) }
+            else { [void]$rows.Add(@('Intel microcode', "$hex (too old)", 'Bad')); [void]$find.Add(@('Bad', "Your processor runs microcode $hex. Intel's fix for 13th and 14th gen instability is 0x12B, better 0x12F or newer: update your BIOS soon, because older microcode can damage the processor over time.")) }
         }
     }
     if (-not $find.Count) { [void]$find.Add(@('Good', 'Everything Shadow Tweaks can see from Windows looks right. Check Resizable BAR in your graphics driver app.')) }
@@ -22092,11 +23694,11 @@ $Global:STScriptPath = $PSCommandPath
 $Global:STScriptDir = $PSScriptRoot
 
 # Small choices about the panel itself (kept apart from the backups).
-function Get-STUiPref { try { $f = Join-Path $ST.Data 'ui.json'; if (Test-Path -LiteralPath $f) { return ([IO.File]::ReadAllText($f) | ConvertFrom-Json) } } catch { }; return $null }
+function Get-STUiPref { if ($UI.PrefMem) { return $UI.PrefMem }; try { $f = Join-Path $ST.Data 'ui.json'; if (Test-Path -LiteralPath $f) { return ([IO.File]::ReadAllText($f) | ConvertFrom-Json) } } catch { }; return $null }
 function Save-STUiPref([hashtable]$P) {
     $old = Get-STUiPref
     if ($old) { foreach ($x in $old.PSObject.Properties) { if (-not $P.ContainsKey($x.Name)) { $P[$x.Name] = $x.Value } } }
-    try { if (-not (Test-Path -LiteralPath $ST.Data)) { [void](New-Item -ItemType Directory -Force -Path $ST.Data) }; [IO.File]::WriteAllText((Join-Path $ST.Data 'ui.json'), ($P | ConvertTo-Json)) } catch { }
+    try { if (-not (Test-Path -LiteralPath $ST.Data)) { [void](New-Item -ItemType Directory -Force -Path $ST.Data) }; [IO.File]::WriteAllText((Join-Path $ST.Data 'ui.json'), ($P | ConvertTo-Json)); $UI.PrefMem = $null } catch { $UI.PrefMem = [pscustomobject]$P }
 }
 # The colors of the app, in the order of Palette.Theme in the drawing code.
 $Global:STColors = [ordered]@{ Purple = '#C43CF0'; Blue = '#3C7BFF'; Red = '#FF3B4E'; Green = '#2FC97E' }
@@ -22104,7 +23706,7 @@ $Global:STColors = [ordered]@{ Purple = '#C43CF0'; Blue = '#3C7BFF'; Red = '#FF3
 $Global:STThemes = 'Galaxy', 'Stars', 'Astronaut', 'Ocean', 'Aurora'
 # Works at once: the new picture is drawn beside the old one and takes its place.
 function Set-STTheme([int]$No) {
-    if (-not $UI.SpaceSwitch.IsChecked) { $UI.SpaceSwitch.IsChecked = $true; Set-STSpace $true }
+    if (-not $UI.SpaceSwitch.IsChecked) { $UI.SpaceSwitch.IsChecked = $true; [ShadowFx.Cosmos]::Look = $No; Set-STSpace $true }
     Save-STUiPref @{ Look = $Global:STThemes[$No]; Space = $true }
     [ShadowFx.Cosmos]::Choose($No, $UI.Win.Dispatcher)
     Show-STThemePick; Set-STStatus "Theme: $($Global:STThemes[$No])"
@@ -22117,6 +23719,7 @@ function Set-STColorTheme([string]$Name) {
     $UI.ColorPop.IsOpen = $false
     if ($Name -eq @($Global:STColors.Keys)[[ShadowFx.Palette]::Theme]) { return }
     if ($UI.Boost) { Show-STMessage 'Boost is on' 'Stop Boost first, then change the color. Shadow Tweaks opens again for that, and your boosted route would end.'; return }
+    if ($UI.Rest -and -not $UI.Rest.Off) { Show-STMessage 'Programs are resting' 'Press "Put everything back" on the Processes page first, then change the color. Shadow Tweaks opens again for that.'; return }
     Save-STUiPref @{ Color = $Name }
     $UI.Recolor = $true; Set-STStatus "Changing the color to $($Name.ToLower())..."
 }
@@ -22134,6 +23737,8 @@ function Update-STColorTheme {
     $UI.NextUntil = (Get-Date).AddSeconds(40); $UI.NextApp = Start-STAgain
 }
 function Set-STSpace([bool]$On) {
+    # The pictures of a theme take a processor core for a second or two, so they are only made when they are shown.
+    if ($On -and -not [ShadowFx.Cosmos]::Ready) { [ShadowFx.Cosmos]::Choose([ShadowFx.Cosmos]::Look, $UI.Win.Dispatcher) }
     $UI.Sky.Visibility = $UI.Trail.Visibility = $(if ($On) { 'Visible' } else { 'Collapsed' })
     [ShadowFx.CardLook]::Space($On)
     $UI.SideSky.Visibility = $UI.Sky.Visibility
@@ -22163,6 +23768,7 @@ function Initialize-STWindow {
     [ShadowFx.TweakCard]::LinkStyle = Get-STRes 'Link'
     # Lite visuals: on by itself when Windows has no graphics acceleration, otherwise the choice made here.
     $gfx = 2; try { $gfx = [System.Windows.Media.RenderCapability]::Tier -shr 16 } catch { }
+    Set-STGameNames @(); $UI.RestAuto = [bool]$pref.RestAuto; $UI.RestPick = [string]$pref.RestPick
     $lite = ($gfx -eq 0); if ($pref -and $null -ne $pref.Lite) { $lite = [bool]$pref.Lite }
     if ($gfx -lt 2) { [ShadowFx.Scene]::MaxFps = 30 }
     [ShadowFx.Scene]::SetLite($lite)
@@ -22202,10 +23808,10 @@ function Initialize-STWindow {
     $UI.LoadCore = New-Object ShadowFx.CoreScene
     $UI.LoadCore.Set(0.04, '', 'STARTING')
     [void]$UI.LoadHost.Children.Add($UI.LoadCore)
-    $win.Add_SourceInitialized({ [ShadowFx.Fx]::RoundWindow($UI.Win) })
+    $win.Add_SourceInitialized({ [ShadowFx.Fx]::RoundWindow($UI.Win); [ShadowFx.Fx]::AtShutdown($UI.Win, { Stop-STAtShutdown }) })
     # Nothing here should cost a game anything: live numbers and moving pictures stop when another window is active.
-    $win.Add_Deactivated({ Set-STUsageOn $false })
-    $win.Add_Activated({ if ($UI.Ready -and $UI.Current) { Start-STUsage $UI.Current } })
+    $win.Add_Deactivated({ Set-STUsageOn $false; Stop-STPoll; Set-STSpin $UI.SpinRot $false })
+    $win.Add_Activated({ if ($UI.Ready -and $UI.Current) { Start-STUsage $UI.Current }; if ($UI.Busy) { Set-STSpin $UI.SpinRot $true } })
     $UI.BtnMin.Add_Click({ $UI.Win.WindowState = 'Minimized' })
     $UI.BtnMax.Add_Click({ if ($UI.Win.WindowState -eq 'Maximized') { $UI.Win.WindowState = 'Normal' } else { $UI.Win.WindowState = 'Maximized' } })
     $UI.BtnClose.Add_Click({ $UI.Win.Close() })
@@ -22219,6 +23825,7 @@ function Initialize-STWindow {
     # Taller when the screen has room, and never bigger than the screen (small laptops).
     if (-not $UI.Snapshot) {
         $wa = [System.Windows.SystemParameters]::WorkArea
+        $win.MinHeight = [Math]::Min($win.MinHeight, $wa.Height); $win.MinWidth = [Math]::Min($win.MinWidth, $wa.Width)
         if ($wa.Height -ge 1000) { $win.Height = 960; $win.Width = 1400 }
         if ($win.Width -gt $wa.Width - 24) { $win.Width = [Math]::Max($win.MinWidth, $wa.Width - 24) }
         if ($win.Height -gt $wa.Height - 24) { $win.Height = [Math]::Max($win.MinHeight, $wa.Height - 24) }
@@ -22239,14 +23846,15 @@ function Initialize-STWindow {
     $win.Dispatcher.Add_UnhandledException({ $_.Handled = $true; Show-STError $_.Exception })
     # A change that is half done should finish first, so its backup and undo stay complete.
     $win.Add_Closing({
+        $Global:Sync.Stop = $true
         if ($UI.Boost) { Stop-STBoostUi; $UI.CloseWhenDone = $true; $_.Cancel = $true; Set-STStatus 'Putting your normal route back first. Shadow Tweaks closes by itself when it is done.'; return }
+        if ($UI.Rest -and -not $UI.Rest.Off) { Stop-STRestUi; $UI.CloseWhenDone = $true; $_.Cancel = $true; Set-STStatus 'Putting back what rests first. Shadow Tweaks closes by itself when it is done.'; return }
         $it = $UI.Running
         if (-not $it -or $UI.Snapshot) { return }
         $k = ''; $fn = ''
         if ($it.Job) { $k = [string]$it.Job.Kind; $fn = [string]$it.Job.Fn }
-        $writes = 'Invoke-STClean', 'Remove-STAppx', 'Set-STDns', 'Invoke-STFix', 'New-STRestorePoint', 'Set-STStartupItem', 'Set-STGameOption', 'Remove-STGame', 'Stop-STBgApps', 'Clear-STStandby', 'Disable-STStartupItems',
-                  'Set-STDeviceState', 'Set-STQueuePref', 'Add-STGame', 'Start-STBoost', 'Stop-STBoost', 'Repair-STBoost'
-        if ($k -eq 'apply' -or $k -eq 'undoall' -or ($k -eq 'call' -and $writes -contains $fn)) {
+        # Only what looks at something may be cut off. Everything else finishes first, a driver installation too.
+        if ($k -eq 'apply' -or $k -eq 'undoall' -or ($k -eq 'call' -and ($fn -notmatch '^(Get|Find|Test|Measure)-' -or $fn -in 'Get-STRateTool', 'Find-STGameServer', 'Get-STLineUse'))) {
             $_.Cancel = $true
             $UI.CloseWhenDone = $true
             Set-STStatus 'Finishing the current change first. Shadow Tweaks closes by itself when it is done.'
@@ -22259,10 +23867,23 @@ function Initialize-STWindow {
     $UI.Timer = New-Object System.Windows.Threading.DispatcherTimer
     $UI.Timer.Interval = [TimeSpan]::FromMilliseconds(120)
     $UI.Timer.Add_Tick({ try { Update-STJobs; if (-not $UI.NextApp) { Update-STUpdate }; Update-STColorTheme } catch { Show-STError $_ } })
+    $UI.RestTimer = New-Object System.Windows.Threading.DispatcherTimer; $UI.RestTimer.Interval = [TimeSpan]::FromSeconds(5)
+    $UI.RestTimer.Add_Tick({ try { if ($UI.Ready) { Update-STRestTick } } catch { Write-STLog "rest: $(Get-STWhy $_)" } }); $UI.RestTimer.Start()
     $win.Add_PreviewMouseDown({ $UI.Touched = $true })
     $win.Add_PreviewKeyDown({ $UI.Touched = $true })
 }
 
+# Windows shuts down with the app still open. With Fast Startup a stopped service stays stopped, and the route and paused downloads would wait for the next start of the app.
+# There are only a few seconds. What is not done by then is written down, and the next start does it.
+function Stop-STAtShutdown {
+    $rest = $UI.Rest -and -not $UI.Rest.Off
+    if ($UI.Running -or -not $ST.Hw.IsAdmin -or -not ($UI.Boost -or $rest)) { return }
+    try {
+        Import-STStore
+        if ($rest) { foreach ($n in @($ST.Store['rest'].svc)) { try { if ($n) { (Get-Service -Name $n -ErrorAction Stop).Start() } } catch { } } }
+        if ($UI.Boost) { $UI.Boost.Stop(); $UI.Boost = $null; $UI.BoostTimer.Stop(); Stop-STBoost }
+    } catch { Write-STLog "shutdown: $(Get-STWhy $_)" }
+}
 function Update-STNavFit {
     $col = $UI.SideFoot.Parent
     $need = $UI.Nav.DesiredSize.Height + 14
@@ -22326,6 +23947,7 @@ function Open-STHome($r) {
     Set-STHealth $r.Health
     if ($r.Specs) { Show-STSpecs $r.Specs }
     $UI.Ready = $true
+    Update-STRestGames
     $UI.Nav.IsEnabled = $true
     $UI.Loading.Visibility = 'Collapsed'
     if (-not $UI.Snapshot) { Set-STBootCount 0 }
@@ -22339,7 +23961,7 @@ function Open-STHome($r) {
 }
 # What a tweak page gets on top of its tweak cards.
 $Global:STPageExtras = @{
-    CPU        = { param($pg) Add-STCardFirst $pg 'CPU overclock' (New-STCpuOcCard); Add-STCpuHero $pg }
+    CPU        = { param($pg) Add-STCpuTools $pg; Add-STCardFirst $pg 'CPU overclock' (New-STCpuOcCard); Add-STCpuHero $pg }
     GPU        = { param($pg) Add-STGpuGuide $pg; Add-STGpuHero $pg }
     Input      = { param($pg) Add-STMousePollCard $pg; Add-STInputTools $pg; Add-STInputOc $pg; Add-STInputHero $pg }
     Controller = {
@@ -22351,7 +23973,7 @@ $Global:STPageExtras = @{
     }
     USB        = { param($pg) Add-STUsbTools $pg }
     Display    = { param($pg) Add-STDisplayTools $pg; Add-STMonOcCard $pg }
-    Network    = { param($pg) Add-STBooster $pg; Add-STNetTools $pg; Add-STNetScan $pg; Add-STNetHero $pg; Set-STRouteMap }
+    Network    = { param($pg) Add-STLowPing $pg; Add-STBooster $pg; Add-STNetTools $pg; Add-STNetScan $pg; Add-STNetHero $pg; Set-STRouteMap }
     Processes  = { param($pg) Add-STProcTools $pg }
     Devices    = { param($pg) Add-STDeviceTools $pg }
     Advanced   = { param($pg) Add-STAdvancedTools $pg }
@@ -22433,12 +24055,12 @@ function Step-STSnapshot {
 }
 
 # ----- Keys -----
-# An admin key opens the app on any PC and the code generator. There are four, and none is in this file: one is right when it unlocks the private half below, which is slow on purpose.
-# Every other key is a signature (RSA) of one PC code, so it opens the app on that PC only. This file can check keys, but making one
-# takes the private half of the signing pair, and that is locked once with each admin key (AES, PBKDF2): first the salt, then one box for each admin key.
+# An admin key opens the app on any PC. There are four, and none is in this file, only a fingerprint of each that is slow to make (PBKDF2).
+# Every other key is a signature (RSA) of one PC code, so it opens the app on that PC only. This file can check keys, but nothing in it can make one:
+# that takes the private half of the signing pair, which is only in the app Shadow Keys. A key has 410 letters. Those from before version 5.6 have 205 and a pair of their own.
 # shortcut: checked on this PC only, so someone who edits this script can take the check out; a key server is needed to change that.
-$Global:STSignPublic = '<RSAKeyValue><Modulus>w8016YhPoSeZ3V1euRsnrmMB3r6h9y0K6JxWjNM0CsCTzSIdj5qoBzGDkO9iXOCXCUilFu8ahcoqAAqKVSlM3GA1MBlWDg75jcCJk+SZ13skNw9NLgAs2t5uPoTfjY0iV2EfCWoAP8ZzQZ9tXJlSQAvac9zxOf/Scn+ZCNIcAVs=</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
-$Global:STSignLocked = @('Cs8ib8w03MJIKrfWjd63mw==', '9yWGYXaonqBSQqKFznQXAcyhPk30v/fbB6pm6v6xtvdN0GSEamlXqaozqYvJA1cmuzlvcdoG+obP7wS+VWC9F1BMQpQgwpoCAEeee9OW50+jiKiRVp006jDuI3JgJhKxpusULFfvzmJc1AGUkwumBtXl6LAWA2Oi6OOJJPelyvr2fkKPnKLIHYZmIrEGh7Omjbyej5IfQhzTXz4cK/KmpeVc1rU5z0vvkaW1TQ58Jw770CnSuUA2CRJJbEu1/HY+Ig1P0zQ326Bawc+G4FZ/jFEX68MaolP9r8MG19LkLn+9+wNtUk5ck1Lbzhl0X7b/FIbigBgq9p2Vz7t5oUDZ/5HUqms7vIQkTs9/C0UnpegihZjzWVG/Ra+lxc/RXzZkDDNMPrfwXMSlNjmF77s5Qhyl2Vt+zAIFE5WEjSvEOVHmGeJ7tE/FJ2BIOQ5mnKmFL4+f1iUibveuGcjQRL7Opb5eoGUtb/oFmhKI0s577zbZEcUOCYq4yKbZrVzVptWaivgLtE4zrBBNNpEHKsOtPVEAvDoBDQdPUhVslhmwe6kbvpmqtyB8cSDtPW9vTBv2NMvOyjBeUMx55Mf8pkQo5QpFIUbuhrkHDqulkakByxZBDSWj82HdamtvG8rkRG0HhGZDftWw2OrF7gVD44pIfQTNjJ0bX7fpA6WByeFKz8YlR5V6maMkhlUIcIxzNPjU3ze//KNtkPonWmhQ3r2KDy9ld+/4xeLd4cuORsGvw4zTk6Stkk0H6JEhDDgFnWFvP3Z2vmDu4yQIZTdJmS5qK7ZL7ao8hz2RWPxWEDa5H0asRz5wQrPKk9uY6ixXdQishTdKOnoKyFAKpYNs/FkJHeH+9EyylgRNp93F2TKW576OQvisPZEOSRAb99Wr/t2cSlCtGl2AHDzIxJOIM6Y/PkjSmzYbylO8QyLwRL/EKGfxlsr50t3Gs6iB9ftPiXNXHqRO+s3obeV5iFl5oVBOxWKsE9M1X3fESKFOEXb1hfvo+HngMRHomcPUInTB8mloSJExHkNfcxW4qecHi9sE6K2se50gYifxCKdn5peWL5dynnwNDxu2W6u5aVe0Kb+dFqTOXh1SJ08z9G62HpgJD/j6H9/Xwzu5qVZwtOYvd42R7XODiCAwdz3W/+o0ARLAzwEQ47qW13p4YnrfmEuOsnrXL0vmn/RWPSbEsQjafVE06/2kC+m1lkdTluwifT137P12SPfK78nYqPm4qiJtHg==', 'xLQ6po25ACLulHrsdgNwuFXGfmXpWt4pjh7bNEI9jbUbZJtoUaNxEJ6Egw5dheD1IexsXKc9Zi+DtNQnN2+uF1O4bsPDbJuhMiuuDhUGDAntxoAsVCCN6zxAxITmZGxpHa7UNpO8S60arJv3epA9ksqnIwcQth1VjK3iBWHlYJEVaPfKugfhY10409ANrUVPyF+Q4p0RkTXjd4ryocIT3xEBKzLddDCHSlxcvJmbvL5qrimrBtI0ymoCkpfguxo1QjaruU8HIBfcy/fvDacG8Q4EhdGXQ3ufdtj8BnWnVuFHYgXbEKndzhVg8XrZ6dbvLM8dJ7aEm0li1k1SFHB02H5yVLVtHFcEnPqE+wsvr5L4G45vCvo2ctgBHVzhRFZkf6sXqbtGWRdSm4RYaC0PKQ31KgKpqjlBzSdRuG66cYcLhrih/kpS06bsKmHgrJEJWWRxPb4NOz5i7WtSzJ7zLYjmNTBsrqxYKJIIIfR9G+Pj6vcbJDigZwH1CbCnGa7nTnekSJ/DVSfJsbyY/g/yser9T7T2aWfEBTBtAtGAbAVLl25B4MkHgOqGDIssYVct4xtGQ2KoZcdxqc2qbt5+qzjBCLap7r9gUbkA7g11Uyj19lads4HPo0krCi+5fvH/1OiXamzTilM68/pQvh08PV7EIDqTXZxxvdF/dHgDPxWiaU5i9gF/ijDP8kBtbc79OJ9dVCyLXscWxBhwES9czZThiWuAJprAZxszCj4ocbM/M4yKkY6siddxv4GTFH8xIAHQHk9yfBLATSweilcMleqj02XzDpVNJ2Nq5E946n+eICGNPw7DkhD4I4aQd7zzPT2B9beuOM4daz9s8jOX2AWvN3tlgkPkoanjKNL52dxtPnJx9GZ6uxVnBxaRHSnNp6TqXNsNTP7o+47gIHUpGGbIOwzogRAG40VoE4OuIcrBCTsp9KUViozLKeKYwx3GAIQcyIu4suknMoqbpxzAT4N/IVWdddWMUorsiTfO2fCRuDTpZcTYBiLovQwEYHZtGhgM/szgfqyt6Eq2XPlQydrliOjEIk1yhP2ERDlZBThNxKW74W4RbSf02N8AGfdYbiDUBJm+0mjYWG1YLVpqs1QQx994jWG1QqDuNnzfIIELOo1OMLkchawNSThtzVNa8mGG17AWZjesAe9jNVYyGkolazzhWYY9pomxa3p7+KFjMRU1UiJKTTUeA/Ev5cznjx1B0GuLdZEChoj1K13s+A==', 'Wh5LrGJC5uGMcSH/ZbkF6ZwYqEFG58EXOnmoJS26N0xAY3waHTj62wG/Fzkaagi0P5OZVZuP+QFp+372/xtQLJdInOKfIOt3TNcOWVbSumfqMYF7FMrl+AzMGgB2Hrx2YBiqWk5kySqdtUu5s7TNzEksiCvl5GDMrwNdQlXZR93sAhajYipSIeh3mU/Sgka5FqJMv7xXRHl7sL63AGUFwRX3ahujBk8KjjesOHBYgtvRvFAM1CAdD1A6LzKdsp+EhMPihjC7V71XzWhfGL2thYYkfwk0gEcy1mTOsKtiIWcJW9AvJr+YG6AZJVEbXdrIY421HywYPaNYhKxl/4QZAt5PPg/m8zlSCzld0SdhDjJG3D/g+HpvusxzBkqgichLRHGNKHxnkx/YrCsNhkwTqNpsLNpdflK2RYLA4fG9bO17xu1TyOhjkD2soDLi5Se5LXXGyG5pyP+CbRE05iPyfpPxYB5p3KCiSt0rBuI0T2eGXH1ImabW8/SZKo3KuNC3efmbOmGaLM/NrD23Ee+3weydodeyhd+ctqT8AVD9Tl5FSy//AFYOEQMDL6DQFjaq1nklAQve/W+or8/0cvOaA5TQFjfD4m/M9QJlrEqHIH+fQ/vddNoiins9fWQYsp3TThLY5CB8wqPGPetMglveFzIPeDkbow1O4HKCmxBLdarSa/4sLZArzRlxbE/kZq93L6XxMK0KeTRTtByNVm0Wf6HIq9nbKb80/wLyLoeIhpSmgcjMbhcihlILywjd5cRDzUXiPhsDPckqCC7H0kc74IoAN5F9TtXF0Iei0CE0Eq05jHV8eaOY2Vj9HBFFJOE/jmp4Otv9pe4+XeEzwxcV0Z0XCQ9Sx7sMDM6dxyVN0B2BB21AKo9qEU3EkRcFgCJKQmmTAok8J5jXaX9MScoL68k/UpMtzgMVSaYo2jdYBSFs4ND5XF8bwX/KKd1v56nYLxbGcivAND7+6vYXXs963hVoxtBry9KvTz+LywC6cyMuyWCLKBPJPXoxQP4zFsXM3qh/GHnZfm2wgSVzU08o9TJm0uaSDb6oC8oqDDEqs47UlLhz3mcELrqxWQSn29iDpB2CJ7JeiXACXcrWbTlP6spF1mMSblemCZDI6yrF4XEOBxO0KdvmPFnZ04M2MfABvLflduq7jgeLacQriBjnLSi+fEjNmYdJPol7HGPHcq5J8vn5aQKwUxb3N7t9bHVVu5I8paAny7WYgI83Qwew8g==', 'NaW9MAmvKy/iHpmVou2eOPGvCF9HYKWoUiUy6CaAIxuVoDhTrV86OEHjq0BEv06GS+zoTgG8bXeapIsAUv72QdIWY7A55BJ6tHPk+yVL/KEJR7683EzWQ2Y4RY3uPbwiSUnD8RjA0JGPx1+0JwZsPuvpMq89P68MJej6KV8qf45hYhR8VDYY3+bFaBAosz3huikJAa+OG14+DnJ5Z7QV0Z/8rl+ixolBlqfFa9uOQAIZCGYmS0CbQc7Mp3xks0qppRz3iQiqyP5UkP7klvjTqzKVXJlU9BZ4l5IAdBS0/aLQIcM2lizjobmUw0HO/B2vnyaQuIWHUBHrM5ZV11dT22976tCW+SQ6ZzQQ0l5sfIOe2zjvxdgd/dfBMLsbXY0+oycssclLbMOqLLMbV8JDSCZaT/ZmuGV4k2Ga1E5rTJWl/3T/yNgDscVrZbzxVp/cfikwA3Pw1lQyS6OKJfrSIG+rinRYCa9KnmRq0bhtKQLr6J2Yi52syfrt+yNICc7yl9GVOEWx1l+mhlHEujGwdnkeRY26RvfIIOr4n7p2gqk2bQGp2DSfAGbmyBiDE0w7kw3Yw/OhraZC47wwzGcM4MKbKLcJ0wyviwKad5YQgsVP4QC4UJVHroFobRv7zHd/JXYbvDodqfsb2tdvZu7dmIaMw5xK/B5lxfa9HrlDj9TyfVS1ISDm94QWEI85XCAcdrQ0W5PkqaVOzLO3sZhtiW0esqIYZrYPOcc27027aE0whH846bSqH2UAlSSc2C3Pa/Cvilwx29gylBFthZWMpZ9J+76LN6S+wQ2jDaYfd0+F16HyP2SoSUX7egEivAt3N7P7qNv186RtEGjJpTPBKQ7Sc8ePLS4P1rZU2xuLYdGB6Vvj7Tvw+V8+E5rzRDSlx7722oBwfw9GNL/9b6H8wuJJD2YS8kxFsKTOq8jylsGhjrzNv03yHiFpVzqtsJlbkHox+gt8BpCs2n4ZNorLoXrXVd9JlDq8c5p21TLcDQhLGRq9mYBBGJ9csbRJPXsnU+3NtsCtBxxRh7BXhJkplnSIUx51c/BlwPESbd0pfd4ZuctOOFAnHuEpMSeuxcXjICHYbMUGbtFipEXf8mweh3+O16FZDAoWS18buOgwB9hPCNpaJ1zCuuR2jXb568YCb0Xhm5JDYdZ1QNLPiJB6tGvZcmwPhLAW84dIqNAUf4YXFQ8zWN6Q1IjoMBO7//jpjCaTzRnklz8+OOs6DBIpOw==')
+$Global:STSignPublic = @{ 205 = '<RSAKeyValue><Modulus>w8016YhPoSeZ3V1euRsnrmMB3r6h9y0K6JxWjNM0CsCTzSIdj5qoBzGDkO9iXOCXCUilFu8ahcoqAAqKVSlM3GA1MBlWDg75jcCJk+SZ13skNw9NLgAs2t5uPoTfjY0iV2EfCWoAP8ZzQZ9tXJlSQAvac9zxOf/Scn+ZCNIcAVs=</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'; 410 = '<RSAKeyValue><Modulus>r68zNxfmJnOf6ZkwMPuYN/A7SXpP/G6rRgj6Bd0egyx+VEehEn3wFM+U8th2xiIaNXC9AH1cMv9eAD8uMWdVtPhxPtQgFr+aJDU8ooI8LO5aCp93gRRpOvGVtyJAaGeERZ0j4mTe91+ROTFb+u0g5GhZyShOj5CWAhy6xWAfEzqIGRaaBpbgCHIJHCkiebd09f8vcmruLnTqc2uCxQ2H61OKNqpU70ATlcu64Isqm8i1AnFQw942o/5T3/Cl11VdNZi6uijSYO3s2uek2wqm65Sr5/LzalsZrx5CTov5CBD6QIuSkt4UnccYVjJEa1cjJRYtxnKNA7OmVDXV6Nwc+w==</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>' }
+$Global:STAdminMarks = @('siOT4nIomyhoFqg4LgXWNQ==', 'zm+dqy4HfYB0YzwaSoEL8qi3ZpLOhKuyZfYynKsiPwE=', 'rQl7KPp372tjHBgDxQQMb5/BrD1++mXDROuTUst60Ec=', 'ZztnBIqWa7V+ExUSPaTkXEy849lahgJCcC2Llbtxb1Y=', '6gyqs2qRMyC417t2Qr+yB7Nor7l8pRBAYN7L1B3Ydqo=')
 $Global:STKeyLetters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
 function Get-STSha([string]$Text) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -22469,70 +24091,43 @@ function Get-STPcCode {
     }
     return 'HW-' + ((ConvertTo-STLetters (Get-STSha "ShadowTweaksHW|$($h[0])|$($h[1])")).Substring(0, 12) -replace '(.{4})(?=.)', '$1-')
 }
-# 0 for the admin key, 1 for a key that was made for this PC, -1 for anything else. Shadow Booster has keys of its own: For is BOOST| there.
+# What stays on a PC in place of an admin key: it opens the app here, and nobody can read the key out of it.
+function Get-STAdminMark([string]$Key) {
+    $kdf = New-Object Security.Cryptography.Rfc2898DeriveBytes -ArgumentList ($Key.ToUpperInvariant() -creplace '[^A-Z0-9]', ''), ([Convert]::FromBase64String($Global:STAdminMarks[0])), 200000
+    try { return 'ADMIN:' + [Convert]::ToBase64String($kdf.GetBytes(32)) } finally { $kdf.Dispose() }
+}
+function Test-STAdminMark([string]$Mark) { return ($Mark -clike 'ADMIN:*' -and $Global:STAdminMarks -ccontains [Convert]::ToBase64String((Get-STSha $Mark))) }
+# The key may stand in the middle of a message. When its letters are broken up, everything else between them is left out.
+function Get-STKeyText([string]$Key) {
+    $t = $Key.ToUpperInvariant()
+    foreach ($gap in '', '[\s-]*') { $k = [regex]::Match($t, "(?<![A-Z0-9])((?:[A-Z2-7]$gap){410}|(?:[A-Z2-7]$gap){205})(?![A-Z0-9])").Value -creplace '[\s-]', ''; if ($k) { return $k } }
+    return ''
+}
+# 0 for an admin key, 1 for a key that was made for this PC, -1 for anything else. Shadow Booster has keys of its own: For is BOOST| there.
 function Get-STKeyNumber([string]$Key, [string]$For = '') {
-    $k = $Key.ToUpperInvariant() -replace '[^A-Z0-9]', ''
-    if ($k -notmatch '^[A-Z2-7]{205}$') {
-        if ($k.Length -lt 8) { return -1 }
-        $rsa = Unlock-STSigner $k; if (-not $rsa) { return -1 }
-        $rsa.Dispose(); return 0
-    }
+    $k = Get-STKeyText $Key; if (-not $k) { $k = $Key.ToUpperInvariant() -creplace '[^A-Z0-9]', '' }
+    $pub = $Global:STSignPublic[$k.Length]
+    if (-not $pub -or $k -cmatch '[^A-Z2-7]') { if ($k.Length -ge 8 -and (Test-STAdminMark (Get-STAdminMark $k))) { return 0 }; return -1 }
     $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
     try {
-        $rsa.FromXmlString($Global:STSignPublic)
+        $rsa.FromXmlString($pub)
         if ($rsa.VerifyData([Text.Encoding]::ASCII.GetBytes($For + (Get-STPcCode)), 'SHA256', (ConvertFrom-STLetters $k))) { return 1 }
     } finally { $rsa.Dispose() }
     return -1
 }
-$Global:STCodeMatch = '\bHW[\s-]*([A-Z2-7]{4})[\s-]*([A-Z2-7]{4})[\s-]*([A-Z2-7]{4})\b'
-# The signing pair with its private half, or nothing when this is not the admin key.
-function Unlock-STSigner([string]$Key) {
-    $kdf = New-Object Security.Cryptography.Rfc2898DeriveBytes -ArgumentList ($Key.ToUpperInvariant() -replace '[^A-Z0-9]', ''), ([Convert]::FromBase64String($Global:STSignLocked[0])), 200000
-    $aes = [Security.Cryptography.Aes]::Create(); $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider; $ok = $false
-    try {
-        $d = $kdf.GetBytes(48); $aes.Key = [byte[]]$d[0..31]; $aes.IV = [byte[]]$d[32..47]
-        foreach ($b in @($Global:STSignLocked | Select-Object -Skip 1)) {
-            try {
-                $box = [Convert]::FromBase64String($b)
-                $rsa.FromXmlString([Text.Encoding]::UTF8.GetString($aes.CreateDecryptor().TransformFinalBlock($box, 0, $box.Length)))
-                $ok = -not $rsa.PublicOnly -and $Global:STSignPublic.Contains([Convert]::ToBase64String($rsa.ExportParameters($false).Modulus))
-            } catch { }
-            if ($ok) { break }
-        }
-    } catch { } finally { $kdf.Dispose(); $aes.Dispose(); if (-not $ok) { $rsa.Dispose() } }
-    if ($ok) { return $rsa }
+# Keeps a right key for the next start, locked for this Windows user.
+function Save-STKey([string]$Slot, [string]$Key, [int]$Number) {
+    if ($Number -eq 0) { $Key = Get-STAdminMark $Key }
+    Set-STAIValue $Slot (Protect-STText $Key)
 }
-# Makes the keys for PC codes. Only works with the admin key, because that unlocks the private half.
-function New-STPcKey([string[]]$Code, [string]$AdminKey, [string]$For = '') {
-    $pcs = @(foreach ($c in $Code) {
-        if ($c.ToUpperInvariant() -notmatch "^\s*$($Global:STCodeMatch)\s*$") { throw 'This is not a PC code. A PC code looks like HW-ABCD-EFGH-2345.' }
-        "HW-$($Matches[1])-$($Matches[2])-$($Matches[3])"
-    })
-    $rsa = Unlock-STSigner $AdminKey; if (-not $rsa) { throw 'This admin code is not right.' }
-    try { foreach ($pc in $pcs) { ConvertTo-STLetters ($rsa.SignData([Text.Encoding]::ASCII.GetBytes($For + $pc), 'SHA256')) } } finally { $rsa.Dispose() }
-}
-# Every PC code in a text, once each, with what else is on its line (a name), and the lines without one.
-function Get-STCodeList([string]$Text) {
-    $r = @{ List = @(); Bad = @(); Old = 0 }; $seen = @{}
-    foreach ($line in $Text -split '[\r\n]+') {
-        if (-not $line.Trim()) { continue }
-        $m = [regex]::Matches($line, $Global:STCodeMatch, 'IgnoreCase')
-        if (-not $m.Count) { if ($line -match '\bPC(-[A-Z2-7]{4}){3}\b') { $r.Old++ } else { $r.Bad += $line.Trim() }; continue }
-        $name = ''; if ($m.Count -eq 1) { $name = $line.Replace($m[0].Value, ' ').Trim(" `t-,:;=".ToCharArray()) }
-        foreach ($x in $m) { $c = "HW-$($x.Groups[1].Value)-$($x.Groups[2].Value)-$($x.Groups[3].Value)".ToUpperInvariant(); if (-not $seen[$c]) { $seen[$c] = $true; $r.List += @{ Code = $c; Name = $name } } }
-    }
-    return $r
-}
-# Adds keys to a notes file in Downloads. PC codes that are in it already are left out.
-function Save-STKeyNotes($List, [string]$App = 'Shadow Tweaks') {
-    $dir = ''; try { $dir = [string](New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch { }
-    $dir = @($dir, (Join-Path $env:USERPROFILE 'Downloads'), [Environment]::GetFolderPath('Desktop') | Where-Object { $_ -and (Test-Path -LiteralPath $_) })[0]
-    $f = Join-Path $dir "$App keys.txt"
-    $old = ''; if (Test-Path -LiteralPath $f) { $old = [IO.File]::ReadAllText($f) }
-    $txt = ''; if (-not $old) { $txt = "$App keys. Every key opens $App only on the PC with the code above it.`r`n`r`n" }
-    foreach ($x in $List) { if (-not $old.Contains($x.Code)) { $txt += "$("$($x.Code)  $($x.Name)".Trim())  ($([DateTime]::Now.ToString('yyyy-MM-dd')))`r`n$($x.Key)`r`n`r`n" } }
-    if ($txt) { [IO.File]::AppendAllText($f, $txt, (New-Object Text.UTF8Encoding $true)) }
-    return $f
+# The number of the saved key. It is checked again at every start.
+function Get-STSavedKey([string]$Slot, [string]$For = '') {
+    $v = Get-STAIValue $Slot; if (-not $v) { return -1 }
+    $k = Unprotect-STText $v; if (Test-STAdminMark $k) { return 0 }
+    $n = Get-STKeyNumber $k $For
+    # Before version 5.6 the admin key itself was kept, and anyone at that PC could read it.
+    if ($n -eq 0) { try { Save-STKey $Slot $k 0 } catch { Write-STLog "The saved key could not be replaced: $($_.Exception.Message)" } }
+    return $n
 }
 $Global:STKeyNoFit = 'does not fit this PC. A key works only with the mainboard and the Windows drive it was made for, and keys from before version 4.0 no longer work. Send your PC code to the person you got Shadow Tweaks from.'
 function Submit-STKey {
@@ -22545,7 +24140,7 @@ function Submit-STKey {
     }
     $UI.KeyNo = $n
     # When it cannot be saved, the app opens all the same and asks again next time.
-    try { Set-STAIValue 'Access' (Protect-STText $UI.KeyBox.Text) } catch { Write-STLog "The key could not be saved: $($_.Exception.Message)" }
+    try { Save-STKey 'Access' $UI.KeyBox.Text $n } catch { Write-STLog "The key could not be saved: $($_.Exception.Message)" }
     $UI.KeyWin.Close()
 }
 function Show-STKeyWindow([bool]$Saved) {
@@ -22568,7 +24163,7 @@ function Show-STKeyWindow([bool]$Saved) {
     $UI.KeyBox = New-Object System.Windows.Controls.TextBox
     $UI.KeyBox.Style = Get-STRes 'Input'
     $UI.KeyBox.Tag = 'Paste your key here'
-    $UI.KeyBox.FontSize = 14; $UI.KeyBox.MaxLength = 500
+    $UI.KeyBox.FontSize = 14; $UI.KeyBox.MaxLength = 4000
     [System.Windows.Automation.AutomationProperties]::SetName($UI.KeyBox, 'Your key')
     [void]$sp.Children.Add($UI.KeyBox)
     $UI.KeyNote = New-STText '' 13 '#FF8FA3' -Wrap -Margin '0,10,0,0'
@@ -22589,9 +24184,8 @@ function Show-STKeyWindow([bool]$Saved) {
 # True when this PC has a right key, or gets one now. The saved key is checked again at every start.
 function Open-STLock {
     $UI.KeyNo = -1
-    $v = Get-STAIValue 'Access'
-    if ($v) { try { $k = Unprotect-STText $v; $UI.KeyNo = Get-STKeyNumber $k } catch { } }
-    if ($UI.KeyNo -lt 0) { Show-STKeyWindow ([bool]$v) }
+    try { $UI.KeyNo = Get-STSavedKey 'Access' } catch { }
+    if ($UI.KeyNo -lt 0) { Show-STKeyWindow ([bool](Get-STAIValue 'Access')) }
     return ($UI.KeyNo -ge 0)
 }
 
@@ -22599,7 +24193,7 @@ function Open-STLock {
 # The version a finished check has put in place, or nothing. Without internet the app just goes on.
 function Receive-STUpdate {
     $u = $UI.Upd; $UI.Upd = $null
-    try { $v = [string]@($u.Ps.EndInvoke($u.H))[0]; if ($v) { Write-STLog "UPDATE $v is in place"; return $v } }
+    try { $v = [string]@($u.Ps.EndInvoke($u.H))[0]; if ($v) { Write-STLog "UPDATE $v is in place"; if ($v -notlike 'repair*') { return $v } } }   # a repair counts from the next start
     catch { $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }; Write-STLog "UPDATE not done: $($x.Message)" }
     finally { $u.Ps.Dispose() }
 }
@@ -22635,13 +24229,15 @@ function Start-ShadowTweaks {
     $UI.Snapshot = $Snapshot
     if (-not $UI.Snapshot) {
         $created = $false
-        $Global:STMutex = [System.Threading.Mutex]::new($true, 'Local\ShadowTweaksWindow', [ref]$created)
-        if (-not $created) { [void][System.Windows.MessageBox]::Show('Shadow Tweaks is already open.', 'Shadow Tweaks'); exit }
+        # Opened as administrator and now once more without: Windows does not let the second one look, and that means the same.
+        try { $Global:STMutex = [System.Threading.Mutex]::new($true, 'Local\ShadowTweaksWindow', [ref]$created) } catch [UnauthorizedAccessException] { $created = $false }
+        if (-not $created) { Set-STBootCount $bootCount; [void][System.Windows.MessageBox]::Show('Shadow Tweaks is already open.', 'Shadow Tweaks'); exit }
         Start-STUpdate
     }
     Initialize-STWindow
     Write-STBoot 'window built'
-    if (-not (Open-STLock)) { return }
+    # A closed key window is no failed start.
+    if (-not (Open-STLock)) { if (-not $UI.Snapshot) { Set-STBootCount 0 }; return }
     Write-STBoot 'key ok'
     if ($UI.Snapshot) {
         New-Item -ItemType Directory -Force -Path $UI.Snapshot | Out-Null
