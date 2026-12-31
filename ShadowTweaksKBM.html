@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Shadow Tweaks KBM</title>
-<meta name="claude:search" content="A Fortnite keyboard and mouse setup app in the purple and black Shadow Tweaks style. Pick a profile for Build, Edit, Freebuild, Creative or Zero Build, assign keys, mouse buttons and scroll wheel, design a crosshair, test polling rate and input delay, then copy a bind sheet to enter in Fortnite. A keybind planner and settings panel.">
+<meta name="claude:search" content="A Fortnite keyboard and mouse setup app in the purple and black Shadow Tweaks style. Pick a profile for Build, Edit, Freebuild, Creative or Zero Build, assign keys, mouse buttons and scroll wheel, design a crosshair, test polling rate and input delay, then copy a bind sheet to enter in Fortnite. Opens with a key made for one PC. A keybind planner and settings panel.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3ClinearGradient id='g' x2='1' y2='1'%3E%3Cstop stop-color='%23f036d8'/%3E%3Cstop offset='1' stop-color='%238b2bff'/%3E%3C/linearGradient%3E%3Crect width='48' height='48' rx='13' fill='url(%23g)'/%3E%3Cpath transform='translate(10 10) scale(1.17)' fill='%23fff' d='M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z'/%3E%3C/svg%3E">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -76,12 +76,19 @@ ul{margin:0;padding-left:19px}li+li{margin-top:6px}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.6 var(--mono);margin:0}
 textarea{width:100%;min-height:110px;font:13px var(--mono)}
 .prof{display:flex;flex-direction:column;gap:10px}.prof.cur{border-color:var(--pink);box-shadow:0 0 20px #f036d833}.prof .row{margin-top:auto}
+.locked nav,.locked header>:not(.logo,.brand){display:none}.locked main{grid-column:1/-1}
+.lock{max-width:560px;margin-top:7vh;padding:30px}.lock h1{font-size:32px;line-height:1.1;margin-bottom:10px}
+.lock label,dialog label{display:block;margin:14px 0 5px}.lock input,dialog input,dialog select{width:100%}
+.pc{font:600 26px var(--mono);color:#f36be6}
+input[type=password]{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px 11px;min-height:40px}
+dialog{color:var(--ink);background:#130d1e;border:1px solid var(--pink);border-radius:16px;padding:24px;width:min(560px,calc(100vw - 24px));box-shadow:0 0 50px #8b2bff66}dialog::backdrop{background:#0a070dcc}
+dialog h2{font-size:22px;margin-bottom:6px}dialog textarea{margin-top:12px}
 @media(max-width:960px){.hero{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:760px){body{display:block;height:auto;overflow:auto;overflow-x:clip}nav{display:flex;overflow-x:auto;padding:8px;position:sticky;top:0;z-index:5;background:#0d0814;border:0;border-bottom:1px solid var(--line)}nav h2{display:none}nav button{width:auto;flex:none;min-height:44px}main{overflow:visible;padding-top:18px}.hero{padding:20px}footer{position:sticky;bottom:0}.gap{display:none}.btn,.key{min-height:44px}select,input[type=text]{font-size:16px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
-<body>
+<body class="locked">
 <header>
   <div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg></div>
   <div class="brand">SHADOW <b>TWEAKS</b> KBM</div>
@@ -93,6 +100,9 @@ textarea{width:100%;min-height:110px;font:13px var(--mono)}
 <nav aria-label="Pages"></nav>
 <main id="main"></main>
 <footer role="status" id="status">Ready.</footer>
+<dialog id="gen" aria-labelledby="gentitle"></dialog>
+<!-- Written by the installer: this PC's own number, so a key stays valid after the browser data is cleared. -->
+<script src="pc.js"></script>
 <script>
 {
 const $ = (s, r = document) => r.querySelector(s)
@@ -283,6 +293,94 @@ for (const t of ['mouseup', 'click', 'auxclick', 'contextmenu']) addEventListene
 addEventListener('wheel', e => { if (hear && e.deltaY) { e.preventDefault(); heard(e.deltaY < 0 ? 'WheelUp' : 'WheelDown') } }, { capture: true, passive: false })
 addEventListener('blur', () => { if (hear) stopHear('Nothing changed.') })
 
+// ---- Keys ----------------------------------------------------------------
+// A key is signed for one PC. The signing key is in here only encrypted, once for each admin code, so this file alone cannot make a key.
+const LOCK = {"pub": "BJM0sqYyDUpzPslT9+i3UQhaOGy6e4pt3JkyQWqv3REhoyOFAAuvEDckRepLFKoPEF1OWJ5Ai12F7Y3gI+URV/w=", "admin": [["8qv037a5kJGkehLZkG9xuw==", "GsRlndHmGfEPZ6zF", "rgGsO1geoY1WH27EI7hagEE4g39c695BkIpwIvIpiHbeBrQ1nTdFtHHAOMjJrAW6kgdjhuNUNnjRXOHRCkegiN2RUQojUxCmOowWsEoVAL+AbMq4ZneIT/jVWR5GcKEUWm4Qe+uuALBSWl7O70plSnKZyBQbrLbp63wQ8jwLZTPUF79+HI9k5LBeC7qR+y1NKTUvMylwX3KoZg=="], ["9Hay82xwVg4FM/Dm2FXLuA==", "9kqdTsguE8Yj6wP5", "u4+TBxyJOb/Koar50/ArkhCevV7rSbPAEWms/jJzmLwWh68t4ITpKeJJKVrL8CUnF82mNFWSqIMo+r6XK10/vRpqTmbuqVhDOZOTqXgigE6w0d6izbrWVS5C7poov9Ardvj0T+eQ5lf2b1mA4YKvlJd0l6xNEDECPnW7wUjj1cFj1ZU9yxqgyL00b46k6g3pst0Sh5PSfusoTA=="]]}
+const KEYSTORE = 'shadowtweaks-kbm-key', PCSTORE = 'shadowtweaks-kbm-pc', MADE = 'shadowtweaks-kbm-made', DAY = 864e5
+const EC = { name: 'ECDSA', namedCurve: 'P-256' }, SIGN = { name: 'ECDSA', hash: 'SHA-256' }, utf = new TextEncoder()
+const bytes = t => Uint8Array.from(atob(t), c => c.charCodeAt(0))
+const toKey = b => 'KBM-' + btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+const fromKey = t => bytes(t.replace(/^KBM-/, '').replace(/-/g, '+').replace(/_/g, '/'))
+const stored = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v) } catch { return null } }
+const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const plainCode = t => t.toUpperCase().replace(/[^A-Z0-9]/g, '')
+let pcCode = '', licence = null, signer = null
+const findPc = async () => {
+  let id = window.KBMPC
+  if (!id) { id = stored(PCSTORE) || crypto.randomUUID(); stored(PCSTORE, id) }
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', utf.encode('ShadowKBM|' + id)))
+  return [...h.slice(0, 8)].map(x => LETTERS[x % 32]).join('')
+}
+const message = (pc, body) => new Uint8Array([...utf.encode(`KBM|${pc}|`), ...body])
+// Body: version, last day as days since 1970 (0 is forever), name. Then 64 bytes of signature.
+const makeKey = async (pc, name, days) => {
+  const end = days ? Math.floor(Date.now() / DAY) + days : 0, body = new Uint8Array([1, end >> 8, end & 255, ...utf.encode(name)])
+  return toKey([...body, ...new Uint8Array(await crypto.subtle.sign(SIGN, signer, message(pc, body)))])
+}
+const readKey = async text => {
+  try {
+    const b = fromKey(text.replace(/\s/g, '')), body = b.slice(0, -64)
+    if (body[0] !== 1) return null
+    const pub = await crypto.subtle.importKey('raw', bytes(LOCK.pub), EC, false, ['verify'])
+    if (!await crypto.subtle.verify(SIGN, pub, b.slice(-64), message(pcCode, body))) return null
+    const end = body[1] * 256 + body[2]
+    return { until: end ? (end + 1) * DAY : Infinity, name: new TextDecoder().decode(body.slice(3)) }
+  } catch { return null }
+}
+const openSigner = async code => {
+  const base = await crypto.subtle.importKey('raw', utf.encode(plainCode(code)), 'PBKDF2', false, ['deriveKey'])
+  for (const [salt, iv, data] of LOCK.admin) try {
+    const k = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: bytes(salt), iterations: 300000 }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt'])
+    signer = await crypto.subtle.importKey('pkcs8', await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(iv) }, k, bytes(data)), EC, false, ['sign'])
+    return true
+  } catch { }
+  return false
+}
+const open = () => licence && Date.now() < licence.until
+const unlock = async text => {
+  if (plainCode(text).startsWith('ADMIN')) { if (!await openSigner(text)) return 'That admin code is not right.'; text = await makeKey(pcCode, 'Admin', 0) }
+  const l = await readKey(text)
+  if (!l) return 'That key is not right for this PC. Check that you copied all of it.'
+  if (Date.now() >= l.until) return 'That key has run out. Ask for a new one.'
+  licence = l; stored(KEYSTORE, text.replace(/\s/g, '')); return ''
+}
+const lockPage = () => `<section class="card lock"><h1>Enter your key</h1><p class="muted">Send this PC code to the seller. Your key works on this PC only.</p>
+  <div class="row" style="margin-top:14px"><span class="pc" id="pc">${pcCode.slice(0, 4)}-${pcCode.slice(4)}</span><button class="btn" id="copypc">Copy</button></div>
+  <label for="key">Your key</label><input type="text" id="key" autocomplete="off" spellcheck="false" placeholder="KBM-..."><div class="row" style="margin-top:14px"><button class="btn main" id="unlock">Unlock</button></div></section>`
+const made = () => { try { const l = JSON.parse(stored(MADE)); return Array.isArray(l) ? l : [] } catch { return [] } }
+const genPage = () => {
+  $('#gen').innerHTML = !signer
+    ? `<h2 id="gentitle">Key generator</h2><p class="muted">For admins only.</p><label for="admin">Admin code</label><input type="password" id="admin" autocomplete="off"><p id="genmsg" class="small" style="color:var(--bad);min-height:1.5em" role="alert"></p><div class="row"><button class="btn main" id="adminok">Open</button><button class="btn" id="genclose">Close</button></div>`
+    : `<h2 id="gentitle">Key generator</h2><label for="gpc">PC code of the customer</label><input type="text" id="gpc" autocomplete="off" spellcheck="false" placeholder="ABCD-EFGH" maxlength="12">
+      <label for="gname">Name</label><input type="text" id="gname" maxlength="24" placeholder="Who is it for?">
+      <label for="gdays">Works for</label><select id="gdays"><option value="0">Forever</option><option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option></select>
+      <textarea id="gkey" readonly aria-label="New key" placeholder="The key shows up here."></textarea><p id="genmsg" class="small muted" style="min-height:1.5em" role="status"></p>
+      <div class="row"><button class="btn main" id="genmake">Make key</button><button class="btn" id="gencopy">Copy key</button><button class="btn" id="genclose">Close</button></div>
+      <details style="margin-top:14px"><summary>Keys made on this PC (${made().length})</summary>${made().map(m => `<p class="small">${esc(m.day)}: ${esc(m.name || 'No name')}, ${esc(m.pc)}, ${esc(m.how)}</p>`).join('')}</details>`
+}
+const genMsg = t => { $('#genmsg').textContent = t }
+const openGen = () => { hear = null; genPage(); if (!$('#gen').open) $('#gen').showModal(); $('#gen input').focus() }
+const genDo = {
+  adminok: async () => { genMsg('Checking...'); if (await openSigner($('#admin').value)) openGen(); else { genMsg('That admin code is not right.'); $('#admin').select() } },
+  genmake: async () => {
+    const pc = plainCode($('#gpc').value), name = $('#gname').value.trim(), how = $('#gdays').selectedOptions[0].text
+    if (pc.length !== 8 || [...pc].some(c => !LETTERS.includes(c))) return genMsg('The PC code has 8 letters and numbers. The customer sees it when the app opens.')
+    const key = await makeKey(pc, name, +$('#gdays').value), n = new Date()
+    stored(MADE, JSON.stringify([{ day: n.toLocaleDateString(), name, pc, how }, ...made()].slice(0, 500)))
+    genPage(); $('#gkey').value = key; genMsg(`Made for ${pc}: ${how}.`)
+  },
+  gencopy: () => { const k = $('#gkey'); if (!k.value) return genMsg('Make a key first.'); k.select(); navigator.clipboard.writeText(k.value).then(() => genMsg('Key copied.'), () => genMsg('Press Ctrl+C to copy.')) },
+  genclose: () => $('#gen').close(),
+  copypc: () => copy($('#pc').textContent, 'PC code copied.'),
+  unlock: async () => { say('Checking...'); const e = await unlock($('#key').value); e ? say(e) : (say('Unlocked.'), draw(true)) }
+}
+document.addEventListener('click', e => { const b = e.target.closest('button'); if (b && Object.hasOwn(genDo, b.id)) genDo[b.id]() })
+addEventListener('keydown', e => {
+  if (e.ctrlKey && e.shiftKey && e.code === 'KeyG') { e.preventDefault(); e.stopImmediatePropagation(); openGen() }
+  else if (e.key === 'Enter' && e.target.id === 'key') genDo.unlock()
+  else if (e.key === 'Enter' && e.target.id === 'admin') genDo.adminok()
+}, true)
+
 // ---- Pieces of a page -----------------------------------------------------
 const icon = d => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`
 const keyBtns = a => `<div class="keys">${[0, 1].map(i => {
@@ -376,6 +474,8 @@ const PAGES = {
 // ---- Drawing and clicks ---------------------------------------------------
 const focusKey = e => e?.id ? '#' + CSS.escape(e.id) : e?.dataset?.key ? `[data-key="${e.dataset.key}"][data-slot="${e.dataset.slot}"]` : e?.dataset?.on ? `[data-on="${e.dataset.on}"]` : e?.dataset?.go ? `[data-go="${e.dataset.go}"]` : null
 function draw(top) {
+  document.body.classList.toggle('locked', !open())
+  if (!open()) { hear = null; if (!$('#key')) $('main').innerHTML = lockPage(); return }
   const f = focusKey(document.activeElement), y = $('main').scrollTop, nx = $('nav').scrollLeft
   $('#profile').innerHTML = Object.entries(S.list).map(([id, p]) => `<option value="${id}" ${id === S.cur ? 'selected' : ''}>${esc(p.name)}</option>`).join('')
   $('#undo').disabled = !past.length
@@ -464,7 +564,15 @@ function measure(e) {
 addEventListener('keydown', e => { if (test === 'delay' && page === 'delay' && !e.repeat && !['Tab', 'Enter', 'Space'].includes(e.code)) measure(e) })
 
 window.KBM = { clashes, make, clean, sheet, PRESETS, F, get state() { return S } }
-draw()
+const boot = async () => {
+  if (!crypto.subtle) { document.body.classList.add('locked'); return say('This browser cannot check keys. Open the app in Microsoft Edge or Chrome.') }
+  pcCode = await findPc()
+  const k = stored(KEYSTORE)
+  if (k) { const e = await unlock(k); if (e) say(e) }
+  draw(true)
+  setInterval(() => { if (licence && !open()) { licence = null; say('Your key has run out. Ask for a new one.'); draw(true) } }, 60000)
+}
+boot()
 }
 </script>
 </body>

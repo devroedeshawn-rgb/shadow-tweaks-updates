@@ -1,12 +1,48 @@
 // Run: node ShadowTweaksKBM.test.js (needs Playwright). Set SHOTS to a folder to save screenshots.
-const { chromium } = require('playwright'), assert = require('assert'), path = require('path')
+const { chromium } = require('playwright'), assert = require('assert'), path = require('path'), fs = require('fs'), os = require('os')
+const { subtle } = require('crypto').webcrypto, b64 = x => Buffer.from(x).toString('base64')
+// The page gets a signing key and an admin code of its own here, so the real admin codes are not needed.
+const testPage = async (dir, code) => {
+  const k = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']), salt = Buffer.alloc(16, 1), iv = Buffer.alloc(12, 2)
+  const base = await subtle.importKey('raw', Buffer.from(code.replace(/-/g, '')), 'PBKDF2', false, ['deriveKey'])
+  const w = await subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 300000 }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt'])
+  const lock = { pub: b64(await subtle.exportKey('raw', k.publicKey)), admin: [[b64(salt), b64(iv), b64(await subtle.encrypt({ name: 'AES-GCM', iv }, w, await subtle.exportKey('pkcs8', k.privateKey)))]] }
+  const html = fs.readFileSync(path.join(__dirname, 'ShadowTweaksKBM.html'), 'utf8'), out = html.replace(/^const LOCK = .*$/m, () => 'const LOCK = ' + JSON.stringify(lock))
+  assert.notEqual(html, out); fs.writeFileSync(path.join(dir, 'app.html'), out); fs.writeFileSync(path.join(dir, 'pc.js'), "window.KBMPC='test-pc-1'")
+}
 ;(async () => {
   const b = await chromium.launch(), p = await b.newPage({ viewport: { width: 1400, height: 900 } }), errors = []
   p.on('pageerror', e => errors.push(e.message))
-  await p.goto('file://' + path.join(__dirname, 'ShadowTweaksKBM.html'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kbm-')), ADMIN = 'ADMIN-TESTA-TESTB-TESTC-TESTD'
+  await testPage(dir, ADMIN)
+  await p.goto('file://' + path.join(dir, 'app.html'))
   const binds = () => p.evaluate(() => KBM.state.list[KBM.state.cur].binds)
   const shot = n => process.env.SHOTS && p.screenshot({ path: `${process.env.SHOTS}/${n}.png` })
   const go = id => p.click(`nav [data-go="${id}"]`)
+
+  // Locked: nothing but the lock screen, wrong keys and codes do not open it.
+  const status = re => p.waitForFunction(r => new RegExp(r).test(document.querySelector('#status').textContent), re)
+  const msg = re => p.waitForFunction(r => new RegExp(r).test(document.querySelector('#genmsg').textContent), re)
+  const tryKey = async (k, re) => { await p.fill('#key', k); await p.click('#unlock'); await status(re) }
+  await p.waitForSelector('#key'); await shot('lock')
+  assert.equal(await p.$$eval('nav button', l => l.length), 0)
+  await tryKey('KBM-AAAA', 'not right for this PC'); await tryKey('ADMIN-WRONG-WRONG-WRONG-WRONG', 'admin code is not right')
+  // Generator: asks for the admin code first, then makes a key for one PC.
+  const pc = await p.textContent('#pc')
+  await p.keyboard.press('Control+Shift+G'); await p.fill('#admin', 'nope'); await p.keyboard.press('Enter'); await msg('not right')
+  await p.fill('#admin', ADMIN.toLowerCase()); await p.click('#adminok'); await p.waitForSelector('#gpc')
+  const makeFor = async (code, days) => { await p.fill('#gkey', '', { force: true }).catch(() => {}); await p.fill('#gpc', code); await p.fill('#gname', 'Zo\u00eb <b>'); await p.selectOption('#gdays', days); await p.click('#genmake'); await msg('Made for'); return p.inputValue('#gkey') }
+  await p.fill('#gpc', 'ABC'); await p.click('#genmake'); await msg('8 letters')
+  const other = await makeFor('ABCD-EFGH', '0'), week = await makeFor(pc, '7'), key = await makeFor(pc, '0'); await shot('generator')
+  await p.click('#genclose')
+  await tryKey(other, 'not right for this PC')
+  const i = key.length - 40; await tryKey(key.slice(0, i) + (key[i] === 'A' ? 'B' : 'A') + key.slice(i + 1), 'not right for this PC')
+  // A 7-day key opens now, and is refused after 9 days.
+  await tryKey(week, 'Unlocked'); await p.waitForSelector('nav button')
+  const late = await b.newPage(); await late.addInitScript(() => { const n = Date.now.bind(Date); Date.now = () => n() + 9 * 864e5 })
+  await late.goto(p.url()); await late.fill('#key', week); await late.click('#unlock'); await late.waitForFunction(() => /run out/.test(document.querySelector('#status').textContent)); await late.close()
+  await p.evaluate(() => localStorage.removeItem('shadowtweaks-kbm-key')); await p.reload()
+  await tryKey(' ' + key.slice(0, 50) + '\n' + key.slice(50), 'Unlocked'); await p.reload(); await p.waitForSelector('nav button')
 
   // No preset gives one input two actions at once, also with custom binds of a device off.
   assert.deepEqual(await p.evaluate(() => Object.keys(KBM.PRESETS).flatMap(k => KBM.clashes(KBM.make(k)).map(c => [k, ...c]))), [])
@@ -45,9 +81,9 @@ const { chromium } = require('playwright'), assert = require('assert'), path = r
   assert.equal(await p.$('main img'), null)
   await p.fill('#io', '{"base":"constructor"}'); await p.click('#import'); assert.match(await p.textContent('#status'), /not a Shadow/)
   await p.fill('#io', JSON.stringify({ base: 'zero', name: 'Mine', binds: { use: ['"><b>', 'KeyG', 'KeyH', 'KeyJ'] }, opts: { mouse: { dpi: 9e9 } } })); await p.click('#import')
-  await p.reload()
+  await p.reload(); await p.waitForSelector('nav button')
   assert.deepEqual(await p.evaluate(() => { const s = KBM.state, q = s.list[s.cur]; return [q.name, q.binds.use, q.opts.mouse.dpi] }), ['Mine', ['KeyG', 'KeyH'], 800])
   await go('sheet'); const s = await p.textContent('pre'); assert(!s.includes('Wall:') && s.includes('Use / pick up: G or H'))
   assert.deepEqual(errors, [])
-  await b.close(); console.log('ok')
+  await b.close(); fs.rmSync(dir, { recursive: true }); console.log('ok')
 })().catch(e => { console.error(e); process.exit(1) })
