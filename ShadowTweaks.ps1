@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 6.0
+    Shadow Tweaks 6.1
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -1251,7 +1251,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '6.0'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '6.1'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -11931,6 +11931,84 @@ function Undo-STNvGames {
 # The limits on offer: none, the usual round ones and the one that fits a screen with G-SYNC.
 function Get-STNvCaps { $hz = Get-STTopHz; $l = [ordered]@{ 'No limit' = 0 }; foreach ($f in @(@(60, 90, 120) + @((Get-STFpsCap)) | Where-Object { $_ -ge 50 -and $_ -le [Math]::Max(60, $hz) } | Sort-Object -Unique)) { $l["$f"] = [int]$f }; return $l }
 
+
+# ---------------------------------------------------------------------------
+#  Check my controller (6.1): what Windows sees, what stands between the controller and the game. It only looks.
+# ---------------------------------------------------------------------------
+$Global:STPadNames = @{ '054C:05C4' = 'DualShock 4'; '054C:09CC' = 'DualShock 4'; '054C:0BA0' = 'DualShock 4 on the Sony USB adapter'; '054C:0CE6' = 'DualSense'; '054C:0DF2' = 'DualSense Edge'; '057E:2009' = 'Switch Pro Controller'
+    '045E' = 'Xbox controller'; '054C' = 'PlayStation controller'; '057E' = 'Nintendo controller'; '2DC8' = '8BitDo controller'; '3537' = 'GameSir controller'; '37D7' = 'Flydigi controller'; '1532' = 'Razer controller'; '20D6' = 'PowerA controller'; '0E6F' = 'PDP controller'
+    '10F5' = 'Turtle Beach controller'; '2E95' = 'SCUF controller'; '0F0D' = 'Hori controller'; '046D' = 'Logitech controller'; '28DE' = 'Steam controller' }
+# Programs that change what a controller sends: process name and what people call it.
+$Global:STPadTools = [ordered]@{ 'DS4Windows' = 'DS4Windows'; 'DSX|DualSenseX' = 'DSX'; 'reWASD.*' = 'reWASD'; 'JoyToKey' = 'JoyToKey'; 'Xpadder' = 'Xpadder'; 'antimicrox?' = 'AntiMicroX'; 'InputMapper' = 'InputMapper'; 'BetterJoy.*' = 'BetterJoy'; 'ControllerCompanion' = 'Controller Companion'; 'x360ce' = 'x360ce' }
+# One controller out of a device number of Windows. USB: VID_045E&PID_..., Bluetooth: VID&0002054C_PID&... or VID&02045E_PID&...
+function Get-STPadId([string]$Id) {
+    if ($Id -notmatch 'VID[_&](?:[0-9A-F]{4}|[0-9A-F]{2})?([0-9A-F]{4})[_&]PID[_&]([0-9A-F]{4})') { return $null }
+    $v = $Matches[1].ToUpper(); $p = $Matches[2].ToUpper(); $n = $Global:STPadNames["${v}:$p"]; if (-not $n) { $n = $Global:STPadNames[$v] }; if (-not $n) { $n = "Controller $v $p" }
+    $how = 'usb'; if ($Id -match '^HID\\\{|^BTH') { $how = 'bt' }
+    return @{ Vid = $v; Pid = $p; Name = $n; How = $how; Id = $Id }
+}
+function Get-STPadFacts {
+    $f = @{ Pads = @(); Made = 0; Bad = @(); Tools = @(); Hide = $false; Steam = $false; Input = @{} }
+    $seen = @{}
+    foreach ($d in @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop)) {
+        $id = [string]$d.PNPDeviceID; if (-not $id) { continue }
+        # A made-up controller of ViGEmBus has a one or two digit number where a real one has its port.
+        if ($id -match '^USB\\VID_(045E&PID_028E|054C&PID_05C4)\\\d{1,2}$') { $f.Made++ }
+        $pad = @($d.HardwareID | Where-Object { $_ -match '^HID_DEVICE_UP:0001_U:000[45]$' }).Count -gt 0
+        if ($pad) { $x = Get-STPadId $id; if ($x) { $k = "$($x.Name)|$($x.How)"; if (-not $seen[$k]) { $seen[$k] = 1; $f.Pads += $x } } }
+        $code = [int]$d.ConfigManagerErrorCode
+        # 22: somebody switched it off on purpose. 24 and 45: not there right now.
+        if ($code -and $code -notin 24, 45 -and ($pad -or $d.PNPClass -in 'XnaComposite', 'XboxComposite' -or ($id -match '^(USB|BTH)' -and $id -match 'VID[_&](0002|02)?(054C|045E)' -and [string]$d.Name -match 'controller|gamepad|xbox'))) { $f.Bad += @{ Name = [string]$d.Name; Code = $code } }
+    }
+    $run = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.ProcessName } | Select-Object -Unique)
+    foreach ($k in $Global:STPadTools.Keys) { if (@($run | Where-Object { $_ -match "^($k)$" }).Count) { $f.Tools += $Global:STPadTools[$k] } }
+    $f.Steam = $run -contains 'steam'; $f.Hide = Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\HidHide'
+    # Steam writes its own settings into a text file. It is only read. A key that is not there means the default of Steam.
+    $dir = [string](Get-STReg 'HKCU:\Software\Valve\Steam' 'SteamPath').Value; $who = [string](Get-STReg 'HKCU:\Software\Valve\Steam\ActiveProcess' 'ActiveUser').Value
+    if ($dir -and $who -match '^[1-9]\d*$') {
+        try { $t = [IO.File]::ReadAllText((Join-Path $dir "userdata\$who\config\localconfig.vdf")); foreach ($m in [regex]::Matches($t, '"SteamController_(PSSupport|XBoxSupport|SwitchSupport|GenericGamepadSupport)"\s+"(\d+)"')) { $f.Input[$m.Groups[1].Value] = [int]$m.Groups[2].Value } } catch { }
+    }
+    return $f
+}
+# The switches that keep a controller awake, as far as they fit this PC and are still off.
+$Global:STPadIds = 'usbsuspend', 'usb3lpm', 'padpower', 'btpower', 'padservices', 'xboxbtn'
+function Get-STPadSay($f) {
+    $find = New-Object System.Collections.ArrayList; $say = { param($lv, $x, $ids) [void]$find.Add(@($lv, $x, @($ids))) }; $rows = @()
+    $pads = @($f.Pads); $how = @{ usb = 'by cable or its own radio stick'; bt = 'by Bluetooth' }
+    $real = $pads; if ($f.Made) { $real = @($pads | Where-Object { -not ($_.How -eq 'usb' -and "$($_.Vid):$($_.Pid)" -in '045E:028E', '054C:05C4') }) }
+    foreach ($p in $pads) { $rows += , @('Controller', "$($p.Name), $($how[$p.How])") }
+    if ($f.Made) { $rows += , @('Made-up controllers', "$($f.Made), from a program like DS4Windows or Steam") }
+    $rows += , @('Programs in between', $(if (@($f.Tools).Count) { @($f.Tools) -join ', ' } else { 'none running' }))
+    $rows += , @('Steam', $(if ($f.Steam) { 'running' } else { 'not running' }))
+    if (-not $pads.Count) { & $say 'Warn' 'Windows sees no controller. Plug it in or pair it, then press the button again. If nothing shows up: another data cable, another USB port, or pair it again in the Bluetooth settings.' }
+    foreach ($b in @($f.Bad)) {
+        $t = "Windows reports a fault for ""$($b.Name)"" (code $($b.Code)). In Device Manager: right-click it, Uninstall device, unplug the controller, restart the PC and plug it in again."
+        if ($b.Code -eq 22) { $t = "Somebody switched ""$($b.Name)"" off in Device Manager. Right-click it there and choose Enable device." }
+        & $say 'Bad' $t
+    }
+    $twice = @($real | Group-Object { $_.Name } | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+    foreach ($n in $twice) { & $say 'Warn' "$n is connected by cable and by Bluetooth at the same time. Use one of the two, or a press can arrive twice." }
+    if ($f.Made -and $real.Count) { & $say 'Warn' 'A program makes up a second controller next to your real one. Fortnite can then get every press twice. Close that program and test again: Fortnite reads Xbox, DualShock 4 and DualSense controllers by itself.' }
+    elseif (@($f.Tools).Count) { & $say 'Warn' "$(@($f.Tools) -join ' and ') $(if (@($f.Tools).Count -gt 1) { 'are' } else { 'is' }) running. Close it before you play Fortnite, unless you need it. Epic does not support such programs, and two of them at once send every press twice." }
+    if ($f.Steam) {
+        $sony = @($real | Where-Object { $_.Vid -eq '054C' }).Count; $xbox = @($real | Where-Object { $_.Vid -eq '045E' }).Count; $ps = 1; if ($f.Input.ContainsKey('PSSupport')) { $ps = [int]$f.Input.PSSupport }
+        if (($sony -and $ps) -or ($xbox -and $f.Input.XBoxSupport)) { & $say 'Warn' 'Steam is running and Steam Input is on for your kind of controller. Outside of Steam games it can move the mouse with your stick or send presses twice. Close Steam while you play Fortnite, or turn it off in Steam under Settings, Controller.' }
+        else { & $say 'Info' 'Steam is running. If presses arrive twice or the mouse pointer moves with the stick, close Steam and test again.' }
+    }
+    if ($f.Hide) { & $say 'Info' 'HidHide is installed. It hides controllers from programs. If Fortnite does not see yours, look there first.' }
+    foreach ($p in $real) {
+        if ($p.Vid -eq '045E' -and $p.How -eq 'bt') { & $say 'Info' 'Your Xbox controller is on Bluetooth. In one series of tests that was 3 to 6 ms slower than the cable or the Xbox Wireless Adapter.' }
+        elseif ($p.Vid -eq '054C' -and $p.How -eq 'usb' -and $p.Pid -ne '0DF2' -and $twice -notcontains $p.Name) { & $say 'Info' "By cable a $($p.Name) reports 250 times a second, over Bluetooth more often. Test both with ""Test my controller"" and keep the one without gaps." }
+    }
+    $ids = @($Global:STPadIds | Where-Object { $ST.ById[$_] -and (Test-STRec $ST.ById[$_] $ST.Hw.Code) }); if (-not @($pads | Where-Object { $_.How -eq 'bt' }).Count) { $ids = @($ids | Where-Object { $_ -ne 'btpower' }) }
+    if ($pads.Count -and -not @($find | Where-Object { $_[0] -in 'Bad', 'Warn' }).Count) { & $say 'Good' 'Nothing stands between your controller and the game.' }
+    return @{ Rows = $rows; Find = (Sort-STFindings $find.ToArray()); Ids = $ids }
+}
+function Get-STPadCheck {
+    $f = Get-STPadFacts; Write-STLog "PAD $(@($f.Pads | ForEach-Object { "$($_.Name) $($_.How)" }) -join ', '); made $($f.Made), bad $(@($f.Bad).Count), tools $(@($f.Tools) -join ' '), steam $($f.Steam)"
+    return (Get-STPadSay $f)
+}
+
 #endregion SHADOW-CORE
 $bootGone = @('ShadowNative', 'ShadowWifi', 'ShadowInput', 'ShadowMon' | Where-Object { -not ($_ -as [type]) })
 if ($bootGone.Count) { Write-STBoot "C# helpers missing: $($bootGone -join ', ')"; foreach ($x in @($Error | Select-Object -First 4)) { Write-STBoot "   $(([string]$x).Split("`n")[0])" } }
@@ -13754,7 +13832,7 @@ public class KbmScene : Scene3D {
 }
 
 // Reads a game controller: Xbox-style pads through XInput, everything else (PlayStation and older pads) through the Windows game controller interface.
-public class PadState { public bool On; public string Name = ""; public string Kind = ""; public double LX, LY, RX, RY, LT, RT, RestL, RestR; public int Battery = -1; public bool Wired; public bool[] B = new bool[17]; public uint Packet; }
+public class PadState { public bool On; public string Name = ""; public string Kind = ""; public double LX, LY, RX, RY, LT, RT, RestL, RestR; public int Battery = -1; public bool Wired, Sony; public bool[] B = new bool[17]; public uint Packet; }
 public static class Pads {
     [StructLayout(LayoutKind.Sequential)] struct XS { public uint packet; public ushort buttons; public byte lt, rt; public short lx, ly, rx, ry; }
     [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")] static extern uint XGet(uint i, ref XS s);
@@ -13762,7 +13840,7 @@ public static class Pads {
     [DllImport("xinput1_4.dll", EntryPoint = "XInputGetBatteryInformation")] static extern uint XBat(uint i, byte dev, ref BAT b);
     static int batIn;
     // Battery of the controller: 0 empty to 3 full, -1 not reported. Asked about every five seconds.
-    static void Power(PadState p) { if (batIn-- > 0) return; batIn = 300; BAT b = new BAT(); p.Battery = -1; p.Wired = false; try { if (XBat((uint)xi, 0, ref b) == 0) { p.Wired = b.type == 1; if (b.type == 2 || b.type == 3) p.Battery = b.level; } } catch (EntryPointNotFoundException) { } }
+    static void Power(PadState p) { if (batIn-- > 0) return; batIn = raw ? 5000 : 300; BAT b = new BAT(); p.Battery = -1; p.Wired = false; try { if (XBat((uint)xi, 0, ref b) == 0) { p.Wired = b.type == 1; if (b.type == 2 || b.type == 3) p.Battery = b.level; } } catch (EntryPointNotFoundException) { } }
     static double Off(double x, double y) { return Math.Min(1, Math.Sqrt(x * x + y * y)); }
     static double Raw(uint v, uint a, uint b) { return b > a ? ((double)v - a) / (b - a) * 2 - 1 : 0; }
     [StructLayout(LayoutKind.Sequential)] struct JIEX { public uint size, flags, x, y, z, r, u, v, buttons, num, pov, r1, r2; }
@@ -13772,9 +13850,13 @@ public static class Pads {
     static int xi = -1, jo = -1; static JCAPS jc; static int skip; static bool noX;
     // Button order: A B X Y LB RB Back Start L3 R3 Up Down Left Right Guide Pad Mute
     static readonly int[] xb = { 0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10, 0x40, 0x80, 1, 2, 4, 8 };
-    static double Dead(double v) { return Math.Abs(v) < 0.035 ? 0 : Fx.Clamp(v, -1, 1); }
+    static double Dead(double v) { return !raw && Math.Abs(v) < 0.035 ? 0 : Fx.Clamp(v, -1, 1); }
     static double Ax(uint v, uint a, uint b) { return b > a ? Dead(((double)v - a) / (b - a) * 2 - 1) : 0; }
-    public static bool Read(PadState p) {
+    static readonly object door = new object(); static bool raw;
+    public static bool Read(PadState p) { return Read(p, false); }
+    // all = the values as they are, for the test. The drawing on the page cuts off what is close to the center.
+    public static bool Read(PadState p, bool all) { lock (door) { raw = all; return Now(p); } }
+    static bool Now(PadState p) {
         for (int i = 0; i < p.B.Length; i++) p.B[i] = false;
         bool look = false; if (xi < 0 && jo < 0) { if (skip-- > 0) { p.On = false; return false; } look = true; skip = 45; }
         if (!noX) try {
@@ -13782,7 +13864,7 @@ public static class Pads {
             if (look) { for (uint i = 0; i < 4; i++) if (XGet(i, ref s) == 0) { xi = (int)i; batIn = 0; break; } }
             if (xi >= 0) {
                 if (XGet((uint)xi, ref s) != 0) { xi = -1; p.On = false; return false; }
-                p.On = true; p.Kind = "XInput"; p.Name = "Controller " + (xi + 1); p.Packet = s.packet; p.LX = Dead(s.lx / 32767.0); p.LY = Dead(-s.ly / 32767.0); p.RX = Dead(s.rx / 32767.0); p.RY = Dead(-s.ry / 32767.0); p.LT = s.lt / 255.0; p.RT = s.rt / 255.0; p.RestL = Off(s.lx / 32767.0, s.ly / 32767.0); p.RestR = Off(s.rx / 32767.0, s.ry / 32767.0); Power(p);
+                p.On = true; p.Sony = false; p.Kind = "XInput"; p.Name = "Controller " + (xi + 1); p.Packet = s.packet; p.LX = Dead(s.lx / 32767.0); p.LY = Dead(-s.ly / 32767.0); p.RX = Dead(s.rx / 32767.0); p.RY = Dead(-s.ry / 32767.0); p.LT = s.lt / 255.0; p.RT = s.rt / 255.0; p.RestL = Off(s.lx / 32767.0, s.ly / 32767.0); p.RestR = Off(s.rx / 32767.0, s.ry / 32767.0); Power(p);
                 for (int i = 0; i < xb.Length; i++) p.B[i] = (s.buttons & xb[i]) != 0; return true;
             }
         } catch (DllNotFoundException) { noX = true; } catch (EntryPointNotFoundException) { noX = true; }
@@ -13791,7 +13873,7 @@ public static class Pads {
             if (look && jo < 0) for (uint i = 0; i < 4; i++) { j.size = 52; j.flags = 0xFF; if (joyGetPosEx(i, ref j) == 0 && joyGetDevCaps(new UIntPtr(i), ref jc, (uint)Marshal.SizeOf(typeof(JCAPS))) == 0) { jo = (int)i; break; } }
             if (jo >= 0) {
                 j.size = 52; j.flags = 0xFF; if (joyGetPosEx((uint)jo, ref j) != 0) { jo = -1; p.On = false; return false; }
-                bool sony = jc.mid == 0x054C; p.On = true; p.Kind = "DirectInput"; p.Name = sony ? "PlayStation controller" : "Controller"; p.LX = Ax(j.x, jc.xmin, jc.xmax); p.LY = Ax(j.y, jc.ymin, jc.ymax); p.RX = Ax(j.z, jc.zmin, jc.zmax); p.RY = Ax(j.r, jc.rmin, jc.rmax); p.RestL = Off(Raw(j.x, jc.xmin, jc.xmax), Raw(j.y, jc.ymin, jc.ymax)); p.RestR = Off(Raw(j.z, jc.zmin, jc.zmax), Raw(j.r, jc.rmin, jc.rmax)); p.Battery = -1; p.Wired = false;
+                bool sony = jc.mid == 0x054C; p.On = true; p.Sony = sony; p.Kind = "DirectInput"; p.Name = sony ? "PlayStation controller" : "Controller"; p.LX = Ax(j.x, jc.xmin, jc.xmax); p.LY = Ax(j.y, jc.ymin, jc.ymax); p.RX = Ax(j.z, jc.zmin, jc.zmax); p.RY = Ax(j.r, jc.rmin, jc.rmax); p.RestL = Off(Raw(j.x, jc.xmin, jc.xmax), Raw(j.y, jc.ymin, jc.ymax)); p.RestR = Off(Raw(j.z, jc.zmin, jc.zmax), Raw(j.r, jc.rmin, jc.rmax)); p.Battery = -1; p.Wired = false;
                 p.LT = sony ? (Ax(j.v, jc.vmin, jc.vmax) + 1) / 2 : 0; p.RT = sony ? (Ax(j.u, jc.umin, jc.umax) + 1) / 2 : 0; uint b = j.buttons; int[] map = sony ? new int[] { 1, 2, 0, 3, 4, 5, 8, 9, 10, 11 } : new int[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
                 for (int i = 0; i < map.Length; i++) p.B[i] = (b & (1u << map[i])) != 0; if (sony) { p.B[14] = (b & (1u << 12)) != 0; p.B[15] = (b & (1u << 13)) != 0; if (p.LT < 0.02 && (b & (1u << 6)) != 0) p.LT = 1; if (p.RT < 0.02 && (b & (1u << 7)) != 0) p.RT = 1; }
                 if (j.pov != 0xFFFF && j.pov <= 36000) { double a = j.pov / 100.0; p.B[10] = a > 292 || a < 68; p.B[13] = a > 22 && a < 158; p.B[11] = a > 112 && a < 248; p.B[12] = a > 202 && a < 338; }
@@ -13921,6 +14003,134 @@ public class PadScene : Scene {
     static void Bar(DrawingContext dc, double x, double y, double w, string name, double v) {
         if (w < 10) return; double tx = 0; if (name != "") { FormattedText f = Fx.Ft(name, 10.5, Fx.B("#8B7E98"), true, Fx.Mono); dc.DrawText(f, new Point(x, y - 4)); tx = 24; f = Fx.Ft(Math.Round(v * 100) + "%", 10.5, Fx.B("#E9DFF0"), true, Fx.Mono); dc.DrawText(f, new Point(x + w - f.Width, y - 4)); w -= 60; }
         dc.DrawRoundedRectangle(Fx.B("#241A2C"), null, new Rect(x + tx, y, w, 6), 3, 3); if (v > 0.01) dc.DrawRoundedRectangle(Fx.AccentH, null, new Rect(x + tx, y, Math.Max(6, w * v), 6), 3, 3);
+    }
+}
+// The controller test of the Controller page. A thread of its own reads the raw values about a thousand times a second, only while the test runs.
+public class PadTest {
+    public const int Dirs = 48;                                    // directions around the edge, the first one points right, then clockwise
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+    public readonly double[] EdgeL = new double[Dirs], EdgeR = new double[Dirs]; public readonly int[] Press = new int[17], Bounce = new int[17]; public readonly bool[] Held = new bool[17];
+    public double LX, LY, RX, RY, LT, RT, RestL, RestR, RestLT, RestRT, TopLT, TopRT, TurnL, TurnR, LongGap; public int Gaps, Drops, Step; public bool On, Seen, Done, Running, Wired, Sony; public string Name = "", Kind = ""; public int Battery = -1;
+    // Seconds that nothing moved yet, for the countdown of the first step.
+    public double Calm { get { return calm < 0 ? 0 : last - calm; } }
+    readonly object gate = new object(); readonly double[] up = new double[17], at0 = new double[6]; double calm = -1, last = -1, change = -1, cx, cy, dx, dy, angL = double.NaN, angR = double.NaN; uint packet; readonly List<double> waits = new List<double>();
+    volatile bool stop; System.Threading.Thread own;
+    static double Len(double x, double y) { return Math.Sqrt(x * x + y * y); }
+    public void Start() {
+        Running = true; stop = false; Go(1);
+        own = new System.Threading.Thread(delegate() {
+            PadState p = new PadState(); System.Diagnostics.Stopwatch w = System.Diagnostics.Stopwatch.StartNew();
+            try { timeBeginPeriod(1); while (!stop) { bool on = Pads.Read(p, true); if (on) Take(w.Elapsed.TotalSeconds, p); else { if (On) Drops++; On = false; } System.Threading.Thread.Sleep(on ? 1 : 100); } } catch { } finally { timeEndPeriod(1); }
+        });
+        own.IsBackground = true; own.Priority = System.Threading.ThreadPriority.AboveNormal; own.Start();
+    }
+    public void Stop() { stop = true; Running = false; }
+    // 1 at rest, 2 around the edge, 3 triggers, 4 buttons
+    public void Go(int step) {
+        lock (gate) {
+            Step = step; Done = false; calm = change = -1; angL = angR = double.NaN;
+            if (step == 1) { Array.Clear(EdgeL, 0, Dirs); Array.Clear(EdgeR, 0, Dirs); Array.Clear(Press, 0, 17); Array.Clear(Bounce, 0, 17); for (int i = 0; i < 17; i++) up[i] = -9; RestL = RestR = RestLT = RestRT = -1; TopLT = TopRT = TurnL = TurnR = LongGap = 0; Gaps = Drops = 0; waits.Clear(); }
+        }
+    }
+    // One reading at a moment (in seconds). Everything is worked out here, so it can be checked without a controller.
+    public void Take(double now, PadState p) {
+        lock (gate) {
+            On = Seen = true; Name = p.Name; Kind = p.Kind; Sony = p.Sony; Wired = p.Wired; Battery = p.Battery; LX = p.LX; LY = p.LY; RX = p.RX; RY = p.RY; LT = p.LT; RT = p.RT;
+            double rl = Len(LX, LY), rr = Len(RX, RY), since = last < 0 ? 0 : now - last; last = now;
+            if (Step == 1) {
+                double[] v = { LX, LY, RX, RY, LT, RT }; bool moved = calm < 0 || rl > 0.4 || rr > 0.4; for (int i = 0; i < 6; i++) if (Math.Abs(v[i] - at0[i]) > 0.04) moved = true; for (int i = 0; i < 17; i++) if (p.B[i]) moved = true;
+                if (moved) { calm = now; v.CopyTo(at0, 0); RestL = RestR = RestLT = RestRT = 0; }
+                // the first half second does not count: the sticks still swing back
+                if (now - calm > 0.5) { RestL = Math.Max(RestL, rl); RestR = Math.Max(RestR, rr); RestLT = Math.Max(RestLT, LT); RestRT = Math.Max(RestRT, RT); }
+                Done = now - calm >= 3;
+            } else if (Step == 2) {
+                Around(EdgeL, LX, LY, rl, ref angL, ref TurnL); Around(EdgeR, RX, RY, rr, ref angR, ref TurnR);
+                bool all = TurnL > 12.5 && TurnR > 12.5; for (int i = 0; i < Dirs; i++) if (EdgeL[i] == 0 || EdgeR[i] == 0) all = false; Done = all;
+                if (p.Packet != packet || change < 0) {
+                    // Silent: no report for 30 ms while a stick went on along the edge. If this thread itself came late, it does not count.
+                    if (change >= 0 && since < 0.012) {
+                        double wait = now - change, jump = Math.Max(rl > 0.5 && Len(cx, cy) > 0.5 ? Len(LX - cx, LY - cy) : 0, rr > 0.5 && Len(dx, dy) > 0.5 ? Len(RX - dx, RY - dy) : 0);
+                        if (wait >= 0.03) { if (jump >= 0.12) { Gaps++; LongGap = Math.Max(LongGap, wait); } } else if (jump > 1.2 * wait && waits.Count < 8000) waits.Add(wait);
+                    }
+                    change = now; packet = p.Packet; cx = LX; cy = LY; dx = RX; dy = RY;
+                }
+            } else if (Step == 3) {
+                // The thumbs are off the sticks again. They come to rest in another place than before, and that counts too.
+                if (calm < 0 || Math.Abs(LX - at0[0]) > 0.02 || Math.Abs(LY - at0[1]) > 0.02 || Math.Abs(RX - at0[2]) > 0.02 || Math.Abs(RY - at0[3]) > 0.02) { calm = now; at0[0] = LX; at0[1] = LY; at0[2] = RX; at0[3] = RY; }
+                if (now - calm > 0.5) { if (rl < 0.3) RestL = Math.Max(RestL, rl); if (rr < 0.3) RestR = Math.Max(RestR, rr); }
+                TopLT = Math.Max(TopLT, LT); TopRT = Math.Max(TopRT, RT); Done = TopLT >= 0.9 && TopRT >= 0.9 && LT < 0.1 && RT < 0.1;
+            } else if (Step == 4) {
+                bool all = true;
+                for (int i = 0; i < 17; i++) {
+                    // Nobody lets go and presses again within 20 ms: that is the contact.
+                    if (p.B[i] && !Held[i]) { if (now - up[i] < 0.02) Bounce[i]++; else Press[i]++; } else if (!p.B[i] && Held[i]) up[i] = now;
+                    if (i < 14 && Press[i] == 0) all = false;
+                }
+                Done = all;
+            }
+            for (int i = 0; i < 17; i++) Held[i] = p.B[i];
+        }
+    }
+    static void Around(double[] edge, double x, double y, double r, ref double ang, ref double turn) {
+        if (r < 0.5) { ang = double.NaN; return; }
+        double a = Math.Atan2(y, x); int k = (int)Math.Floor(a / (2 * Math.PI) * Dirs + 0.5); k = (k % Dirs + Dirs) % Dirs; if (r > edge[k]) edge[k] = r;
+        if (!double.IsNaN(ang)) { double d = Math.Abs(a - ang); turn += Math.Min(d, 2 * Math.PI - d); } ang = a;
+    }
+    // Reports a second while the sticks moved, from the middle one of all waits. 0: too few to say.
+    public int Hz() { lock (gate) { if (waits.Count < 60) return 0; List<double> l = new List<double>(waits); l.Sort(); return (int)Math.Round(1 / Math.Max(0.001, l[l.Count / 2])); } }
+    // The weakest direction of one stick: "percent|direction", or empty when it was not rolled all the way around.
+    static readonly string[] way = { "right", "lower right", "bottom", "lower left", "left", "upper left", "top", "upper right" };
+    public string Weak(bool left) { double[] e = left ? EdgeL : EdgeR; int k = 0; for (int i = 0; i < Dirs; i++) { if (e[i] == 0) return ""; if (e[i] < e[k]) k = i; } return Math.Min(100, Math.Floor(e[k] * 100 + 0.5)) + "|" + way[(k + 3) / 6 % 8]; }
+    public static readonly string[] Xbox = { "A", "B", "X", "Y", "LB", "RB", "VIEW", "MENU", "L3", "R3", "UP", "DOWN", "LEFT", "RIGHT" }, PlaySt = { "CROSS", "CIRCLE", "SQUARE", "TRIANGLE", "L1", "R1", "CREATE", "OPTIONS", "L3", "R3", "UP", "DOWN", "LEFT", "RIGHT" };
+    public string[] Names { get { return Sony ? PlaySt : Xbox; } }
+}
+
+// What the controller test shows: both sticks with the edge they reached, both triggers, all buttons.
+public class PadLab : Scene {
+    public PadTest Test; public double DeadL, DeadR;                // the dead zones of the last test, 0 to 1
+    readonly Layer ink = new Layer(); readonly double[] tx = new double[36], ty = new double[36]; int tn;
+    static readonly Brush label = Fx.B("#8A80A0"), text = Fx.B("#F6F1FA"), face = Fx.B("#120C1E"), chip = Fx.B("#1C1430"), fill = Fx.B("#38F036D8"), dim = Fx.B("#50F036D8"), hot = Fx.B("#FF6AE6"), good = Fx.B("#3DDC97"), warn = Fx.B("#FFB547");
+    static readonly Pen rim = Pn("#3A2C54", 1.4), faint = Pn("#241A38", 1), edge = Pn("#F036D8", 2), bad = Pn("#FFB547", 3), dead = Dash("#A855FF", 1.4), box = Pn("#3A2C54", 1), boxOn = Pn("#3DDC97", 1.2), boxHit = Pn("#FFB0F2", 1.4), boxBad = Pn("#FFB547", 1.6), track = Pn("#80FF6AE6", 1.6);
+    static Pen Pn(string c, double w) { Pen p = new Pen(Fx.B(c), w); p.LineJoin = PenLineJoin.Round; p.StartLineCap = p.EndLineCap = PenLineCap.Round; p.Freeze(); return p; }
+    static Pen Dash(string c, double w) { Pen p = new Pen(Fx.B(c), w); p.DashStyle = new DashStyle(new double[] { 3, 3 }, 0); p.Freeze(); return p; }
+    public PadLab() { Children.Add(ink); MinHeight = 300; }
+    // Without a test nothing moves, so it is drawn four times a second only.
+    protected override double Gap { get { return Test != null && Test.Running ? base.Gap : 0.25; } }
+    static string N(double v) { return (Math.Round(v, 2) + 0.0).ToString("0.00", CultureInfo.InvariantCulture); }   // + 0.0: no "-0.00"
+    void Mid(DrawingContext dc, string s, double size, Brush b, bool bold, double x, double y) { FormattedText t = Fx.Ft(s, size, b, bold, Fx.Ui); dc.DrawText(t, new Point(x - t.Width / 2, y - t.Height / 2)); }
+    void Dial(DrawingContext dc, double x, double y, double r, bool left) {
+        double[] e = left ? Test.EdgeL : Test.EdgeR; double sx = left ? Test.LX : Test.RX, sy = left ? Test.LY : Test.RY, rest = left ? Test.RestL : Test.RestR, dz = left ? DeadL : DeadR; Point c = new Point(x, y);
+        dc.DrawEllipse(face, rim, c, r, r); dc.DrawEllipse(null, faint, c, r / 2, r / 2); dc.DrawLine(faint, new Point(x - r, y), new Point(x + r, y)); dc.DrawLine(faint, new Point(x, y - r), new Point(x, y + r));
+        int have = 0; for (int i = 0; i < PadTest.Dirs; i++) if (e[i] > 0) have++;
+        if (have == PadTest.Dirs) { StreamGeometry g = new StreamGeometry(); using (StreamGeometryContext k = g.Open()) for (int i = 0; i < PadTest.Dirs; i++) { Point q = At(c, r, e[i], i); if (i == 0) k.BeginFigure(q, true, true); else k.LineTo(q, false, false); } g.Freeze(); dc.DrawGeometry(fill, null, g); }
+        for (int i = 0; i < PadTest.Dirs; i++) { int j = (i + 1) % PadTest.Dirs; if (e[i] > 0 && e[j] > 0) dc.DrawLine(e[i] < 0.95 || e[j] < 0.95 ? bad : edge, At(c, r, e[i], i), At(c, r, e[j], j)); }
+        if (dz > 0) dc.DrawEllipse(null, dead, c, r * dz, r * dz);
+        if (Test.Running) for (int i = 0, o = left ? 0 : 18; i < 17; i++) { int a = (tn + i) % 18 + o, b = (tn + i + 1) % 18 + o; dc.PushOpacity(i / 17.0); dc.DrawLine(track, new Point(x + tx[a] * r, y + ty[a] * r), new Point(x + tx[b] * r, y + ty[b] * r)); dc.Pop(); }
+        double l = Math.Max(1, Math.Sqrt(sx * sx + sy * sy) / 1.12); Point p = new Point(x + sx / l * r, y + sy / l * r); dc.DrawEllipse(dim, null, p, 9, 9); dc.DrawEllipse(hot, null, p, 4.5, 4.5);
+        Mid(dc, left ? "LEFT STICK" : "RIGHT STICK", 11, label, true, x, y - r - 17); Mid(dc, rest < 0 ? "x " + N(sx) + "   y " + N(-sy) : "at rest " + (rest * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%   x " + N(sx) + "   y " + N(-sy), 11.5, label, false, x, y + r + 17);
+    }
+    static Point At(Point c, double r, double v, int i) { double a = i * 2 * Math.PI / PadTest.Dirs; v = Math.Min(v, 1.12); return new Point(c.X + Math.Cos(a) * v * r, c.Y + Math.Sin(a) * v * r); }
+    void Pull(DrawingContext dc, double x, double y, double h, double v, double top, string name) {
+        Rect b = new Rect(x - 11, y, 22, h); dc.DrawRoundedRectangle(face, box, b, 6, 6); double f = Fx.Clamp(v, 0, 1) * (h - 6);
+        if (f > 1) dc.DrawRoundedRectangle(Fx.Accent, null, new Rect(x - 8, y + h - 3 - f, 16, f), 4, 4);
+        if (top > 0) { double t = y + h - 3 - Fx.Clamp(top, 0, 1) * (h - 6); dc.DrawLine(top >= 0.98 ? boxOn : bad, new Point(x - 11, t), new Point(x + 11, t)); }
+        Mid(dc, name, 11, label, true, x, y - 17); Mid(dc, Math.Round(v * 100).ToString(CultureInfo.InvariantCulture) + "%", 11.5, label, false, x, y + h + 17);
+    }
+    static readonly int[] seat = { 10, 11, 12, 13, -1, 0, 1, 2, 3, -1, 4, 5, 8, 9, -1, 6, 7 };   // directions, face buttons, shoulders and sticks, small buttons: one row each
+    protected override void Tick(double dt) {
+        if (Test != null && dt > 0) { tx[tn] = Math.Max(-1.12, Math.Min(1.12, Test.LX)); ty[tn] = Math.Max(-1.12, Math.Min(1.12, Test.LY)); tx[tn + 18] = Math.Max(-1.12, Math.Min(1.12, Test.RX)); ty[tn + 18] = Math.Max(-1.12, Math.Min(1.12, Test.RY)); tn = (tn + 1) % 18; }
+        using (DrawingContext dc = ink.Open()) {
+            double w = ActualWidth, h = ActualHeight; if (Test == null || w < 300 || h < 160) return;
+            double r = Math.Min(h / 2 - 34, w * 0.145), y = h / 2, lx = r * 1.12 + 14, rx = w - lx; Dial(dc, lx, y, r, true); Dial(dc, rx, y, r, false);
+            double a = lx + r * 1.12 + 34, b = rx - r * 1.12 - 34; Pull(dc, a, y - r, r * 2, Test.LT, Test.TopLT, Test.Sony ? "L2" : "LT"); Pull(dc, b, y - r, r * 2, Test.RT, Test.TopRT, Test.Sony ? "R2" : "RT");
+            string[] nm = Test.Names; double x0 = a + 30, x1 = b - 30, gap = 8, cw = Math.Min(92, (x1 - x0 - 3 * gap) / 4), ch = 30, yy = y - 2 * ch - 1.5 * gap, xx = 0; if (cw < 26) return;
+            for (int i = 0, n = 0; i < seat.Length; i++) {
+                if (seat[i] < 0) { yy += ch + gap; n = 0; continue; }
+                int cols = i >= 15 ? 2 : 4; xx = (x0 + x1) / 2 - (cols * cw + (cols - 1) * gap) / 2 + n++ * (cw + gap); int k = seat[i]; bool hit = Test.Held[k]; Rect q = new Rect(xx, yy, cw, ch);
+                dc.DrawRoundedRectangle(hit ? Fx.Accent : chip, Test.Bounce[k] > 0 ? boxBad : hit ? boxHit : Test.Press[k] > 0 ? boxOn : box, q, 8, 8); Mid(dc, nm[k], cw < 60 ? 9 : 10.5, hit || Test.Press[k] > 0 ? text : label, true, xx + cw / 2, yy + ch / 2);
+            }
+        }
     }
 }
 
@@ -17247,6 +17457,7 @@ function Set-STState($State) {
     Update-STCards
     Update-STCounts
     if ($UI.LapPanel -and $UI.Current -eq 'Laptop') { Show-STLapSteps $UI.LapLevel }
+    if ($UI.PadPanel -and $UI.Current -eq 'Controller') { Show-STPadSteps $UI.PadPart }
 }
 # How much of a page is on: a small bar at the top, and a number in the heading of each group.
 function Update-STPageDone($pg) {
@@ -17402,7 +17613,7 @@ function Show-STPage([string]$Name) {
     if ($UI.Build -and $UI.Build -contains $Name) { Build-STNextPage $Name }
     if (-not $UI.PageMap.Contains($Name)) { return }
     $fresh = ($UI.Current -ne $Name)
-    if ($fresh) { Stop-STPoll }
+    if ($fresh) { Stop-STPoll; Stop-STPadTest }
     Start-STUsage $Name
     foreach ($pg in $UI.PageMap.Values) { if ($pg.Name -eq $Name) { $pg.Root.Visibility = 'Visible' } else { $pg.Root.Visibility = 'Collapsed' } }
     $UI.Current = $Name
@@ -18935,6 +19146,14 @@ function Open-STGenerator {
 #  Update log: every update with its day, the newest first
 # ---------------------------------------------------------------------------
 $Global:STNews = @(
+    @('6.1', 'Jan 2, 2027', @(
+        'Fortnite on a controller, new at the top of the Controller page.'
+        'Test my controller: sticks at rest, sticks around the edge, triggers, every button and gaps in the connection, in one minute. It names the dead zone your own sticks need.'
+        'Check my controller: how it is connected, faults in its driver, programs that send every press twice, and Steam Input. One button keeps the controller awake.'
+        'My Fortnite values: a list for your sensitivity, dead zones, curve and editing, one for Build and one for Zero Build, and one for your buttons, next to what known players use.'
+        'A guide with 33 steps: connection, every controller setting in Fortnite, buttons, faster edits, practice, tests, and what to do when something is wrong. Every step says what it costs and how to go back.'
+        'What Epic forbids stands in the guide too: no macros, no turbo, no recoil scripts. Shadow Tweaks has none of them.'
+        'Corrected: a cable is not the best way for every controller. The page now says what fits Xbox and what fits PlayStation controllers.')),
     @('6.0', 'Jan 2, 2027', @(
         'Record my game, new on the Live page: average FPS, 1% low, stutters and a curve of the whole recording, counted the way reviewers do. It says what holds you back: graphics card, processor, heat, power, memory or a limit.'
         'It keeps your last six recordings and compares two of the same game, so you see if a change really helped.'
@@ -19705,7 +19924,7 @@ function Add-STPadHero($pg) {
     if (-not $UI.Poll) { $UI.Poll = @{ Btns = @() } }
     $UI.Poll.C = @{ Tile = $UI.PadTiles.Rate }
     $UI.Poll.Btns += $b
-    $UI.PadTiles.Rate.ToolTip = 'A cable is usually the fastest. Bluetooth often reads 125 to 250 Hz.'
+    $UI.PadTiles.Rate.ToolTip = 'Xbox controllers send about 125 reports a second. PlayStation controllers send 250 by cable and more over Bluetooth.'
     $tip = 'How far the stick is from its center while you do not touch it. The dead zone in your games has to be larger than this, or the picture drifts.'
     $UI.PadTiles.L.ToolTip = $tip; $UI.PadTiles.R.ToolTip = $tip
     Set-STPadTiles $sc
@@ -21330,6 +21549,340 @@ $Global:STLapSteps['Level 5'] = @(
 )
 $Global:STLapLevels['Level 4'] = 'For strong gaming laptops that already run well. Every step is measured, and the experimental ones say so.'
 $Global:STLapLevels['Level 5'] = 'For experts, and for everybody with a fault nobody can explain. These steps find the reason instead of changing things.'
+# ---------------------------------------------------------------------------
+#  Fortnite controller guide (6.1). The same fields as the laptop guide: T name, Cat category, Fx what it changes, Fit for whom, Do the exact steps,
+#  Gain, Bad downside, Try test, Undo, Adm rights. Ids: switches behind the button. Go: where the button leads.
+# ---------------------------------------------------------------------------
+$Global:STPadSteps = [ordered]@{
+    'Controller and PC' = @(
+        @{ T = 'Connect it the right way'; Cat = 'Connection'; Fx = 'Input delay and dropouts'; Fit = 'Every controller'; Go = 'spot:Controller:padcheck'; B = 'Check my controller'
+           Do = 'Xbox controller: use the cable or the Xbox Wireless Adapter. Bluetooth comes last.', 'PlayStation controller: try the cable and Bluetooth, and keep the one without dropouts. By cable a DualSense or DualShock 4 reports 250 times a second, over Bluetooth more often.', 'Controller with a USB radio stick: use the stick, not Bluetooth. Put it close to the controller and away from USB 3 drives and cables, which disturb the 2.4 GHz band. A USB extension cable helps.', 'Cable: use one that carries data. Some cables only charge. Plug it straight into the PC, not into a hub.'
+           Gain = 'In one series of tests an Xbox controller needed 3 to 6 ms more over Bluetooth than by cable or adapter. A steady connection matters more than those few milliseconds.'
+           Bad = 'A cable can pull at your hands.'; Try = 'Run "Test my controller" once per connection and compare the reports a second and the gaps.'; Undo = 'Plug it in the way it was.' },
+        @{ T = 'Keep Windows from putting it to sleep'; Cat = 'USB and Bluetooth power'; Fx = 'Dropouts, first press after a break'; Fit = 'Every controller'; Ids = 'usbsuspend usb3lpm padpower btpower padservices xboxbtn'
+           Do = 'Turn on the switches behind the button. By hand: Device Manager, the controller or the Bluetooth radio, Power Management, untick "Allow the computer to turn off this device to save power".', 'Steam can switch a wireless controller off after a while without a press. Steam, Settings, Controller, "Idle Gamepad Shutdown Timeout" changes that.'
+           Gain = 'The controller stays awake, so the first press after a quiet moment is not late.'
+           Bad = 'A laptop uses a little more battery.'; Try = 'Leave the controller alone for 5 minutes, then press a button and look if it answers at once.' },
+        @{ T = 'Update the firmware of the controller'; Cat = 'Firmware'; Fx = 'Faults and connection'; Fit = 'Controllers whose maker offers updates'; Go = 'spot:Controller:padapps'; B = 'Open the maker apps'
+           Do = 'Use a data cable and a full battery. Do not unplug it during the update, and update one controller at a time.', 'Xbox: "Xbox Accessories" from the Microsoft Store, three dots, Firmware version.', 'DualSense and DualSense Edge: "PlayStation Accessories" from Sony. For the DualShock 4 no update program for the PC was found.', 'Others: the app of the maker, for example GameSir Connect, Flydigi, 8BitDo or Razer. Take the file for exactly your model.'
+           Gain = 'Makers repair dropouts and wrong readings this way. Nobody promises less delay, so do not expect it.'
+           Bad = 'An update that is cut off can leave the controller unusable until it is repeated.'; Try = 'Run "Test my controller" before and after.'; Undo = 'Most makers do not let you go back to an older version.' },
+        @{ T = 'Calibrate the sticks and triggers'; Cat = 'Calibration'; Fx = 'Drift and full reach'; Fit = 'Xbox Wireless Controller, Elite Series 2, and controllers whose maker app can do it'; Go = 'spot:Controller:padtest'; B = 'Test my controller'
+           Do = 'Test first. If a stick rests far from 0 or does not reach the edge, calibrate it.', 'Xbox: "Xbox Accessories" has a calibration for the sticks and one for the triggers.', 'PlayStation: Sony''s program has no stick calibration. Web tools that write into the controller can make it unusable when the connection drops while they save, and they do not repair a worn stick. We do not recommend them.', 'The old Windows calibration (joy.cpl) only reaches older games. For an Xbox controller in Fortnite it brings nothing.'
+           Gain = 'Small faults in the center and at the edge go away, so a smaller dead zone is enough.'
+           Bad = 'A worn stick keeps drifting. Then only a new stick module or a new controller helps.'; Try = 'Run "Test my controller" again and compare the numbers at rest.'; Undo = 'Run the calibration again.' },
+        @{ T = 'One program, not three'; Cat = 'Software'; Fx = 'Double presses and wrong buttons'; Fit = 'PCs with Steam, DS4Windows, DSX or reWASD'; Go = 'spot:Controller:padcheck'; B = 'Check my controller'
+           Do = 'Fortnite on PC reads Xbox controllers, the DualShock 4 and the DualSense by itself. For Fortnite you need none of these programs.', 'Close DS4Windows, DSX, reWASD and JoyToKey before you play, and test without them.', 'Steam: Settings, Controller. Turn "Enable Steam Input" off for your kind of controller, or close Steam while you play.', 'If you need one of them, use only one, and hide the real controller from the game with the option of that program. DS4Windows 3 and its driver ViGEmBus get no updates any more.'
+           Gain = 'Every press arrives once. Two programs, or the real and a made-up controller side by side, send it twice.'
+           Bad = 'Without such a program its own profiles, macros and lights are gone.'; Try = 'Open Notepad and move the stick. If the pointer moves or letters appear, a program is still at work.'; Undo = 'Start the program again.' },
+        @{ T = 'Drivers, Game Mode and the power plan'; Cat = 'Windows'; Fx = 'Faults and steady FPS'; Fit = 'Every PC'; Ids = 'gamemode bgapps bgprio shadowplan shadowlaptop powermode'
+           Do = 'Drivers: Windows brings the right one by itself. In Device Manager no controller may have a yellow sign. If one has, right-click it, Uninstall device, unplug it, restart the PC and plug it in again.', 'Never use a "driver updater" program from the internet.', 'Turn on the switches behind the button. They keep the background quiet while you play.'
+           Gain = 'None of this changes the controller itself. It keeps the FPS steady, and steady FPS is what makes a stick feel the same in every fight.'
+           Bad = 'Store apps show messages only while they are open.'; Try = 'Watch the lowest FPS in busy fights, before and after.' }
+    )
+    'Fortnite settings' = @(
+        @{ T = 'Write down your values first'; Cat = 'Preparation'; Fx = 'Nothing yet'; Fit = 'Everybody'; Go = 'spot:Controller:padvals'; B = 'My Fortnite values'
+           Do = 'In Fortnite open Settings, Controller Options and switch on Advanced Options for looking.', 'Type your values into the list on this page. Shadow Tweaks keeps them, one list for Build and one for Zero Build.', 'Fortnite keeps these settings in a packed file and in the cloud, so no program can change them safely. You type them in yourself.'
+           Gain = 'You can always go back.'
+           Bad = 'Five minutes of typing.'; Try = 'Close and open Shadow Tweaks: the values are still there.'; Undo = 'Nothing was changed.' },
+        @{ T = 'Dead zones: as small as your sticks allow'; Cat = 'Sticks'; Fx = 'Small movements and drift'; Fit = 'Every controller'; Go = 'spot:Controller:padtest'; B = 'Test my controller'
+           Do = 'Run "Test my controller". It measures both sticks at rest and names the smallest dead zone without drift.', 'Type them in under Controller Dead Zone: left and right.', 'Known players use 5 to 10% left and 5 to 9% right. Do not copy them: this value belongs to your own sticks.', 'If the view or your character moves by itself, go up by 1.'
+           Gain = 'With a large dead zone the first part of every small aim movement does nothing.'
+           Bad = 'Too small shows as drift. Sticks wear, so test again every few weeks.'; Try = 'Let go of both sticks in Creative and look at one point for 10 seconds. Nothing may move.'; Undo = 'Type the old value in.' },
+        @{ T = 'Look speed and ADS speed'; Cat = 'Sensitivity'; Fx = 'Aim and turning'; Fit = 'Everybody'; Go = 'spot:Controller:padvals'; B = 'My Fortnite values'
+           Do = 'Look Horizontal and Vertical Speed: how fast the view turns. ADS Horizontal and Vertical Speed: the same while you aim down sights. That is also the aim or scoped sensitivity of a controller.', 'Start with your own values. New to it? Known players stand between 43 and 56% for looking and 7 and 16% for ADS.', 'You shoot past the target: go down by 2 or 3. You cannot follow it: go up by 2 or 3.', 'Change one value, play 10 minutes in Creative, then the next one. After that leave them alone for a week.'
+           Gain = 'The right speed is the one at which you stop on the target. Nobody can read it off a list.'
+           Bad = 'Your aim gets worse for a day or two after every change.'; Try = 'Turn onto a tree 20 times and count how often you stop on it.'; Undo = 'Type the old value in.' },
+        @{ T = 'Turning boosts and ramp time'; Cat = 'Sensitivity'; Fx = 'Speed at full stick'; Fit = 'Everybody'; Go = 'spot:Controller:padvals'; B = 'My Fortnite values'
+           Do = 'Turning Horizontal and Vertical Boost add speed when the stick is all the way out. The ADS boosts do the same while you aim.', 'Most guides set all four to 0%. Then the same stick position always gives the same speed.', 'Turning Boost Ramp Time and "Instant Boost When Building" only do something when a boost is above 0%.'
+           Gain = 'A turn you can learn, because it does not speed up in the middle.'
+           Bad = 'Turning around takes longer without a boost. Raise the look speed a little if you need it.'; Try = 'Turn around once with the stick all the way out. It has to feel even.'; Undo = 'Type the old value in.' },
+        @{ T = 'Look Dampening Time'; Cat = 'Sensitivity'; Fx = 'The start of every movement'; Fit = 'Everybody'; Go = 'spot:Controller:padvals'; B = 'My Fortnite values'
+           Do = 'It is the time until the full turning speed is reached after the first stick movement.', 'Start with 0.00. If tiny corrections are too jumpy for you, go up a little.'
+           Gain = 'At 0.00 the view follows the stick at once.'
+           Bad = 'Guides differ: some advise 0.00, some 0.20 seconds. No test shows a winner.'; Try = 'Tap the stick lightly 10 times next to a target. You want the same small step each time.'; Undo = 'Type the old value in.' },
+        @{ T = 'Linear or Exponential'; Cat = 'Stick curve'; Fx = 'How small movements feel'; Fit = 'Everybody'; Go = 'spot:Controller:padvals'; B = 'My Fortnite values'
+           Do = 'Linear uses the stick as it is: half the way is half the speed.', 'Exponential makes small movements count less, so fine aiming is easier and big turns still work.', 'Pick one and stay with it. After a change the look speed has to be set again.'
+           Gain = 'Good players use both. No test shows that one aims better, and nothing proves that the curve changes aim assist.'
+           Bad = 'Switching back and forth costs you the feeling in your thumb.'; Try = 'Play one evening with each, with the look speed set for it.'; Undo = 'Pick the other curve.' },
+        @{ T = 'Aim assist'; Cat = 'Aim'; Fx = 'Help close to a target'; Fit = 'Controller players'; Go = 'spot:Controller:padvals'; B = 'My Fortnite values'
+           Do = 'Set Aim Assist Strength to 100%. It is only shown with Advanced Options on.', 'Aim with the left stick too: step with the target instead of only turning the view.', 'With gyro aiming on, aim assist is off.'
+           Gain = 'It slows the view close to a target. It does not aim for you.'
+           Bad = 'Nobody can promise more aim assist through more FPS or through a special setting, whatever a video says.'; Try = 'Follow a moving target in Creative with 100% and with 0%.'; Undo = 'Type the old value in.' },
+        @{ T = 'Build and edit speed'; Cat = 'Sensitivity'; Fx = 'Building and editing'; Fit = 'Build modes only'; Go = 'spot:Controller:padvals'; B = 'My Fortnite values'
+           Do = 'Build Mode Sensitivity and Edit Mode Sensitivity multiply your look speed.', 'Known players use 1.8x to 2.3x for both.', 'You select one tile too many while editing: go down by 0.1. You wait for the view: go up by 0.1.'
+           Gain = 'Fast when you build, calm when you shoot.'
+           Bad = 'In Zero Build both do nothing.'; Try = 'Make the same edit 20 times and count the clean ones.'; Undo = 'Type the old value in.' },
+        @{ T = 'Tweak Zone'; Cat = 'Aim, to try out'; Fx = 'Tiny aim movements'; Fit = 'Players who know their dead zone'; Go = 'spot:Controller:padtest'; B = 'Test my controller'
+           Do = 'New since version 41: tiny stick movements inside the dead zone move the crosshair itself, not the view.', 'Leave it off until your dead zones are right. Then try it in Creative and keep it only if it feels better.', 'With it on, the crosshair leaves the middle of the screen. A crosshair overlay or one from the monitor is then wrong.'
+           Gain = 'Fine corrections that the dead zone used to swallow.'
+           Bad = 'Guides name very different values, so there is no good start value. It does not make aim assist stronger.'; Try = 'Aim at a small point far away and make tiny corrections, with it on and off.'; Undo = 'Switch it off.' },
+        @{ T = 'Vibration, trigger effects and gyro'; Cat = 'Comfort'; Fx = 'Feeling and battery'; Fit = 'Controllers with these parts'
+           Do = 'Vibration: many players switch it off, because it moves the hand while they shoot.', 'Adaptive triggers of the DualSense: for Fortnite on PC no source shows that they work. If your triggers are hard to pull, switch the effect off on the controller or in its app.', 'Gyro aiming works with DualShock 4 and DualSense on PC. Xbox controllers have no sensor for it. While it is active, aim assist is off.'
+           Gain = 'A calmer hand and a longer battery.'
+           Bad = 'Without vibration you miss a hint when you are hit.'; Try = 'Play one evening with it and one without it.'; Undo = 'Switch it on again.' }
+    )
+    'Buttons and editing' = @(
+        @{ T = 'Pick a layout'; Cat = 'Buttons'; Fx = 'Comfort and speed'; Fit = 'Everybody'
+           Do = 'Fortnite, Settings, Controller Mapping. Builder Pro puts wall, floor, stairs and roof on the shoulder buttons and triggers. Most guides start from there.', 'Zero Build: the building buttons do nothing there, so start from the layout you know.', 'Then pick Custom and change one button at a time. The same button can do one thing in combat, another while you build and another while you edit.'
+           Gain = 'Every building piece has its own button, so you do not have to page through them.'
+           Bad = 'A new layout needs about a week.'; Try = 'Build a ramp and a box 10 times without looking at the controller.'; Undo = 'Pick your old layout. Take a photo of it first.' },
+        @{ T = 'Keep your right thumb on the stick'; Cat = 'Buttons'; Fx = 'Aim while you jump, crouch or edit'; Fit = 'Everybody'
+           Do = 'A button that you need while you aim should not sit on A, B, X, Y: there the thumb leaves the stick.', 'Put jump, crouch or slide, edit and "switch mode" on L3, R3, a shoulder button or a back paddle.', 'What you need between fights can stay on the other buttons: inventory, reload and interact (one action in Fortnite), pickaxe, map, ping and emotes.', 'Weapon switching belongs on two buttons side by side, for example the shoulder buttons.'
+           Gain = 'You can turn and aim while you jump or edit.'
+           Bad = 'Pressing a stick can move your aim for a moment. Some players use a lighter grip or paddles for that reason.'; Try = 'Jump and turn all the way around while you hold the crosshair at the same height.'; Undo = 'Put the button back.' },
+        @{ T = 'Faster edits'; Cat = 'Editing'; Fx = 'One press less per edit'; Fit = 'Build modes'; Go = 'spot:Controller:padvals'; B = 'My Fortnite values'
+           Do = 'Settings, Game, Auto Confirm Edits: Both. The edit counts when you let go, and so does the reset. Older guides call it "Confirm Edit on Release".', 'Edit Hold Time: guides use 0.100 seconds. Shorter opens the edit sooner, too short opens it by accident.', 'Build Immediately: on. The first press on a building button already places the piece.', 'Put edit on a button that you reach while you aim, and reset on the same button as "confirm" or right next to it.', 'Simple Edit makes one press do the edit for you. It is good for learning and is not available in tournaments.'
+           Gain = 'The extra press on "confirm" is gone.'
+           Bad = 'An edit you started by mistake is confirmed too.'; Try = 'Make the same window edit and reset 20 times. Count the clean ones, with it on and off.'; Undo = 'Set the switches back.' },
+        @{ T = 'Back paddles and own profiles'; Cat = 'Buttons'; Fx = 'More buttons under your fingers'; Fit = 'Controllers with paddles, Xbox Accessories, PlayStation Accessories (Edge)'; Go = 'spot:Controller:padapps'; B = 'Open the maker apps'
+           Do = 'Give each paddle one button, for example jump and edit.', 'Xbox: "Xbox Accessories" changes buttons and keeps profiles. DualSense Edge: "PlayStation Accessories" does the same. Others have their own app.', 'Make one profile for Build and one for Zero Build, and switch between them outside of a match.', 'This is also the place for special needs: a button you cannot reach can be moved to one that you can. The Xbox Adaptive Controller is allowed in Fortnite.', 'For the desktop, Steam can turn a controller into a mouse ("Desktop Layout"). Switch that off while you play.'
+           Gain = 'Your thumbs stay on both sticks.'
+           Bad = 'You need days to get used to them, and a paddle is easy to press by accident.'; Try = 'Run "Test my controller": every paddle has to light up exactly one button.'; Undo = 'Pick the default profile in the app.' },
+        @{ T = 'What Epic forbids'; Cat = 'Rules'; Fx = 'Your account'; Fit = 'Everybody'
+           Do = 'One press may do one thing. A macro, where one press does several actions, is forbidden, and so are turbo or rapid fire and recoil scripts.', 'Cronus Zen, Cronus Max and similar devices are named by Epic. The first offense costs one year without matchmaking, the second one is for life. In a tournament it is for life at once.', 'Remapping programs: Epic does not support them, you use them at your own risk. The safe way is the button layout inside Fortnite.', 'Shadow Tweaks has no macros and will not get any.'
+           Gain = 'You keep your account.'
+           Bad = 'None.'; Try = 'Ask yourself: does one press of mine do more than one thing? Then take it out.'; Undo = 'Nothing was changed.' }
+    )
+    'Practice and tests' = @(
+        @{ T = 'Test the controller itself'; Cat = 'Test'; Fx = 'Nothing, it only measures'; Fit = 'Every controller'; Go = 'spot:Controller:padtest'; B = 'Test my controller'
+           Do = 'Sticks at rest, sticks around the edge, both triggers, every button, and gaps in the connection: one minute.', 'Do it once a month and after every fall.'
+           Gain = 'You know if a miss came from the controller or from you.'
+           Bad = 'None.'; Try = 'Run it twice. The numbers have to be nearly the same.'; Undo = 'Nothing was changed.' },
+        @{ T = 'Measure the delay with your phone'; Cat = 'Test'; Fx = 'Nothing, it only measures'; Fit = 'Phones with slow motion at 240 FPS'
+           Do = 'Film the controller and the screen together in slow motion at 240 FPS.', 'Press jump 10 times. Count the frames of the film from the moment the button is down to the moment something moves. One frame is about 4 ms.', 'Take the middle one of the ten. Change one thing, then do it again on the same PC.'
+           Gain = 'You see the whole way: controller, PC, game and screen together.'
+           Bad = 'Differences under 5 ms cannot be seen this way. Do not compare your number with other people''s.'; Try = 'Measure twice without a change. The difference between both is your error.'; Undo = 'Nothing was changed.' },
+        @{ T = 'Steady FPS and the screen'; Cat = 'Performance'; Fx = 'How the stick feels in a fight'; Fit = 'Every PC'; Go = 'page:FPS'; B = 'Open the FPS page'
+           Do = 'Set the highest refresh rate of your screen, on the Display page.', 'Set an FPS limit that you hold even in a busy fight. "Find the problem" on the Live page records a match and shows how even your frames are.', 'V-Sync: off, unless you play with G-SYNC or FreeSync. Then follow the text on the Graphics page.', 'On a TV switch on Game Mode. Without it a TV can be far slower than any controller.'
+           Gain = 'At 60 FPS one frame lasts 16.7 ms, at 144 FPS 6.9 ms, at 240 FPS 4.2 ms. That is more than any controller setting can save.'
+           Bad = 'A limit costs you some FPS in quiet places.'; Try = 'Record a match before and after on the Live page.'; Undo = 'Take the limit out again.' },
+        @{ T = 'Practice edits and resets'; Cat = 'Practice'; Fx = 'You'; Fit = 'Build modes'
+           Do = 'Search for "edit course" or "edit warm up" in Discover and pick one that many people play right now. Codes from old videos often lead nowhere.', '5 minutes: one edit, reset, the same edit again. Slowly until 20 in a row are clean, then faster.', '5 minutes: edit, shoot, reset. 5 minutes: walls and ramps without editing.'
+           Gain = 'Clean first, fast later. Speed comes from edits that never fail.'
+           Bad = 'None.'; Try = 'Write down how many of 20 edits were clean, once a week.'; Undo = 'Nothing was changed.' },
+        @{ T = 'Practice tracking and switching targets'; Cat = 'Practice'; Fx = 'You'; Fit = 'Everybody'
+           Do = 'Search for "aim training" in Discover and pick a map with moving targets.', '5 minutes tracking: stay on one target and move with the left stick too.', '5 minutes switching: two targets, one shot each, stop on every one of them.', 'Do it with the settings you play with. Do not change values during practice.'
+           Gain = 'Your thumb learns one speed. That is worth more than any value from a list.'
+           Bad = 'None.'; Try = 'Write down your score on the same map once a week.'; Undo = 'Nothing was changed.' },
+        @{ T = 'The last check'; Cat = 'Test'; Fx = 'Nothing, it only checks'; Fit = 'Everybody'; Go = 'spot:Controller:padtest'; B = 'Test my controller'
+           Do = 'Sticks: they reach every direction, and at rest nothing moves in the game.', 'Buttons: each one lights up once per press.', 'Editing: 18 of 20 edits are clean. Building: 10 boxes in a row without a wrong piece.', 'Connection: no gap in the test, and no dropout during a whole match.', 'Delay: the phone test gives the same number twice.', 'Compatibility: "Check my controller" shows no fault, and Fortnite shows the right button pictures.', 'FPS: the recording on the Live page shows no long gaps between two frames.'
+           Gain = 'When all of this fits, leave the settings alone and play.'
+           Bad = 'None.'; Try = 'Go through the list again after an update of Fortnite.'; Undo = 'Nothing was changed.' }
+    )
+    'When something is wrong' = @(
+        @{ T = 'Fortnite does not react to the controller'; Cat = 'Fault'; Fx = 'Connection'; Fit = 'Every controller'; Go = 'spot:Controller:padcheck'; B = 'Check my controller'
+           Do = 'Look at the picture at the top of this page. If it does not move, Windows does not get your controller: try another cable, another USB port, or pair it again.', 'If it moves here and not in Fortnite: Settings, Mouse and Keyboard. "Ignore Controller Input" has to be off, and "Lock Input Method as Mouse" too.', 'Bluetooth: Settings, Bluetooth & devices, remove the controller, then add it again. Xbox: hold the small pair button. PlayStation: hold Create (or Share) and the PS button until the light flashes.', 'Then restart Fortnite.'
+           Gain = 'These two switches are the usual reason.'
+           Bad = 'None.'; Try = 'Move the stick in the lobby.'; Undo = 'Set the switches back.' },
+        @{ T = 'Presses arrive twice, or the mouse pointer moves'; Cat = 'Fault'; Fx = 'Double input'; Fit = 'PCs with Steam or a remapping program'; Go = 'spot:Controller:padcheck'; B = 'Check my controller'
+           Do = 'Close Steam completely (right-click the icon next to the clock, Exit) and test again. If it is gone, turn Steam Input off for your controller.', 'Close DS4Windows, DSX, reWASD and JoyToKey.', 'Do not connect the controller by cable and by Bluetooth at the same time.', 'If one single button still counts twice in "Test my controller", its contact is worn.'
+           Gain = 'The game sees one controller.'
+           Bad = 'None.'; Try = 'Run "Test my controller" and press every button once.'; Undo = 'Start the programs again.' },
+        @{ T = 'Wrong button pictures'; Cat = 'Fault'; Fx = 'The pictures on the screen'; Fit = 'Every controller'
+           Do = 'Keyboard pictures: Windows Settings, Accessibility, Keyboard, On-screen keyboard. Switch it off. If it is off already, switch it on and off again. That is Epic''s own advice.', 'Xbox pictures with a PlayStation controller: Steam or DS4Windows turns it into an Xbox controller. Close them.', 'Fortnite also has a setting for the pictures in the controller options.'
+           Gain = 'The pictures match your buttons.'
+           Bad = 'None.'; Try = 'Look at the pictures in the lobby.'; Undo = 'Set it back the same way.' },
+        @{ T = 'The view or the character moves by itself'; Cat = 'Fault'; Fx = 'Stick drift'; Fit = 'Worn or dirty sticks'; Go = 'spot:Controller:padtest'; B = 'Test my controller'
+           Do = 'Test the sticks at rest. Below about 15% a larger dead zone hides it.', 'Calibrate the stick (Xbox), then test again.', 'Blow dust out from under the stick with short bursts of canned air, controller switched off.', 'More than 15%, or a value that jumps: the part is worn. Under warranty let the maker repair it.'
+           Gain = 'A dead zone hides drift, it does not repair it.'
+           Bad = 'The larger the dead zone, the later small movements count.'; Try = 'Let go of both sticks in Creative for 10 seconds.'; Undo = 'Type the old value in.' },
+        @{ T = 'It drops out in the middle of a match'; Cat = 'Fault'; Fx = 'Connection'; Fit = 'Every controller'; Ids = 'usbsuspend usb3lpm padpower btpower padservices'
+           Do = 'Cable: move the plug while the test runs. If a gap shows, the cable or the socket is worn.', 'Radio: charge the battery, put the receiver on an extension cable close to you, away from USB 3 drives, and use Wi-Fi on 5 GHz.', 'Turn on the switches behind the button.', 'Another USB port, straight on the PC.'
+           Gain = 'Dropouts nearly always come from the cable, the battery or the radio.'
+           Bad = 'None.'; Try = 'Run "Test my controller" three times and look at the gaps.' },
+        @{ T = 'It feels slow since the last Fortnite update'; Cat = 'Fault'; Fx = 'Input delay'; Fit = 'Mostly Xbox consoles, reported since version 44'
+           Do = 'Epic is looking into delay, missing aim assist and wrong sensitivity with controllers, mostly on Xbox Series X and S.', 'Do not change all of your values because of it. Wait for the next update and test again.', 'On a PC look at V-Sync, the FPS and "Check my controller" first.'
+           Gain = 'You do not chase a fault that sits in the game.'
+           Bad = 'Waiting.'; Try = 'Compare with the phone test after the next update.'; Undo = 'Nothing was changed.' }
+    )
+}
+$Global:STPadLevels = @{
+    'Controller and PC'       = 'Start here: a steady connection, one program, sticks that work. This part has the switches.'
+    'Fortnite settings'       = 'What every slider does, and how you find your own value. You type them in inside the game.'
+    'Buttons and editing'     = 'Where your buttons belong, faster edits, and what the rules allow.'
+    'Practice and tests'      = 'How to test controller, delay and FPS, and what to practice.'
+    'When something is wrong' = 'The usual faults and the shortest way out.'
+}
+
+# ---------------------------------------------------------------------------
+#  Fortnite on a controller (6.1): test, check, own values, guide
+# ---------------------------------------------------------------------------
+function Add-STPadGame($pg) {
+    $sec = New-STSection $pg 'Fortnite on a controller' 'Test your controller, see what stands between it and the game, then set Fortnite up one step at a time. Nothing here aims for you or presses a button for you.' $pg.Top -Full
+    foreach ($c in @((New-STPadTestCard), (New-STPadCheckCard), (New-STPadValCard), (New-STPadStepCard))) { [void]$sec.Wrap.Children.Add($c) }
+    Add-STOnShow $pg { param($p) if ($UI.PadPanel) { Show-STPadSteps $UI.PadPart } }
+}
+# ----- Test my controller
+$Global:STPadDo = @(
+    @('Let go of the controller', 'Put it down. For 3 seconds nothing may touch the sticks or the triggers.'),
+    @('Roll both sticks', 'Slowly along the edge, two full circles with each one. One after the other is fine.'),
+    @('Pull both triggers', 'All the way in, then let go.'),
+    @('Press every button once', 'Also the four directions and both sticks (L3 and R3).'))
+function New-STPadTestCard {
+    $c = New-STCard 'Test my controller' 'One minute: sticks at rest, sticks around the edge, both triggers, every button, and gaps in the connection. At the end you know the dead zone your own sticks need. Nothing is changed.' ([string][char]0xE7FC); $UI.Spots.padtest = $c; $p = $c.Child
+    $w = New-STWrap -Margin '0,12,0,0'
+    $UI.PadGo = New-STButton 'Test my controller' 'Primary' { try { if ($UI.PadTimer) { Stop-STPadTest } else { Start-STPadTest } } catch { Show-STError $_ } } $null '' '0,0,10,8'
+    $UI.PadNext = New-STButton 'Next' 'Ghost' { try { Step-STPadTest -Skip } catch { Show-STError $_ } } $null '' '0,0,10,8'; $UI.PadNext.Visibility = 'Collapsed'; $UI.PadNext.ToolTip = 'For a controller that does not have all of this.'
+    [void]$w.Children.Add($UI.PadGo); [void]$w.Children.Add($UI.PadNext)
+    $UI.PadHead = New-STText '' 15 'Text' 'SemiBold' -Wrap -Margin '0,6,0,0'; $UI.PadHow = New-STText '' 12.5 'Muted' -Wrap -Margin '0,3,0,0'
+    $UI.PadLab = New-Object ShadowFx.PadLab; $UI.PadLab.Margin = '0,12,0,0'; $UI.PadLab.Visibility = 'Collapsed'; $UI.PadOut = New-STPanel
+    foreach ($x in $w, $UI.PadHead, $UI.PadHow, $UI.PadLab, $UI.PadOut) { [void]$p.Children.Add($x) }
+    return $c
+}
+function Start-STPadTest {
+    Stop-STPadTest; $UI.PadOut.Children.Clear(); $UI.PadSkip = @(); $UI.PadLab.DeadL = $UI.PadLab.DeadR = 0
+    $UI.PadLab.Test = $UI.PadTest = New-Object ShadowFx.PadTest; $UI.PadTest.Start()
+    $UI.PadLab.Visibility = 'Visible'; $UI.PadNext.Visibility = 'Visible'; $UI.PadGo.Content = 'Stop'
+    $UI.PadTimer = New-Object System.Windows.Threading.DispatcherTimer; $UI.PadTimer.Interval = [TimeSpan]::FromMilliseconds(60)
+    $UI.PadTimer.Add_Tick({ try { Step-STPadTest } catch { Stop-STPadTest; Show-STError $_ } }); $UI.PadTimer.Start(); Step-STPadTest
+}
+function Stop-STPadTest {
+    if (-not $UI.PadTimer) { return }
+    $UI.PadTimer.Stop(); $UI.PadTimer = $null; $UI.PadTest.Stop(); $UI.PadGo.Content = 'Test my controller'; $UI.PadNext.Visibility = 'Collapsed'; $UI.PadHead.Text = 'Stopped'; $UI.PadHow.Text = ''
+}
+# Goes on by itself when a step is done. Next leaves out what this controller does not have.
+function Step-STPadTest([switch]$Skip) {
+    $t = $UI.PadTest; if (-not $UI.PadTimer) { return }
+    if ($t.Seen -and ($Skip -or $t.Done)) {
+        if (-not $t.Done) { $UI.PadSkip += $t.Step }
+        if ($t.Step -ge 4) { Stop-STPadTest; Show-STPadTest $t; return }
+        $t.Go($t.Step + 1)
+    }
+    $d = $Global:STPadDo[$t.Step - 1]; $head = "Step $($t.Step) of 4: $($d[0])"; $how = $d[1]
+    if (-not $t.On) { $head = 'No controller found'; $how = 'Plug it in or pair it. The test goes on by itself as soon as Windows sees it.' }
+    elseif ($t.Step -eq 1) { $how += " Still $([int][Math]::Ceiling([Math]::Max(0.0, 3 - $t.Calm))). If the count never ends, press Next." }
+    elseif ($t.Step -eq 2) { $how += " Left: $([Math]::Min(2, [Math]::Floor($t.TurnL / 6.25))) of 2. Right: $([Math]::Min(2, [Math]::Floor($t.TurnR / 6.25))) of 2." }
+    elseif ($t.Step -eq 4) { $left = @(0..13 | Where-Object { -not $t.Press[$_] } | ForEach-Object { $t.Names[$_] }); if ($left.Count -lt 14) { $how += " Still missing: $($left -join ', ')." } }
+    $UI.PadHead.Text = $head; $UI.PadHow.Text = $how; if ([ShadowFx.Scene]::Lite) { $UI.PadLab.Refresh() }
+}
+# What the numbers mean. $Skip: the steps that were left out.
+function Get-STPadVerdict($t, $Skip) {
+    $find = New-Object System.Collections.ArrayList; $say = { param($lv, $x) [void]$find.Add(@($lv, $x)) }; $Skip = @($Skip); $one = { param($v) '{0:0.#}%' -f (100 * $v) }
+    $lt, $rt = $(if ($t.Sony) { 'L2', 'R2' } else { 'LT', 'RT' }); $name = $t.Name; if ($t.Kind -eq 'XInput') { $name = 'Xbox controller, or one that works like it' }; if ($t.Wired) { $name += ', by cable' }
+    $rows = @(, @('Controller', $name)); $dead = @(0, 0)
+    # Sticks at rest. Letting go lands somewhere else every time, so the dead zone gets 2% more, and never less than 5%.
+    if ($Skip -contains 1) { & $say 'Bad' 'A stick or a trigger never came to rest. If nothing touched it, it is worn: a dead zone only hides that while the value is small.' }
+    else {
+        $rest = @([double]$t.RestL, [double]$t.RestR); $rows += , @('Sticks at rest', "left $(& $one $rest[0]), right $(& $one $rest[1])"); $ok = $true
+        foreach ($i in 0, 1) {
+            $side = @('left', 'right')[$i]; $v = $rest[$i]; $dead[$i] = [Math]::Max(5, [int][Math]::Ceiling([Math]::Round(100 * $v, 2)) + 2)
+            if ($v -ge 0.15) { $ok = $false; & $say 'Bad' "The $side stick rests at $(& $one $v). That is a worn stick. A dead zone of $($dead[$i])% hides it, but small movements are lost. Calibrate it if your controller can. If that does not help, the part has to be replaced." }
+            elseif ($v -ge 0.08) { $ok = $false; & $say 'Warn' "The $side stick rests at $(& $one $v), so it needs a dead zone of $($dead[$i])%. Calibrate it if your controller can, then test again." }
+        }
+        if ($ok) { & $say 'Good' 'Both sticks rest close to the center.' }
+        & $say 'Info' "Dead zones to start with in Fortnite: left $($dead[0])%, right $($dead[1])%. If the view or your character moves by itself, go up by 1."
+        foreach ($x in @(@($lt, $t.RestLT), @($rt, $t.RestRT))) { if ($x[1] -gt 0.05) { & $say 'Warn' "$($x[0]) does not go back to 0. It rests at $(& $one $x[1])." } }
+    }
+    # Around the edge
+    $wl = $t.Weak($true); $wr = $t.Weak($false)
+    if ($wl -and $wr) {
+        $a = $wl.Split('|'); $b = $wr.Split('|'); $far = { param($x) if ([int]$x[0] -lt 95) { "$($x[0])% ($($x[1]))" } else { "$($x[0])%" } }; $rows += , @('Weakest direction', "left $(& $far $a), right $(& $far $b)"); $ok = $true
+        foreach ($x in @(@('left', $a), @('right', $b))) { if ([int]$x[1][0] -lt 95) { $ok = $false; & $say 'Warn' "The $($x[0]) stick only reaches $($x[1][0])% toward $($x[1][1]). There you never get the full speed. Calibrate the stick, then test again." } }
+        if ($ok) { & $say 'Good' 'Both sticks reach the edge in every direction.' }
+    } elseif ($Skip -contains 2) { & $say 'Info' 'The sticks were not rolled all the way around, so nothing can be said about the edge.' }
+    # Triggers. Some controllers do not tell this way of reading anything about them.
+    if ($t.TopLT -le 0 -and $t.TopRT -le 0) { & $say 'Info' 'This test got nothing from the triggers. Either they were not pulled, or this controller does not report them in this way.' }
+    else {
+        $rows += , @('Triggers', "$lt $(& $one $t.TopLT), $rt $(& $one $t.TopRT)")
+        foreach ($x in @(@($lt, $t.TopLT), @($rt, $t.TopRT))) { if ($x[1] -lt 0.95) { & $say 'Warn' "$($x[0]) only reaches $(& $one $x[1]). With trigger stops that is normal. Without them, calibrate the triggers." } }
+    }
+    # Buttons
+    $miss = @(0..13 | Where-Object { -not $t.Press[$_] } | ForEach-Object { $t.Names[$_] }); $twice = @(0..16 | Where-Object { $t.Bounce[$_] } | ForEach-Object { @($t.Names + 'the middle button', 'the touch pad button', 'the mute button')[$_] })
+    $rows += , @('Buttons', "$(14 - $miss.Count) of 14")
+    if ($miss.Count) { & $say 'Info' "Not pressed, or not seen by Windows: $($miss -join ', ')." } elseif (-not $twice.Count) { & $say 'Good' 'Every button arrived once per press.' }
+    if ($twice.Count) { & $say 'Warn' "$($twice -join ', ') counted twice within 20 ms. Nobody presses that fast: the contact is worn." }
+    # Connection
+    $hz = $t.Hz(); if ($hz) { $rows += , @('Reports a second', $(if ($hz -ge 400) { 'more than 400. Start test at the top of the page counts them exactly' } else { "about $hz while the sticks moved" })) }
+    if ($t.Drops) { & $say 'Bad' "The controller was gone $($t.Drops) time$(if ($t.Drops -gt 1) { 's' }) during the test. Try another cable and another USB port. By radio: charge it and bring the receiver closer." }
+    if ($t.Gaps) { $rows += , @('Gaps', ('{0}, the longest {1:0} ms' -f $t.Gaps, (1000 * $t.LongGap))); & $say 'Warn' 'There were gaps in the connection while the sticks moved. By cable: move the plug during the test, then try another cable and port. By radio: bring the receiver closer, away from USB 3 drives, and charge the controller.' }
+    elseif ($hz -and -not $t.Drops) { $rows += , @('Gaps', 'none'); & $say 'Good' 'No gaps in the connection.' }
+    return @{ Rows = $rows; Find = (Sort-STFindings $find.ToArray()); Dead = $dead }
+}
+function Show-STPadTest($t) {
+    $v = Get-STPadVerdict $t $UI.PadSkip; $UI.PadHead.Text = 'Done'; $UI.PadHow.Text = ''; $UI.PadOut.Children.Clear()
+    [void]$UI.PadOut.Children.Add((New-STRows $v.Rows)); Add-STFindings $UI.PadOut $v.Find
+    if ($v.Dead[0]) { $UI.PadLab.DeadL = $v.Dead[0] / 100; $UI.PadLab.DeadR = $v.Dead[1] / 100; $UI.PadDead = $v.Dead; Save-STUiPref @{ PadDead = ($v.Dead -join '|') }; Show-STPadVals $UI.PadList }
+    $UI.PadLab.Refresh()
+}
+# ----- Check my controller
+function New-STPadCheckCard {
+    $c = New-STCard 'Check my controller' 'How it is connected, faults in its driver, programs that stand between it and Fortnite, and Steam Input. Takes a few seconds and changes nothing.' ([string][char]0xE9D9); $UI.Spots.padcheck = $c
+    $w = New-STWrap -Margin '0,12,0,0'
+    [void]$w.Children.Add((New-STButton 'Check my controller' 'Primary' { try { Invoke-STCall 'Get-STPadCheck' @() 'Looking at your controller...' { param($r, $err) Show-STPadCheck $r.Result $err } } catch { Show-STError $_ } } $null '' '0,0,10,8'))
+    $UI.PadFix = New-STButton 'Keep it awake' 'Ghost' { try { Show-STApplyList 'From the controller check' @($UI.PadIds) } catch { Show-STError $_ } } $null ([string][char]0xE945) '0,0,10,8'; $UI.PadFix.Visibility = 'Collapsed'; $UI.PadFix.ToolTip = 'The switches that stop Windows from putting the controller to sleep'; [void]$w.Children.Add($UI.PadFix)
+    [void]$c.Child.Children.Add($w); $UI.PadSeen = New-STPanel; [void]$c.Child.Children.Add($UI.PadSeen); return $c
+}
+function Show-STPadCheck($d, $err) {
+    $p = $UI.PadSeen; $p.Children.Clear(); if ($err -or -not $d) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }
+    [void]$p.Children.Add((New-STRows $d.Rows)); Add-STFindings $p $d.Find
+    $UI.PadIds = @($d.Ids | Where-Object { Test-STCanApply $_ }); $UI.PadFix.Visibility = 'Collapsed'; if ($UI.PadIds.Count) { $UI.PadFix.Visibility = 'Visible' }
+}
+# ----- My Fortnite values: a list to write down. The game keeps its own in a packed file and in the cloud, so nothing is written there.
+# Key, name in the game, what known players and guides use (docs of 31 Dec 2026), what it does. Build: only counts where you can build.
+$Global:STPadVals = [ordered]@{
+    'Looking' = @(
+        @('LookH', 'Look Horizontal Speed', '43 to 56%', 'How fast the view turns left and right.'), @('LookV', 'Look Vertical Speed', '43 to 63%', 'How fast the view turns up and down.'),
+        @('BoostH', 'Turning Horizontal Boost', 'mostly 0%', 'Extra speed to the side when the stick is all the way out.'), @('BoostV', 'Turning Vertical Boost', 'mostly 0%', 'Extra speed up and down when the stick is all the way out.'),
+        @('Ramp', 'Turning Boost Ramp Time', 'mostly 0.00 s', 'How long a boost needs until it is there. Does nothing without a boost.'), @('Instant', 'Instant Boost When Building', 'on or off', 'Skips the ramp time in build mode. Does nothing without a boost.', 'Build'))
+    'Aiming down sights (ADS)' = @(
+        @('AdsH', 'ADS Look Horizontal Speed', '7 to 16%', 'The same as above while you aim. This is the aim and scope sensitivity of a controller.'), @('AdsV', 'ADS Look Vertical Speed', '7 to 16%', 'The same as above while you aim.'),
+        @('AdsBH', 'ADS Turning Horizontal Boost', 'mostly 0%', 'Extra speed to the side while you aim.'), @('AdsBV', 'ADS Turning Vertical Boost', 'mostly 0%', 'Extra speed up and down while you aim.'), @('AdsR', 'ADS Turning Boost Ramp Time', 'mostly 0.00 s', 'How long the ADS boost needs until it is there.'))
+    'Sticks and aim' = @(
+        @('DeadL', 'Left Stick Dead Zone', '5 to 10%', 'How far the stick moves before anything happens. Belongs to your own stick, so do not copy it.'), @('DeadR', 'Right Stick Dead Zone', '5 to 9%', 'How far the stick moves before anything happens. Belongs to your own stick, so do not copy it.'),
+        @('Curve', 'Look Input Curve', 'both are normal', 'Linear: the stick as it is. Exponential: small movements count less.'), @('Damp', 'Look Dampening Time', '0.00 or 0.20 s', 'The time until the full turning speed is there after the first movement.'),
+        @('Assist', 'Aim Assist Strength', '100%', 'How much the view slows down close to a target.'), @('Tweak', 'Tweak Zone', 'no good start value', 'Tiny movements inside the dead zone move the crosshair itself. Try it in Creative.'))
+    'Building and editing' = @(
+        @('Build', 'Build Mode Sensitivity', '1.8x to 2.3x', 'Multiplies your look speed while you build.', 'Build'), @('Edit', 'Edit Mode Sensitivity', '1.8x to 2.3x', 'Multiplies your look speed while you edit.', 'Build'),
+        @('Auto', 'Auto Confirm Edits', 'Both', 'The edit and the reset count when you let go. Older guides call it Confirm Edit on Release.', 'Build'), @('Hold', 'Edit Hold Time', '0.100 s', 'How long the edit button has to be held.', 'Build'), @('Now', 'Build Immediately', 'on', 'The first press on a building button places the piece.', 'Build'))
+}
+$Global:STPadBtns = [ordered]@{
+    'In every fight: where your right thumb stays on the stick' = @(
+        @('BJump', 'Jump', 'L3, R3 or a paddle', 'You jump while you aim.'), @('BCrouch', 'Crouch and slide', 'R3 or a paddle', 'You crouch while you aim.'), @('BSprint', 'Sprint', 'L3', 'The left thumb is there already.'),
+        @('BWeapon', 'Weapon switching', 'two side by side', 'For example both shoulder buttons: one for the next, one for the last weapon.'), @('BMode', 'Switch mode', 'shoulder or paddle', 'You need it before every build.', 'Build'), @('BPiece', 'Wall, floor, stairs, roof', 'shoulders and triggers', 'One button for each piece. Builder Pro has it this way.', 'Build'),
+        @('BEdit', 'Edit', 'L3, R3 or a paddle', 'You keep aiming while you open the edit.', 'Build'), @('BConfirm', 'Confirm edit', 'not needed', 'Auto Confirm Edits does it when you let go.', 'Build'), @('BReset', 'Reset edit', 'R3 or next to Edit', 'You reset right after an edit, with the same hand.', 'Build'))
+    'Between fights: any button you can reach' = @(
+        @('BUse', 'Reload and interact', 'X or Square', 'One action in Fortnite.'), @('BBag', 'Inventory', 'a direction', 'You only open it in cover.'), @('BPing', 'Ping', 'a direction', 'Marks a place for your team.'))
+}
+$Global:STPadLists = [ordered]@{ B = 'Build values'; Z = 'Zero Build values'; K = 'My buttons' }
+function New-STPadValCard {
+    $c = New-STCard 'My Fortnite values' 'Write down what you have now, then change one value at a time. Shadow Tweaks keeps the lists. You type the values in yourself, in Fortnite under Settings, Controller Options, with Advanced Options switched on: no program can change them safely.' ([string][char]0xE9E9); $UI.Spots.padvals = $c
+    $UI.PadVals = @{}; $old = Get-STUiPref; if ($old -and $old.PadVals) { $UI.PadVals = $old.PadVals; if ($UI.PadVals -isnot [hashtable]) { $UI.PadVals = @{}; foreach ($x in $old.PadVals.PSObject.Properties) { $UI.PadVals[$x.Name] = [string]$x.Value } } }
+    $UI.PadDead = @(0, 0); if ("$($old.PadDead)" -match '^(\d+)\|(\d+)$') { $UI.PadDead = @([int]$Matches[1], [int]$Matches[2]) }
+    $UI.PadList = 'B'; if ($Global:STPadLists.Contains("$($old.PadList)")) { $UI.PadList = [string]$old.PadList }
+    $w = New-STWrap -Margin '0,12,0,0'; foreach ($k in $Global:STPadLists.Keys) { [void]$w.Children.Add((New-STPick $Global:STPadLists[$k] 'padlist' $k ($k -eq $UI.PadList) { try { Show-STPadVals ([string]$this.Tag); Save-STUiPref @{ PadList = [string]$this.Tag } } catch { Show-STError $_ } })) }
+    $UI.PadBoxes = New-STPanel; [void]$c.Child.Children.Add($w); [void]$c.Child.Children.Add($UI.PadBoxes); Show-STPadVals $UI.PadList; return $c
+}
+function Show-STPadVals([string]$List) {
+    $UI.PadList = $List; $p = $UI.PadBoxes; $p.Children.Clear(); $set = $Global:STPadVals; if ($List -eq 'K') { $set = $Global:STPadBtns }
+    foreach ($g in $set.Keys) {
+        $rows = @($set[$g] | Where-Object { $List -ne 'Z' -or $_[4] -ne 'Build' }); if (-not $rows.Count) { continue }
+        [void]$p.Children.Add((New-STText $g 11.5 'Faint' 'SemiBold' -Wrap -Margin '0,14,0,4')); $w = New-STWrap
+        foreach ($r in $rows) {
+            $l = New-STPanel 'Horizontal' -Margin '0,0,18,6'; $l.ToolTip = $r[3]; $l.Background = [System.Windows.Media.Brushes]::Transparent
+            $a = New-STText $r[1] 12.5 '#DAD0E4' -Wrap; $a.Width = 190; $a.VerticalAlignment = 'Center'; [void]$l.Children.Add($a)
+            $b = New-Object System.Windows.Controls.TextBox; $b.Style = Get-STRes 'Input'; $b.Width = 96; $b.Height = 34; $b.MaxLength = 24; $b.Uid = "$List|$($r[0])"; $b.Text = [string]$UI.PadVals[$b.Uid]; $b.Margin = '0,0,10,0'; [System.Windows.Automation.AutomationProperties]::SetName($b, "$($r[1]), my value")
+            $b.Add_TextChanged({ $k = $this.Uid; if ($this.Text.Trim()) { $UI.PadVals[$k] = $this.Text.Trim() } else { $UI.PadVals.Remove($k) }; Save-STUiPref @{ PadVals = $UI.PadVals } }); [void]$l.Children.Add($b)
+            $x = $r[2]; $col = 'Faint'; $i = @('DeadL', 'DeadR').IndexOf($r[0]); if ($i -ge 0 -and $UI.PadDead[$i]) { $x = "your stick: $($UI.PadDead[$i])%"; $col = 'Good' }
+            $y = New-STText $x 12 $col -Wrap; $y.Width = 130; $y.VerticalAlignment = 'Center'; [void]$l.Children.Add($y); [void]$w.Children.Add($l)
+        }
+        [void]$p.Children.Add($w)
+    }
+    $foot = 'On the right: what known players and guides use, some of it from 2025. Examples, not a target. Point at a row to read what it does.'; if ($List -eq 'K') { $foot = 'On the right: a good place for it, so that your thumb does not have to leave the right stick in a fight. You change buttons in Fortnite under Settings, Controller Mapping, Custom. Point at a row to read why.' }
+    [void]$p.Children.Add((New-STText $foot 12 'Muted' -Wrap -Margin '0,8,0,0'))
+}
+# ----- The guide
+function New-STPadStepCard {
+    $c = New-STCard 'Step by step' 'From the cable to the last test. Do one step, look if it helped, then take the next one. Every step says what it costs and how to go back.' ([string][char]0xE8FD); $UI.Spots.padsteps = $c
+    $now = @($Global:STPadSteps.Keys)[0]; $old = [string](Get-STUiPref).PadPart; if ($Global:STPadSteps.Contains($old)) { $now = $old }
+    $w = New-STWrap -Margin '0,12,0,0'; foreach ($l in $Global:STPadSteps.Keys) { [void]$w.Children.Add((New-STPick $l 'padsteps' $l ($l -eq $now) { try { Show-STPadSteps ([string]$this.Tag); Save-STUiPref @{ PadPart = [string]$this.Tag } } catch { Show-STError $_ } })) }
+    $UI.PadPanel = New-STPanel; [void]$c.Child.Children.Add($w); [void]$c.Child.Children.Add($UI.PadPanel); $UI.PadPart = $now; return $c
+}
+function Show-STPadSteps([string]$Part) {
+    $UI.PadPart = $Part; $p = $UI.PadPanel; $p.Children.Clear()
+    [void]$p.Children.Add((New-STText $Global:STPadLevels[$Part] 12.5 'Muted' -Wrap -Margin '0,6,0,0')); Add-STStepRows $p $Global:STPadSteps[$Part]
+}
+
 # Shadow Booster: closed until its own key is typed in. An admin key opens it too.
 function Add-STBooster($pg) {
     $sec = New-STSection $pg 'Shadow Booster' 'Finds the fastest route to the game server that your line allows, shows it on the map, and checks 10 things that raise your ping.' $pg.Top -Full
@@ -22428,13 +22981,13 @@ function New-STPadOcCard([switch]$Mouse) {
     return $card
 }
 $Global:STPadApps = @(
-    @('8BitDo Ultimate Software', '8BitDo'), @('Flydigi Space Station', 'Flydigi|Space Station'), @('GameSir Nexus', 'GameSir'),
+    @('8BitDo Ultimate Software', '8BitDo'), @('Flydigi Space Station', 'Flydigi|Space Station'), @('GameSir app', 'GameSir'), @('PlayStation Accessories', 'PlayStation Accessories'),
     @('Razer Synapse', 'Razer Synapse'), @('Corsair iCUE (SCUF)', 'iCUE'), @('Turtle Beach Control Center', 'Turtle Beach'), @('Logitech G HUB', 'G HUB'))
 function New-STControllerCard {
-    $card = New-STCard 'Controller polling rate (Hz)' 'How often your controller reports to the PC. A higher rate means fresher stick and button input.' ([string][char]0xE7FC)
+    $card = New-STCard 'Controller polling rate (Hz)' 'How often your controller reports to the PC. A higher rate means fresher stick and button input.' ([string][char]0xE7FC); $UI.Spots.padapps = $card
     foreach ($t in @(
         'Test it: press Start test at the top of this page and move a stick. Update rate shows your number.',
-        'Use a cable when you can: wired is usually the highest rate and lowest delay. Bluetooth is often 125-250 Hz.',
+        'Xbox controllers: cable or Xbox Wireless Adapter first, Bluetooth last. PlayStation controllers: 250 Hz by cable and more over Bluetooth, so test both and keep the one without dropouts.',
         'Controllers with a rate setting (for example many 8BitDo, Flydigi, GameSir, Razer and SCUF models): set the highest rate in the maker''s app below, then test again.',
         'Xbox and PlayStation controllers have no rate setting in Windows or in their official apps. The driver next to this card can still raise it.')) {
         [void]$card.Child.Children.Add((New-STBullet $t))
@@ -22446,6 +22999,7 @@ function New-STControllerCard {
         if ($lnk) { $n++; [void]$btns.Children.Add((New-STButton "Open $($a[0])" 'Ghost' { Open-STUrl ([string]$this.Tag) } $lnk ([string][char]0xE8A7) '0,0,8,8')) }
     }
     [void]$btns.Children.Add((New-STButton 'Xbox Accessories app' 'Ghost' { Open-STUrl 'shell:AppsFolder\Microsoft.XboxDevices_8wekyb3d8bbwe!App' } $null ([string][char]0xE7FC) '0,0,8,8'))
+    [void]$btns.Children.Add((New-STButton 'Get Xbox Accessories' 'Link' { Open-STUrl 'https://xbox.com/accessories-app' } $null '' '0,0,8,8'))
     [void]$card.Child.Children.Add($btns)
     if (-not $n) { [void]$card.Child.Children.Add((New-STText 'No controller maker app was found on this PC.' 11.5 'Faint' -Margin '0,4,0,0')) }
     return $card
@@ -22884,7 +23438,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/6.0";
+    public string Agent = "ShadowTweaks/6.1";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -26130,7 +26684,7 @@ function Initialize-STWindow {
             Set-STStatus 'Finishing the current change first. Shadow Tweaks closes by itself when it is done.'
         }
     })
-    $win.Add_Closed({ if ($UI.Bar) { $UI.Bar.Close() }; Stop-STPoll; Stop-STUsage; Stop-STSpeed; Stop-STGame; Stop-STChat; if ($UI.Timer) { $UI.Timer.Stop() }; if ($UI.BuildTimer) { $UI.BuildTimer.Stop() } })
+    $win.Add_Closed({ if ($UI.Bar) { $UI.Bar.Close() }; Stop-STPoll; Stop-STPadTest; Stop-STUsage; Stop-STSpeed; Stop-STGame; Stop-STChat; if ($UI.Timer) { $UI.Timer.Stop() }; if ($UI.BuildTimer) { $UI.BuildTimer.Stop() } })
     Initialize-STNav
     Set-STSpace ([bool]$UI.SpaceSwitch.IsChecked)
     $UI.Nav.IsEnabled = $false
@@ -26236,6 +26790,7 @@ $Global:STPageExtras = @{
     Input      = { param($pg) Add-STMousePollCard $pg; Add-STInputTools $pg; Add-STInputOc $pg; Add-STInputHero $pg }
     Controller = {
         param($pg)
+        Add-STPadGame $pg
         $sec = New-STSection $pg 'Higher update rate' 'More reports per second mean fresher stick and button input. Measure first with Start test at the top.'
         $sec.Wrap.Tag = 'half'
         [void]$sec.Wrap.Children.Add((New-STControllerCard)); [void]$sec.Wrap.Children.Add((New-STPadOcCard))
