@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 5.8
+    Shadow Tweaks 5.9
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -556,6 +556,9 @@ public static class ShadowNative
     [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
     public static bool OnAC() { SYSTEM_POWER_STATUS s; return !GetSystemPowerStatus(out s) || s.ACLineStatus != 0; }
     public static bool HasBattery() { SYSTEM_POWER_STATUS s; return GetSystemPowerStatus(out s) && s.BatteryFlag != 128 && s.BatteryFlag != 255; }
+    public static bool Saver() { SYSTEM_POWER_STATUS s; return GetSystemPowerStatus(out s) && s.SystemStatusFlag == 1; }
+    // Battery in percent while the charger is in. -1: on battery. -2: no battery, or Windows does not know.
+    public static int Charge() { SYSTEM_POWER_STATUS s; if (!GetSystemPowerStatus(out s) || s.ACLineStatus > 1) return -2; return s.ACLineStatus == 0 ? -1 : s.BatteryLifePercent <= 100 ? s.BatteryLifePercent : -2; }
 
     // ----- SystemParametersInfo (applies at once and saves to the profile) -----
     [DllImport("user32.dll", SetLastError = true)] static extern bool SystemParametersInfo(uint a, uint b, int[] p, uint f);
@@ -904,6 +907,94 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
+// How much room folders take. Reads names and sizes only, four folders at a time, and stops after the time it was given.
+// shortcut: names longer than 260 characters are skipped, so a folder can be a little bigger than shown; use \\?\ paths when that matters
+public static class ShadowDirs {
+    static long One(string dir, System.DateTime end) {
+        long sum = 0; System.Collections.Generic.Stack<string> todo = new System.Collections.Generic.Stack<string>(); todo.Push(dir);
+        while (todo.Count > 0 && System.DateTime.UtcNow < end) {
+            string d = todo.Pop();
+            try {
+                foreach (System.IO.FileSystemInfo f in new System.IO.DirectoryInfo(d).EnumerateFileSystemInfos()) {
+                    System.IO.FileInfo x = f as System.IO.FileInfo; int a = (int)f.Attributes;
+                    if (x == null) { if ((a & 0x400) == 0) todo.Push(f.FullName); }   // a link to another folder would count twice
+                    else if ((a & 0x401000) == 0) sum += x.Length;                    // a cloud file that is not on this PC takes no room
+                }
+            } catch { }
+        }
+        return sum;
+    }
+    public static long[] Sizes(string[] dirs, int seconds, out bool late) {
+        long[] r = new long[dirs.Length]; System.DateTime end = System.DateTime.UtcNow.AddSeconds(seconds);
+        System.Threading.Tasks.ParallelOptions o = new System.Threading.Tasks.ParallelOptions(); o.MaxDegreeOfParallelism = 4;
+        System.Threading.Tasks.Parallel.For(0, dirs.Length, o, delegate(int i) { r[i] = One(dirs[i], end); });
+        late = System.DateTime.UtcNow >= end; return r;
+    }
+}
+// Dynamic refresh rate of the built-in screen, as documented for DISPLAYCONFIG_PATH_INFO: path flag 0x10. While it is on, Windows reports the lower rate.
+public static class ShadowDrr {
+    [StructLayout(LayoutKind.Sequential)] struct Luid { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct From { public Luid Adapter; public uint Id, ModeIdx, Status; }
+    [StructLayout(LayoutKind.Sequential)] struct To { public Luid Adapter; public uint Id, ModeIdx, Tech, Rotation, Scaling, Num, Den, ScanLine; public int Available; public uint Status; }
+    [StructLayout(LayoutKind.Sequential)] struct PathInfo { public From Source; public To Target; public uint Flags; }
+    [StructLayout(LayoutKind.Sequential)] struct Mode { public uint Type, Id; public Luid Adapter; public ulong Pixel; public uint HNum, HDen, VNum, VDen; public ulong Active, Total; public uint Standard, Order; }
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint paths, [In, Out] PathInfo[] p, ref uint modes, [In, Out] Mode[] m, IntPtr topology);
+    [DllImport("user32.dll")] static extern int SetDisplayConfig(uint paths, [In] PathInfo[] p, uint modes, [In] Mode[] m, uint flags);
+    static int Query(out PathInfo[] p, out Mode[] m) {
+        int e = 87; p = new PathInfo[0]; m = new Mode[0];
+        foreach (uint f in new uint[] { 0x52, 0x12 }) for (int n = 0; n < 5; n++) {   // Windows 10 refuses the first one
+            uint a, b; e = GetDisplayConfigBufferSizes(f, out a, out b); if (e != 0) break;
+            p = new PathInfo[a]; m = new Mode[b]; e = QueryDisplayConfig(f, ref a, p, ref b, m, IntPtr.Zero);
+            if (e == 122) continue; if (e != 0) break;   // 122: the screens changed in between, so ask again
+            Array.Resize(ref p, (int)a); Array.Resize(ref m, (int)b); return 0;
+        }
+        return e;
+    }
+    static bool Panel(uint tech) { return tech == 0x80000000 || tech == 11 || tech == 13 || tech == 6; }
+    public static bool IsOn() {
+        try { PathInfo[] p; Mode[] m; if (Query(out p, out m) == 0) foreach (PathInfo x in p) if (Panel(x.Target.Tech) && (x.Flags & 0x10) != 0) return true; } catch { }
+        return false;
+    }
+    // The low rate while it is on, as "number/number", so that exactly this one comes back.
+    public static string Low() {
+        PathInfo[] p; Mode[] m; if (Query(out p, out m) == 0) foreach (PathInfo x in p) if (Panel(x.Target.Tech) && (x.Flags & 0x10) != 0) return x.Target.Num + "/" + x.Target.Den;
+        return "";
+    }
+    // 0 is success, any other number is an error of Windows. The screen must stand at its top rate before it is switched on. Without a low rate from before it takes half of the top rate.
+    public static int Set(bool on, string low) {
+        uint n = 0, d = 0; string[] r = (low ?? "").Split('/'); bool old = on && r.Length == 2 && uint.TryParse(r[0], out n) && uint.TryParse(r[1], out d) && n > 0 && d > 0;
+        PathInfo[] p; Mode[] m; int e = Query(out p, out m); if (e != 0) return e; bool any = false;
+        for (int i = 0; i < p.Length; i++) {
+            if (!Panel(p[i].Target.Tech) || on == ((p[i].Flags & 0x10) != 0)) continue;
+            int t = (int)((p[i].Flags & 0x8) != 0 ? p[i].Target.ModeIdx >> 16 : p[i].Target.ModeIdx);
+            if (t < 0 || t >= m.Length || m[t].Type != 2) return 1610;
+            p[i].Flags = on ? p[i].Flags | 0x10u : p[i].Flags & ~0x10u;
+            bool use = old && (ulong)n * m[t].VDen < (ulong)m[t].VNum * d;
+            p[i].Target.Num = use ? n : m[t].VNum; p[i].Target.Den = use ? d : m[t].VDen * (on ? 2u : 1u); any = true;
+        }
+        if (!any) return 0; const uint s = 0x20 | 0x8000 | 0x20000; uint more = 0;
+        e = SetDisplayConfig((uint)p.Length, p, (uint)m.Length, m, s | 0x40);   // 0x40 only tests it
+        if (e == 1610) { more = 0x400; e = SetDisplayConfig((uint)p.Length, p, (uint)m.Length, m, s | more | 0x40); }
+        return e != 0 ? e : SetDisplayConfig((uint)p.Length, p, (uint)m.Length, m, s | more | 0x80 | 0x200);
+    }
+}
+// The health log of an NVMe drive, read as Microsoft's sample "Working with NVMe devices" does. The drive is opened without the right to read or write it.
+public static class ShadowNvme {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint how, uint flags, IntPtr t);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(IntPtr h, uint code, byte[] i, int il, byte[] o, int ol, out int got, IntPtr ov);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    // Null: no NVMe drive, or it does not answer.
+    public static byte[] Read(int drive) {
+        IntPtr h = CreateFileW(@"\\.\PhysicalDrive" + drive, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (h == new IntPtr(-1)) return null;
+        try {
+            byte[] b = new byte[560], r = new byte[512]; int got; Buffer.BlockCopy(new int[] { 50, 0, 3, 2, 2, 0, 40, 512 }, 0, b, 0, 32);
+            if (!DeviceIoControl(h, 0x2D1400, b, b.Length, b, b.Length, out got, IntPtr.Zero)) return null;
+            int at = 8 + BitConverter.ToInt32(b, 24); if (at < 48 || at + 512 > b.Length) return null;
+            Buffer.BlockCopy(b, at, r, 0, 512); return r;
+        } finally { CloseHandle(h); }
+    }
+}
 public static class ShadowMon
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -1160,7 +1251,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.8'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.9'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -2074,6 +2165,16 @@ function Get-STDisplays {
     })
 }
 
+# Who made this PC and what it is called. Lenovo writes a short code into the model, and the real name somewhere else. PCs that were put together at home only know their board.
+function Get-STPcName($Cs) {
+    $no = 'To be filled|System manufacturer|System Product Name|Default string|Not Applicable|^O\.E\.M|^\s*$'
+    $a = ([string]$Cs.Manufacturer).Trim(); $b = ([string]$Cs.Model).Trim()
+    if ($a -match 'Lenovo') { try { $x = ([string](Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop).Version).Trim(); if ($x -match '[A-Za-z].* ' -and $x -notmatch $no) { $b = "$x ($b)" } } catch { } }
+    if ($a -match $no -or $b -match $no) { try { $x = Get-CimInstance Win32_BaseBoard -ErrorAction Stop; $a = ([string]$x.Manufacturer).Trim(); $b = ([string]$x.Product).Trim() } catch { } }
+    $a = $a -replace ',?\s*(Technology Co\., Ltd\.|Co\., Ltd\.|Corporation|Corp\.|Incorporated|Inc\.?|COMPUTER INC\.|International)\s*$', ''
+    if ($a) { $b = $b -replace "^$([regex]::Escape($a))\s+", '' }   # "ASUS ASUS TUF ..."
+    return @($a, $b)
+}
 function Get-STHardware {
     $hw = @{}
     $os = Get-CimInstance Win32_OperatingSystem
@@ -2081,9 +2182,11 @@ function Get-STHardware {
     $hw.Os = ([string]$os.Caption -replace '^Microsoft\s+', '')
     $hw.BootTime = $os.LastBootUpTime
     $cs = Get-CimInstance Win32_ComputerSystem
+    $hw.Maker, $hw.Model = Get-STPcName $cs
     $hw.RamGB = [int][math]::Round($cs.TotalPhysicalMemory / 1GB)
     $hw.RamKB = [int64]($cs.TotalPhysicalMemory / 1KB)
     $cpus = @(Get-CimInstance Win32_Processor)
+    $hw.BaseMHz = [int]$cpus[0].MaxClockSpeed
     $hw.Cpu = (([string]$cpus[0].Name) -replace '\((R|TM)\)', '' -replace '\s+\d+-Core Processor\s*$', '' -replace '\s+@.*$', '' -replace '\bCPU\b', '' -replace '\s+', ' ').Trim()
     $hw.Cores = [int](($cpus | Measure-Object -Property NumberOfCores -Sum).Sum)
     $hw.Threads = [int](($cpus | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum)
@@ -2678,6 +2781,8 @@ Add-STTweak @{
         return $true
     }
     On = {
+        # While the dynamic rate is on, Windows reports the low one. It goes off first with a note of its own, or undo would pin the screen to the low rate.
+        if ([ShadowDrr]::IsOn()) { $e = Enable-STTweak $ST.ById['drroff']; if ($e) { throw $e }; Save-STBackup 'x|refreshdrr' 1 }
         $b = Get-STBackup 'x|refresh'; if ($b -isnot [hashtable]) { $b = @{} }
         foreach ($d in @(Get-STDisplays)) {
             if ($d.Hz -ge $d.Max) { continue }
@@ -2689,14 +2794,33 @@ Add-STTweak @{
         if ($b.Count) { $ST.Store.backups['x|refresh'] = $b }
     }
     Off = {
-        $b = Get-STBackup 'x|refresh'
+        $b = Get-STBackup 'x|refresh'; $low = [ShadowDrr]::Low()
         if ($b -is [hashtable]) {
             foreach ($k in @($b.Keys)) { [void][ShadowNative]::SetRefresh($k, [int]$b[$k]) }
+            if ($low -and -not [ShadowDrr]::IsOn()) { Set-STDrr $true $low }   # setting a fixed rate ends the dynamic one
             # The tweak that lowers the resolution remembers the refresh rate too. It brings back the old one later, not the one of this tweak.
             $l = Get-STBackup 'x|lowres'; if ($l -is [hashtable] -and $b.ContainsKey([string]$l.Dev)) { $l.Hz = [int]$b[[string]$l.Dev] }
         }
         Remove-STBackup 'x|refresh'
+        # The dynamic rate that only went off for this tweak comes back with it.
+        if (Test-STBackup 'x|refreshdrr') { Remove-STBackup 'x|refreshdrr'; if ($ST.Store.applied -contains 'drroff') { $e = Disable-STTweak $ST.ById['drroff']; if ($e) { throw $e } } }
     }
+}
+Add-STTweak @{
+    Id = 'drroff'; Page = 'Display'; Also = @('Laptop'); Group = 'Refresh rate and sync'; Name = 'Dynamic refresh rate: Off'
+    Desc = 'Windows 11 can let the screen of a laptop jump between a low and a high refresh rate to save battery. Windowed and borderless games can then stay at the low one, for example 60 instead of 120. This keeps the screen at its full rate.'
+    Info = 'Only some laptops with a screen of 120 Hz or more have it. The battery runs down a little faster without it, and the screen can go black for a moment while it switches. Windows has the same switch in Settings, System, Display, Advanced display.'
+    For = 'Laptop'; Rec = @('L')
+    Changes = 'Display settings: dynamic refresh rate of the laptop screen off (path flag DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE)'
+    Avail = { if (-not [ShadowDrr]::IsOn() -and -not (Test-STBackup 'x|drroff')) { 'Dynamic refresh rate is not on, so there is nothing to turn off.' } }
+    Test = { -not [ShadowDrr]::IsOn() }
+    On = { Remove-STBackup 'x|refreshdrr'; $low = [ShadowDrr]::Low(); if (-not $low) { $low = 1 }; Set-STDrr $false; Save-STBackup 'x|drroff' $low }
+    Off = { if (Test-STBackup 'x|drroff') { Set-STDrr $true ([string](Get-STBackup 'x|drroff')); Remove-STBackup 'x|drroff' } }
+}
+function Set-STDrr([bool]$On, [string]$Low = '') {
+    $e = [ShadowDrr]::Set($On, $Low); if ($e -ne 0) { throw "Windows refused the change (code $e). $(if ($On) { 'Set the laptop screen to its highest refresh rate first and try again, or use' } else { 'Use' }) Settings, System, Display, Advanced display." }
+    for ($i = 0; $i -lt 10 -and [ShadowDrr]::IsOn() -ne $On; $i++) { Start-Sleep -Milliseconds 300 }
+    if ([ShadowDrr]::IsOn() -ne $On) { throw 'The screen did not change. Use Settings, System, Display, Advanced display.' }
 }
 Add-STTweak @{
     Id = 'fso'; Page = 'Display'; Group = 'Windowed and fullscreen games'; Name = 'Turn off fullscreen optimizations everywhere'
@@ -4599,18 +4723,51 @@ function Invoke-STFirmware($Obj, [string]$Method, $Value) {
     foreach ($p in @($Obj.InvokeMethod($Method, $in, $null).Properties)) { if ($p.Name -ne 'ReturnValue') { return [int64]$p.Value } }
 }
 # Now = the mode it is in, Fast = its performance mode, Norm = its normal mode. Nothing when this laptop has no mode we know.
+# ASUS answers 0xFFFFFFFE for "I do not know this", and that number has bit 16 as well. Only a small number with bit 16 means that the laptop has it.
+function Test-STAsusBit([int64]$V) { return ($V -ge 0 -and $V -lt 4294967280 -and [bool]($V -band 0x10000)) }
+function Get-STBoard { try { return ([string](Get-CimInstance Win32_BaseBoard -ErrorAction Stop).Product).Trim().ToUpperInvariant() } catch { return '' } }
+# HP: one question to the BIOS, through the class that comes with HP's own drivers. Command 1 reads, 2 writes. Code 0: done.
+# Only the types used below: others set fans and power limits and can do harm.
+function Invoke-STHpBios([uint32]$Cmd, [uint32]$Type, [byte[]]$Data, [int]$Out) {
+    $r = Send-STHpBios $Cmd $Type $Data $Out
+    # Some newer BIOS versions answer 5 to a question that brings data along. They want it empty, and the Linux driver asks them that way too.
+    if ($Cmd -eq 1 -and $r.Code -eq 5) { $r = Send-STHpBios $Cmd $Type @() $Out }
+    return $r
+}
+function Send-STHpBios([uint32]$Cmd, [uint32]$Type, [byte[]]$Data, [int]$Out) {
+    $p = @{ Sign = [byte[]](0x53, 0x45, 0x43, 0x55); Command = $Cmd; CommandType = $Type; Size = [uint32]$Data.Length }; if ($Data.Length) { $p.hpqBData = $Data }
+    $in = New-CimInstance -Namespace 'root\wmi' -ClassName 'hpqBDataIn' -ClientOnly -Property $p
+    $o = Get-CimInstance -Namespace 'root\wmi' -ClassName 'hpqBIntM' -ErrorAction Stop | Select-Object -First 1
+    $r = Invoke-CimMethod -InputObject $o -MethodName "hpqBIOSInt$Out" -Arguments @{ InData = [CimInstance]$in } -ErrorAction Stop
+    return @{ Code = [int64]$r.OutData.rwReturnCode; Data = [byte[]]$r.OutData.Data }
+}
+# OMEN and Victus boards (list of the Linux driver hp-wmi). Their mode falls back by itself after two minutes and cannot be read, so it stays with OMEN Gaming Hub.
+$Global:STHpOmen = ('84DA 84DB 84DC 8572 8573 8574 8575 8600 8601 8602 8603 8604 8605 8606 8607 860A 8746 8747 8748 8749 874A 8786 8787 8788 878A 878B 878C 87B5 886B 886C 88C8 88CB 88D1 88F4 88F5 88F6 88F7 88FD 88FE 88FF 8900 8901 8902 8912 8917 8918 8949 894A 89EB 8A14 8A15 8A17 8A18 8A42 8A43 8BAD 8C58 8E41 ' +
+    '88EE 88F8 8A25 8A26 8A3D 8B2F 8BBE 8BD4 8BD5 8C30 8C99 8C9A 8C9C 8DE1 88D2 8A44 8A4D 8BA9 8BAA 8BAB 8BB3 8BC2 8BCA 8BCD 8C76 8C77 8C78 8CC0 8D24 8D26 8D3F 8D40 8D41 8D42 8D87 8D88 8DD0 8DD6 8E35 8F06 8F1C 8F21') -split ' '
+# Acer Nitro and Predator: setting 0x0B is the mode, 0x0A the list of modes. The settings next to them set clocks: never touch those.
+function Invoke-STAcerMisc([bool]$Write, [int]$Index, [int]$Value) {
+    $o = @(Get-CimInstance -Namespace 'root\WMI' -ClassName 'AcerGamingFunction' -ErrorAction Stop)[0]
+    $n = 'GetGamingMiscSetting'; if ($Write) { $n = 'SetGamingMiscSetting' }
+    $x = [uint64]($Index -bor ($Value -shl 8))
+    if ([string]$o.CimClass.CimClassMethods[$n].Parameters['gmInput'].CimType -eq 'UInt32') { $x = [uint32]$x }
+    $a = (Invoke-CimMethod -InputObject $o -MethodName $n -Arguments @{ gmInput = $x } -ErrorAction Stop).gmOutput
+    if ($a -is [array]) { $b = New-Object byte[] 8; [Array]::Copy([byte[]]$a, $b, [Math]::Min(8, $a.Length)); $a = [BitConverter]::ToUInt64($b, 0) }
+    return @{ Status = [int]($a -band 0xFF); Value = [int](($a -shr 8) -band 0xFF) }
+}
 function Get-STMakerMode {
     $o = Get-STFirmware 'LENOVO_GAMEZONE_DATA'
     if ($o) {
         if ((Invoke-STFirmware $o 'IsSupportSmartFan') -le 0) { return }
-        return @{ Maker = 'Lenovo'; Obj = $o; Now = (Invoke-STFirmware $o 'GetSmartFanMode'); Fast = 3; Norm = 2 }
+        # 224 = Extreme, stronger than Performance; 255 = Custom, the limits the owner has set. Both count as on.
+        $now = Invoke-STFirmware $o 'GetSmartFanMode'; $fast = 3; if ($now -in 224, 255) { $fast = $now }
+        return @{ Maker = 'Lenovo'; Obj = $o; Now = $now; Fast = $fast; Norm = 2 }
     }
     $o = Get-STFirmware 'AsusAtkWmi_WMNB'
     if ($o) {
         # gaming laptops, then Vivobooks, which count in another order. Bit 16 of the answer says the laptop has it.
         foreach ($d in @(@(0x00120075, 1), @(0x00110019, 2))) {
             $v = Invoke-STFirmware $o 'DSTS' $d[0]
-            if ($v -band 0x10000) { return @{ Maker = 'ASUS'; Obj = $o; Dev = $d[0]; Now = ($v -band 0xFF); Fast = $d[1]; Norm = 0 } }
+            if (Test-STAsusBit $v) { return @{ Maker = 'ASUS'; Obj = $o; Dev = $d[0]; Now = ($v -band 0xFF); Fast = $d[1]; Norm = 0 } }
         }
         return
     }
@@ -4623,6 +4780,19 @@ function Get-STMakerMode {
         for ($i = $first; $i -lt $first + (($n -shr 24) -band 0xFF) -and $i -lt 256; $i++) { $ids += (Invoke-STFirmware $o 'Thermal_Information' (3 + $i * 256)) -band 0xFF }
         $fast = @(0xA4, 0x99, 0xAB | Where-Object { $ids -contains $_ })
         if ($fast.Count) { return @{ Maker = 'Dell'; Obj = $o; Now = (Invoke-STFirmware $o 'Thermal_Information' 0x0B); Fast = $fast[0]; Norm = (Invoke-STFirmware $o 'Thermal_Information' 0x0A) } }
+        return
+    }
+    if (Get-STFirmware 'AcerGamingFunction') {
+        # 0 quiet, 1 balanced, 4 performance, 5 turbo, 6 eco. The list of modes is not right on every model, so reading back after the switch is the real check.
+        $n = Invoke-STAcerMisc $false 0x0B 0; if ($n.Status -ne 0 -or $n.Value -notin 0, 1, 4, 5, 6) { return }
+        $can = Invoke-STAcerMisc $false 0x0A 0; if ($can.Status -eq 0 -and $can.Value -ne 0 -and -not ($can.Value -band 0x10)) { return }
+        $fast = 4; if ($n.Value -eq 5) { $fast = 5 }   # Turbo is more than Performance: it stays
+        return @{ Maker = 'Acer'; Now = $n.Value; Fast = $fast; Norm = 1 }
+    }
+    if ((Get-STFirmware 'hpqBIntM') -and $Global:STHpOmen -notcontains (Get-STBoard)) {
+        # 0 performance, 1 balanced, 2 cool, 3 quiet
+        $r = Invoke-STHpBios 1 0x4C ([byte[]](0, 0, 0, 0)) 4
+        if ($r.Code -eq 0 -and $r.Data.Count -and $r.Data[0] -le 3) { return @{ Maker = 'HP'; Now = [int]$r.Data[0]; Fast = 0; Norm = 1 } }
     }
 }
 function Get-STMakerState {
@@ -4641,6 +4811,8 @@ function Set-STMakerMode([int]$Mode) {
         }
         'ASUS' { [void](Invoke-STFirmware $m.Obj 'DEVS' @{ Device_ID = $m.Dev; Control_status = $Mode }) }
         'Dell' { [void](Invoke-STFirmware $m.Obj 'Thermal_Control' (1 + $Mode * 256)) }
+        'Acer' { [void](Invoke-STAcerMisc $true 0x0B $Mode) }
+        'HP' { [void](Invoke-STHpBios 2 0x4C ([byte[]]($Mode, 0, 0, 0)) 0) }
     }
     Start-Sleep -Milliseconds 500
     [void]$ST.Cache.Remove('Maker')
@@ -4648,26 +4820,106 @@ function Set-STMakerMode([int]$Mode) {
 }
 Add-STTweak @{
     Id = 'makermode'; Page = 'Laptop'; Also = @('CPU', 'GPU'); Group = 'Every laptop'; Name = 'Performance mode of your laptop maker'
-    Desc = 'Gaming laptops from Lenovo (Legion, LOQ, IdeaPad Gaming), ASUS and Dell (G Series, Alienware) have a mode that lets the processor and graphics chip use more power. Windows power plans cannot reach it. This turns it on, the same mode you get in the maker''s app.'
+    Desc = 'Gaming laptops from Lenovo (Legion, LOQ, IdeaPad Gaming), ASUS, Acer (Nitro, Predator) and Dell (G Series, Alienware), and many other HP laptops, have a mode that lets the processor and graphics chip use more power. Windows power plans cannot reach it. This turns it on, the same mode you get in the maker''s app.'
     Info = 'Tests show about 10 to 20% more FPS than the balanced mode on many gaming laptops, and no difference on a few. The fans get louder. A restart, unplugging, the mode key or the maker''s app can switch it back; then turn this on again.'
     For = 'Laptop'; Ev = 'Measured'; Rec = @('L')
-    Changes = 'Laptop firmware (WMI): Lenovo SetSmartFanMode 3, ASUS throttle policy Turbo, or Dell Thermal_Control Performance (G-Mode on G Series)'
+    Changes = 'Laptop firmware (WMI): Lenovo SetSmartFanMode 3, ASUS throttle policy Turbo, Acer gaming setting 0x0B = 4, HP thermal mode 0x4C = 0, or Dell Thermal_Control Performance (G-Mode on G Series)'
     Avail = {
-        if (-not (Get-STMakerState)) { 'No performance mode that Shadow Tweaks can switch. If your laptop has one, use the maker''s app or key: NitroSense or PredatorSense (Acer), Omen Gaming Hub (HP), MSI Center, Lenovo Vantage or MyASUS.' }
+        if (-not (Get-STMakerState)) { 'No performance mode that Shadow Tweaks can switch. If your laptop has one, use the maker''s app or key: OMEN Gaming Hub (HP OMEN and Victus), NitroSense or PredatorSense (Acer), MSI Center, Lenovo Vantage or MyASUS.' }
         elseif (-not [ShadowNative]::OnAC() -and -not (Test-STBackup 'x|makermode')) { 'Plug in the charger first. Laptops do not give full power on battery.' }
     }
     Test = { $m = Get-STMakerState; [bool]($m -and $m.Now -eq $m.Fast) }
     On = {
-        $m = Get-STMakerState
+        [void]$ST.Cache.Remove('Maker'); $m = Get-STMakerState   # read anew: the key on the laptop changes the mode as well, and undo must bring back the one of now
         Save-STBackup 'x|makermode' $m.Now
-        try { Set-STMakerMode $m.Fast } catch { Remove-STBackup 'x|makermode'; throw }
+        try { Set-STMakerMode $m.Fast } catch { $why = $_; try { Set-STMakerMode $m.Now } catch { }; Remove-STBackup 'x|makermode'; throw $why }
     }
     Off = {
-        $b = Get-STBackup 'x|makermode'
-        if ($null -eq $b) { $b = (Get-STMakerState).Norm }
+        [void]$ST.Cache.Remove('Maker'); $b = Get-STBackup 'x|makermode'
+        if ($null -eq $b) { $m = Get-STMakerState; if (-not $m -or $m.Now -ne $m.Fast) { return }; $b = $m.Norm }
         Set-STMakerMode ([int]$b)
         Remove-STBackup 'x|makermode'
     }
+}
+# Which chip the laptop screen hangs on (MUX). It lives in the firmware: Lenovo as LenovoLegionToolkit, ASUS as G-Helper and Linux asus-armoury, HP as Linux hp-wmi use it.
+# On = straight on the graphics card. Nothing when this laptop has no switch that can be reached.
+function Get-STMuxState {
+    $o = Get-STFirmware 'LENOVO_GAMEZONE_DATA'
+    if ($o) { if ((Invoke-STFirmware $o 'IsSupportGSync') -gt 0) { return @{ Maker = 'Lenovo'; Obj = $o; On = ((Invoke-STFirmware $o 'GetGSyncStatus') -eq 1) } }; return }
+    $o = Get-STFirmware 'AsusAtkWmi_WMNB'
+    if ($o) {
+        # Models without a graphics card, and models where the card always drives the screen (list of G-Helper): some answer all the same.
+        if ([string]$ST.Hw.Model -match 'UX540|UX5606|M560|GZ302|FA401EA|HN7306EA|FA507NUR|FA506NCR|FA507NVR') { return }
+        foreach ($d in 0x00090016, 0x00090026) { $v = Invoke-STFirmware $o 'DSTS' $d; if (Test-STAsusBit $v) { return @{ Maker = 'ASUS'; Obj = $o; Dev = $d; On = (($v -band 1) -eq 0) } } }; return
+    }
+    if (Get-STFirmware 'hpqBIntM') {
+        # Byte 7 of the design data names the modes this laptop has: bit 1 hybrid, bit 2 graphics card only, bit 3 Optimus.
+        $r = Invoke-STHpBios 0x20008 0x28 ([byte[]](0, 0, 0, 0)) 128
+        if ($r.Code -ne 0 -or $r.Data.Count -lt 8 -or -not ($r.Data[7] -band 4)) { return }
+        $m = Invoke-STHpBios 1 0x52 ([byte[]](0, 0, 0, 0)) 4
+        if ($m.Code -eq 0) { $n = $m.Data[0] -band 0x7F; return @{ Maker = 'HP'; Mode = $n; Can = [int]$r.Data[7]; On = ($n -eq 1) } }
+    }
+}
+function Get-STMux {
+    if (-not $ST.Cache.ContainsKey('Mux')) { try { $ST.Cache.Mux = Get-STMuxState } catch { $ST.Cache.Mux = $null; Write-STLog "screen switch: $(Get-STWhy $_)" } }
+    return $ST.Cache.Mux
+}
+# The firmware switches at the next restart. Until then the answer is what was asked for, not what it is.
+function Test-STMux {
+    $m = Get-STMux; if (-not $m) { return $false }
+    $w = $ST.Store['mux']; if ($w -and [Math]::Abs([double]$w.Boot - (Get-STBootTicks)) -lt 1.2e9) { return [bool]$w.On }
+    return [bool]$m.On
+}
+# When Windows started. It works that out anew each time and can be off by some seconds, so two minutes of difference still mean the same start.
+function Get-STBootTicks { return ([datetime]$ST.Hw.BootTime).ToUniversalTime().Ticks }
+function Get-STAsusEco($Obj) { foreach ($d in 0x00090020, 0x00090120) { $v = Invoke-STFirmware $Obj 'DSTS' $d; if (Test-STAsusBit $v) { return @{ Dev = $d; On = [bool]($v -band 1) } } } }
+function Set-STMux([bool]$On) {
+    $m = Get-STMux; if (-not $m) { throw 'This laptop has no such switch, or only the app of its maker can reach it.' }
+    # The laptop refused the switch, or its own app moved the screen back: nothing to undo.
+    if (-not $On -and -not (Test-STMux)) { Remove-STBackup 'x|muxdgpu'; return }
+    $b = Get-STBackup 'x|muxdgpu'; $woke = $null
+    switch ($m.Maker) {
+        'Lenovo' {
+            $ig = 0; try { if ((Invoke-STFirmware $m.Obj 'IsSupportIGPUMode') -gt 0) { $ig = [int](Invoke-STFirmware $m.Obj 'GetIGPUModeStatus') } } catch { }
+            if ($On) { Save-STBackup 'x|muxdgpu' $ig }
+            [void](Invoke-STFirmware $m.Obj 'SetGSyncStatus' ([int]$On))
+            $want = 0; if (-not $On -and $b -in 1, 2) { $want = [int]$b }
+            if ($ig -ne $want) { try { [void](Invoke-STFirmware $m.Obj 'SetIGPUModeStatus' $want) } catch { Write-STLog "graphics mode: $(Get-STWhy $_)" } }
+        }
+        'ASUS' {
+            if ($On) {
+                $x = Invoke-STFirmware $m.Obj 'DSTS' 0x00090019; if ((Test-STAsusBit $x) -and ($x -band 1)) { throw 'The external graphics box (XG Mobile) is on. Switch it off first.' }
+                # The card must be awake before the screen moves to it.
+                $e = Get-STAsusEco $m.Obj
+                if ($e -and $e.On) { [void](Invoke-STFirmware $m.Obj 'DEVS' @{ Device_ID = $e.Dev; Control_status = 0 }); $woke = $e.Dev; Start-Sleep -Milliseconds 500; if ((Get-STAsusEco $m.Obj).On) { throw 'The graphics card is switched off (Eco) and did not wake up. Choose Standard in Armoury Crate first.' } }
+                Save-STBackup 'x|muxdgpu' 1
+            }
+            if ((Invoke-STFirmware $m.Obj 'DEVS' @{ Device_ID = $m.Dev; Control_status = [int](-not $On) }) -ne 1) {
+                if ($woke) { [void](Invoke-STFirmware $m.Obj 'DEVS' @{ Device_ID = $woke; Control_status = 1 }) }
+                throw 'The laptop refused the switch. Use Armoury Crate, GPU Mode.'
+            }
+        }
+        'HP' {
+            $to = 1
+            if ($On) { Save-STBackup 'x|muxdgpu' $m.Mode }
+            else { $to = 0; if ($b -eq 2 -and ($m.Can -band 8)) { $to = 2 } elseif (-not ($m.Can -band 2) -and ($m.Can -band 8)) { $to = 2 } }
+            if ((Invoke-STHpBios 2 0x52 ([byte[]]($to, 0, 0, 0)) 0).Code -ne 0) { [void](Invoke-STHpBios 2 0x52 ([byte[]]($m.Mode, 0, 0, 0)) 0); throw 'The laptop refused the switch. Use OMEN Gaming Hub, Graphics Switcher, or the BIOS.' }
+        }
+    }
+    $ST.Store['mux'] = @{ On = $On; Boot = [string](Get-STBootTicks) }
+    if (-not $On) { Remove-STBackup 'x|muxdgpu' }
+    Write-STLog "screen switch: $($m.Maker), on the graphics card = $On"
+}
+Add-STTweak @{
+    Id = 'muxdgpu'; Page = 'Laptop'; Also = @('GPU', 'Display'); Group = 'Every laptop'; Name = 'Laptop screen straight on the graphics card (MUX)'
+    Desc = 'In most gaming laptops every picture takes a detour through the built-in graphics before it reaches the screen. This moves the screen to the graphics card itself: the same as Ultimate in Armoury Crate, Hybrid mode off in Lenovo''s app or Discrete in OMEN Gaming Hub.'
+    Info = 'It gives more FPS and less delay when the graphics card has to work hard, and G-SYNC and V-Sync of the NVIDIA driver only work that way. It changes nothing for an external monitor that already hangs on the graphics card. The graphics card can no longer sleep, so the battery runs down faster: turn this off again before a long day without the charger. It starts with the next restart. Turning it off changes the firmware too, so have the BitLocker recovery key ready for both ways (aka.ms/myrecoverykey). On ASUS laptops Eco mode goes off for this: choose it again in Armoury Crate after you turn this off.'
+    For = 'Laptop'; Note = 'Restart'; Ev = 'Measured'
+    Changes = 'Laptop firmware (WMI): Lenovo SetGSyncStatus 1, ASUS GPU MUX 0x00090016 (or 0x00090026) = 0, or HP graphics mode 0x52 = 1'
+    Confirm = 'The laptop screen moves to the graphics card at the next restart, and the battery then runs down faster. If your drive is encrypted (BitLocker or device encryption), Windows can ask for the recovery key at that restart: look it up now at aka.ms/myrecoverykey. Turn it on?'
+    ConfirmOff = 'The laptop screen goes back to the built-in graphics at the next restart. If your drive is encrypted (BitLocker or device encryption), Windows can ask for the recovery key at that restart: look it up now at aka.ms/myrecoverykey. Turn it off?'
+    Avail = { if (-not (Get-STMux)) { 'Shadow Tweaks cannot reach such a switch on this laptop. If it has one, it is in the app of the maker or in the BIOS (MUX, GPU mode, Discrete graphics).' } }
+    Test = { Test-STMux }; On = { Set-STMux $true }; Off = { Set-STMux $false }
 }
 
 # NVIDIA: global (base profile) driver settings, read and written through NVAPI in a separate PowerShell process,
@@ -4949,9 +5201,18 @@ Add-STTweak @{
 Add-STTweak @{
     Id = 'nvvsyncoff'; Page = 'GPU'; Group = 'NVIDIA Control Panel settings'; Name = 'NVIDIA vertical sync: Off (no G-SYNC)'
     Desc = 'Forces V-Sync off in every game, even in games that turn it on themselves. The lowest delay on a monitor without G-SYNC, at the cost of some screen tearing.'
-    Info = 'In the profile when the driver says that none of your screens has G-SYNC. With G-SYNC, use the G-SYNC setup below instead. Leave this off if tearing bothers you more than delay.'
-    Ev = 'Measured'; Rec = @('All'); RecIf = { $ST.Hw.Gsync -eq $false }; NvId = '00A879CF'; NvOn = 0x08416747; Not = @('nvgsyncset')
+    Info = 'In the profile when the driver says that none of your screens has G-SYNC. With G-SYNC, use the G-SYNC setup below instead. Leave this off if tearing bothers you more than delay. On a laptop it only works for screens that hang on the NVIDIA chip itself. NVIDIA says it does nothing when the built-in graphics drive the screen: switch V-Sync off in the game there.'
+    Ev = 'Measured'; Rec = @('All'); RecIf = { $ST.Hw.Gsync -eq $false -and (-not $ST.Hw.IsLaptop -or @($ST.Hw.Displays | Where-Object { -not $_.Adapter -or $_.Adapter -match 'NVIDIA|GeForce' }).Count) }; NvId = '00A879CF'; NvOn = 0x08416747; Not = @('nvgsyncset')
     Changes = ($NvWhere + 'Vertical sync = Off (driver setting 0x00A879CF = 0x08416747)')
+    Avail = $NvAvail; Test = $NvTest; On = $NvOn; Off = $NvOff
+}
+Add-STTweak @{
+    Id = 'nvlapcaps'; Page = 'GPU'; Also = @('Laptop'); Group = 'NVIDIA Control Panel settings'; Name = 'NVIDIA: no hidden FPS cap on laptops'
+    Desc = 'WhisperMode and Battery Boost hold games at a low FPS number so that the laptop stays quiet or the battery lasts longer. NVIDIA''s app, NitroSense, OMEN Gaming Hub and others can switch them on, and then nothing in the game shows why it stays at 30, 40 or 60 FPS. This switches those caps off.'
+    Info = 'They are off from the factory on most laptops, and then this only shows as on. The battery runs down faster in games without them. NVIDIA names only two of the five numbers itself; the others come from the list of NVIDIA Profile Inspector. The NVIDIA app can keep newer versions of WhisperMode and Battery Boost somewhere else: look there too if your FPS stop at a fixed number.'
+    For = 'Laptop'; Ev = 'Community'; Rec = @('L')
+    NvSet = @(@{ Id = '10115C8A'; V = 0; Absent = $true }, @{ Id = '10115C89'; V = 0; Absent = $true }, @{ Id = '10115C8B'; V = 0; Absent = $true }, @{ Id = '10115C8C'; V = 0; Absent = $true }, @{ Id = '10115C8D'; V = 0; Absent = $true })
+    Changes = 'NVIDIA driver settings, global profile: WhisperMode 0x10115C8A and 0x10115C8B = 0, Battery Boost 0x10115C89 and 0x10115C8C = 0, quiet mode 0x10115C8D = 0'
     Avail = $NvAvail; Test = $NvTest; On = $NvOn; Off = $NvOff
 }
 Add-STTweak @{
@@ -6491,10 +6752,18 @@ Add-STTweak @{
 Add-STTweak @{
     Id = 'maintoff'; Page = 'Advanced'; Group = 'Advanced memory and Windows tweaks'; Name = 'Turn off automatic maintenance'
     Desc = 'Windows no longer starts its maintenance (disk upkeep, update checks, system cleanup) when the PC is idle, so it can''t begin while you take a break from a game.'
-    Warn = 'This also stops the regular upkeep of your drives (TRIM and defragmentation) and other repairs. Run maintenance yourself about once a month: Control Panel > Security and Maintenance > Maintenance > Start maintenance.'
+    Warn = 'This also stops the regular upkeep of your drives (TRIM and defragmentation) and other repairs. Run maintenance yourself about once a month: Control Panel > Security and Maintenance > Maintenance > Start maintenance. Or press "Optimize now" in the card Drive health on the Cleanup page.'
     Ev = 'Community'; Risk = 'Medium'
     Confirm = 'Your drives will no longer be kept in shape automatically. You will have to start maintenance yourself about once a month. Turn it on?'
     Reg = @((New-STReg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' 'MaintenanceDisabled' 1 $null))
+}
+$StoreSense = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'
+Add-STTweak @{
+    Id = 'storagesense'; Page = 'Advanced'; Also = @('Laptop'); Group = 'Advanced memory and Windows tweaks'; Name = 'Storage Sense: temporary files only, once a month'
+    Desc = 'Lets Windows clear temporary files of Windows and of apps by itself once a month, so a small drive does not fill up. It never touches your Downloads folder or the Recycle Bin.'
+    Info = 'It gives free space and nothing else: no FPS and no lower delay. Deleted temporary files cannot be brought back. You find the same switch in Settings, System, Storage. Did you once tell Storage Sense there to keep OneDrive files online only? Then that rule works again too.'
+    Ev = 'Community'
+    Reg = @((New-STReg $StoreSense '01' 1 0), (New-STReg $StoreSense '04' 1 $null), (New-STReg $StoreSense '2048' 30 $null), (New-STReg $StoreSense '08' 0 $null), (New-STReg $StoreSense '256' 0 $null), (New-STReg $StoreSense '32' 0 $null), (New-STReg $StoreSense '512' 0 $null))
 }
 Add-STTweak @{
     Id = 'tdrdelay'; Page = 'Advanced'; Also = @('GPU'); Group = 'Advanced graphics tweaks'; Name = 'Give the graphics driver more time (10 seconds)'
@@ -6679,6 +6948,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32;
 
@@ -6696,7 +6966,26 @@ public static class Chip {
     public static string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Shadow Tweaks\pawnio"), Name = ""; public static bool Intel, Amd; public static int Family, Model; public static double Limit;
     // Off: nobody may open the driver now, because it is being removed.
     public static volatile bool Off;
+    // Why an Intel processor holds back right now: 1 heat, 2 power limit, 3 both, 0 nothing. -1: it does not say.
+    public static volatile int Held = -1;
     public static bool CanRead { get { return Intel || Amd && Family >= 0x17; } }
+    // From AMD's own product pages, because the chip does not tell it. 0: no laptop chip, or AMD names no number.
+    public static double LaptopLimit(string name) {
+        string n = (name ?? "").ToUpperInvariant(); if (!n.Contains("RYZEN")) return 0;
+        if (Regex.IsMatch(n, "RYZEN ?AI")) return Regex.IsMatch(n, @"\d(G|GE)\b| Z\d|EMBEDDED") ? 0 : 100;
+        Match m = Regex.Match(n, @"\b(\d)(\d)(\d)(\d)(HX3D|HX|HS|H|U|C|Z)\b");
+        if (!m.Success) {
+            // the names with three digits, such as Ryzen 7 260
+            m = Regex.Match(n, @"RYZEN \d (PRO )?(\d{3})\b"); if (!m.Success) return 0;
+            int v = int.Parse(m.Groups[2].Value); return v >= 200 || v == 126 || v == 156 ? 100 : v == 110 || v == 130 || v == 150 || v == 160 || v == 170 ? 95 : 0;
+        }
+        int year = m.Groups[1].Value[0] - '0', zen = m.Groups[3].Value[0] - '0', end = m.Groups[4].Value[0] - '0';
+        if (year == 4) return 105;
+        if (year == 5) return end == 5 ? 95 : 105;    // 5x25 and 5x75 are the newer Barcelo
+        if (year == 6) return 95;
+        if (year == 7) return m.Groups[5].Value == "HX3D" ? 89 : zen == 2 ? 0 : zen >= 4 ? 100 : 95;    // the third digit names the kind of core
+        return year == 8 || year == 9 ? 100 : 0;
+    }
     static IntPtr sense, smu; static long top; static Mutex bus; static readonly object gate = new object();
 
     static Chip() {
@@ -6707,9 +6996,10 @@ public static class Chip {
         Name = name ?? ""; Intel = maker == "GenuineIntel"; Amd = maker == "AuthenticAMD"; Family = Model = 0;
         string[] p = (id ?? "").Split(' ');
         for (int i = 0; i + 1 < p.Length; i++) { int v; if (!int.TryParse(p[i + 1], out v)) continue; if (p[i] == "Family") Family = v; if (p[i] == "Model") Model = v; }
-        // An AMD does not tell its limit, so these are the ones of AMD's product pages for desktops. Laptop chips have 95, 100 or 105, so there it stays 0.
+        // An AMD does not tell its limit, so these are the ones of AMD's product pages: first the desktops, then the laptops.
         bool five = Family == 0x19 && (Model == 0x20 || Model == 0x21), seven = Family == 0x19 && Model == 0x61, other = Family == 0x17 && Model == 0x71 || Family == 0x1A && Model == 0x44;
         Limit = !Amd || Name.Contains("HX") || !five && !seven && !other ? 0 : five && !Name.Contains("5600X ") && !Name.Contains("5600T") && !Name.Contains("5800 ") ? 90 : seven && Name.Contains("X3D") ? 89 : 95;
+        if (Amd && Limit == 0) Limit = LaptopLimit(Name);
     }
 
     static IntPtr Open(string module) {
@@ -6742,10 +7032,11 @@ public static class Chip {
     public static double Temp() { double t = Look(); return t > 0 && t < 130 ? t : double.NaN; }
     static double Look() {
         lock (gate) try {
-            if (Off) return double.NaN;
+            Held = -1; if (Off) return double.NaN;
             if (Intel) {
                 if (sense == None) { sense = Open("IntelMSR.bin"); long x = Call(sense, "ioctl_read_msr", 1, 0x1A2)[0]; top = (x >> 16) & 0xFF; if (top == 0) top = 100; Limit = top - ((x >> 24) & 0x3F); }   // the maker of a PC can let it slow down some degrees earlier
-                return IntelTemp(top, (uint)Call(sense, "ioctl_read_msr", 1, 0x1B1)[0]);
+                uint raw = (uint)Call(sense, "ioctl_read_msr", 1, 0x1B1)[0]; Held = (raw & 0x80000000) == 0 ? -1 : (int)((raw & 1) | (raw >> 9 & 2));
+                return IntelTemp(top, raw);
             }
             if (!Amd || Family < 0x17) return double.NaN;
             if (sense == None) sense = Open("AMDFamily17.bin");
@@ -7831,16 +8122,19 @@ Add-STTweak @{
     Avail = { if (Get-STLowered) { return }; $d = Get-STMainScreen; if (-not $d -or -not (Get-STSmallerSize $d.W $d.H ([ShadowNative]::Modes($d.Dev)))) { 'Your screen is already small, or it offers no smaller size of the same shape.' } }
     Test = { [bool](Get-STLowered) }
     On = {
+        # While the dynamic refresh rate is on, Windows reports the low one, and a new size ends it. So it goes off first and comes back with the old size.
+        $low = [ShadowDrr]::Low(); if ($low) { Set-STDrr $false }
         $d = Get-STMainScreen; $to = Get-STSmallerSize $d.W $d.H ([ShadowNative]::Modes($d.Dev))
         $r = [ShadowNative]::SetMode($d.Dev, $to.W, $to.H, [ShadowNative]::MaxHzAt($d.Dev, $to.W, $to.H))
-        if ($r -ne 0) { throw "Windows could not switch to $($to.W) x $($to.H) (code $r). Nothing was changed." }
-        $ST.Store.backups['x|lowres'] = @{ Dev = $d.Dev; W = $d.W; H = $d.H; Hz = $d.Hz; ToW = $to.W; ToH = $to.H }
+        if ($r -ne 0) { if ($low) { Set-STDrr $true $low }; throw "Windows could not switch to $($to.W) x $($to.H) (code $r). Nothing was changed." }
+        $ST.Store.backups['x|lowres'] = @{ Dev = $d.Dev; W = $d.W; H = $d.H; Hz = $d.Hz; ToW = $to.W; ToH = $to.H; Low = $low }
     }
     Off = {
         if (Get-STLowered) {
             $b = Get-STBackup 'x|lowres'
             $r = [ShadowNative]::SetMode($b.Dev, $b.W, $b.H, $b.Hz)
             if ($r -ne 0) { throw "Windows could not go back to $($b.W) x $($b.H) (code $r). Choose it in Settings > System > Display." }
+            if ($b.Low -and $ST.Store.applied -notcontains 'drroff') { Set-STDrr $true $b.Low }
             if ($ST.Store.applied -contains 'refresh') { & $ST.ById.refresh.On }   # the old size comes back with the refresh rate it had
         }
         Remove-STBackup 'x|lowres'
@@ -9756,7 +10050,9 @@ function Find-STUserGames([hashtable]$Found) {
         @("$env:LOCALAPPDATA\Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe\LocalCache\Local\runtime", 'javaw.exe', 'Minecraft Java Edition'),
         @("${env:ProgramFiles(x86)}\Minecraft Launcher\runtime", 'javaw.exe', 'Minecraft Java Edition'),
         @("$env:APPDATA\.minecraft\runtime", 'javaw.exe', 'Minecraft Java Edition'),
-        @("$env:LOCALAPPDATA\Bloxstrap", 'RobloxPlayerBeta.exe', 'Roblox (Bloxstrap)'),
+        @("$env:APPDATA\ModrinthApp\meta\java_versions", 'javaw.exe', 'Minecraft (Modrinth App)'),
+        @("$env:APPDATA\PrismLauncher\java", 'javaw.exe', 'Minecraft (Prism Launcher)'),
+        @("$env:LOCALAPPDATA\Bloxstrap", 'RobloxPlayerBeta.exe', 'Roblox (Bloxstrap)'), @("$env:LOCALAPPDATA\Corestrap", 'RobloxPlayerBeta.exe', 'Roblox (Corestrap)'),
         @("$env:LOCALAPPDATA\Fishstrap", 'RobloxPlayerBeta.exe', 'Roblox (Fishstrap)'))) {
         if (-not (Test-Path -LiteralPath $r[0])) { continue }
         foreach ($f in @(Get-ChildItem -LiteralPath $r[0] -Filter $r[1] -Recurse -Depth 6 -File -ErrorAction SilentlyContinue)) { if (-not $Found.ContainsKey($f.FullName)) { $Found[$f.FullName] = $r[2] } }
@@ -9833,14 +10129,15 @@ $Global:STGfx = @(
        Potato = @(@('sg.ResolutionQuality', '<=60'), @('sg.ViewDistanceQuality', '<=0'), @('sg.AntiAliasingQuality', '<=0'), @('sg.TextureQuality', '<=0'))
        Set = @(@('sg.ShadowQuality', '<=0'), @('sg.GlobalIlluminationQuality', '<=0'), @('sg.ReflectionQuality', '<=0'), @('sg.PostProcessQuality', '<=0'), @('sg.EffectsQuality', '<=0'), @('sg.FoliageQuality', '<=0'),
             @('sg.ShadingQuality', '<=0'), @('sg.LandscapeQuality', '<=0'), @('sg.ViewDistanceQuality', '<=1'), @('sg.AntiAliasingQuality', '<=1'), @('sg.TextureQuality', { if ($ST.Hw.Vram -lt 6) { '<=1' } }), @('sg.ResolutionQuality', { if (Test-STWeakGfx) { '<=75' } }),
-            @('bUseVSync', 'False', 'True', 'both'), @('FrameRateLimit', { if (Test-STUncap 60) { '0.000000' } }, '(30|60)(\.0+)?', 'both'), @('LatencyTweak2', { if (Test-STGpuVendor 'NVIDIA') { if ($ST.Hw.IsLaptop) { '1' } else { '2' } } }, '0', 'both'), @('bNvidiaReflex', { if (Test-STGpuVendor 'NVIDIA') { 'True' } }, 'False', 'both'),
+            @('bUseVSync', 'False', 'True', 'both'), @('FrameRateLimit', { if (Test-STUncap 60) { if ($ST.Hw.IsLaptop) { "$(Get-STTopHz).000000" } else { '0.000000' } } }, '(30|60)(\.0+)?', 'both'), @('LatencyTweak2', { if (Test-STGpuVendor 'NVIDIA') { if ($ST.Hw.IsLaptop) { '1' } else { '2' } } }, '0', 'both'), @('bNvidiaReflex', { if (Test-STGpuVendor 'NVIDIA') { 'True' } }, 'False', 'both'),
             @('bEnableDLSSFrameGeneration', 'False', 'True', 'lag'), @('bDlssFrameGeneration', 'False', 'True', 'lag'), @('bFSRFrameGeneration', 'False', 'True', 'lag'), @('bXeFrameGeneration', 'False', 'True', 'lag'), @('bMotionBlur', 'False', 'True'), @('bShowGrass', 'False', 'True')) },
     @{ Name = 'Counter-Strike 2'; Form = 'vdf'; Run = '^cs2$'
        Files = { param($u, $libs) foreach ($l in $libs) { "$l\userdata\*\730\local\cfg\cs2_video.txt" } }
        # FidelityFX Super Resolution on Performance draws fewer pixels, like the resolution quality of the Unreal games.
        Potato = @(@('setting.videocfg_fsr_detail', '4', '[0-3]'), @('setting.msaa_samples', '<=0'), @('setting.videocfg_texture_detail', '<=0'))
        # shadows stay at Medium, because you see other players' shadows
-       Set = @(@('setting.mat_vsync', '<=0', '', 'both'), @('setting.r_low_latency', '1', '0', 'both'), @('setting.videocfg_shadow_quality', '<=1'), @('setting.shaderquality', '<=0'), @('setting.videocfg_particle_detail', '<=0'), @('setting.videocfg_ao_detail', '<=0'), @('setting.msaa_samples', '<=4'),
+       # With G-SYNC the game asks for its own V-Sync together with Reflex, so it stays then.
+       Set = @(@('setting.mat_vsync', { if ($ST.Hw.Gsync -ne $true) { '<=0' } }, '', 'both'), @('setting.videocfg_parallax_detail', '<=0'), @('setting.videocfg_hdr_detail', '3', '-1'), @('setting.r_low_latency', '1', '0', 'both'), @('setting.videocfg_shadow_quality', '<=1'), @('setting.shaderquality', '<=0'), @('setting.videocfg_particle_detail', '<=0'), @('setting.videocfg_ao_detail', '<=0'), @('setting.msaa_samples', '<=4'),
             @('setting.videocfg_texture_detail', { if ($ST.Hw.Vram -lt 6) { '<=1' } })) },
     @{ Name = 'Apex Legends'; Form = 'vdf'; Run = '^r5apex'
        Files = { param($u, $libs) "$($u.Saved)\Respawn\Apex\local\videoconfig.txt" }
@@ -9857,12 +10154,14 @@ $Global:STGfx = @(
        Files = { param($u, $libs) $d = ([string](Get-STReg 'HKLM:\SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft' 'InstallPath').Value) -replace '\\(_[^\\]+_\\?)?$', ''; if ($d) { "$([Management.Automation.WildcardPattern]::Escape($d))\_*_\WTF\Config.wtf" } }
        Set = @(@('vsync', '<=0', '', 'both'), @('LowLatencyMode', '0', '1', 'both'), @('graphicsShadowQuality', '<=0'), @('graphicsSSAO', '<=0'), @('graphicsLiquidDetail', '<=0'), @('graphicsDepthEffects', '<=0'), @('graphicsComputeEffects', '<=0'), @('graphicsGroundClutter', '<=1'), @('graphicsViewDistance', '<=4')) },
     @{ Name = 'Minecraft Java Edition'; Form = 'colon'; Run = '^javaw$'
-       Files = { param($u, $libs) "$($u.Roaming)\.minecraft\options.txt" }
-       Set = @(@('enableVsync', 'false', 'true', 'both'), @('maxFps', { if (Test-STUncap 120) { '260' } }, '[3-9]0|1[0-2]0', 'both'), @('graphicsMode', '<=0'), @('renderClouds', 'false', 'true'), @('particles', '2', '[01]'), @('entityShadows', 'false', 'true'), @('biomeBlendRadius', '<=0'), @('renderDistance', { if (Test-STWeakGfx) { '<=8' } else { '<=12' } }), @('simulationDistance', '<=8')) },
+       Files = { param($u, $libs) "$($u.Roaming)\.minecraft\options.txt"; "$($u.Roaming)\ModrinthApp\profiles\*\options.txt"; "$($u.Roaming)\PrismLauncher\instances\*\minecraft\options.txt"; "$($u.Roaming)\PrismLauncher\instances\*\.minecraft\options.txt" }
+       Set = @(@('enableVsync', 'false', 'true', 'both'), @('maxFps', { if (Test-STUncap 120) { if ($ST.Hw.IsLaptop) { [string][Math]::Min(250, [Math]::Ceiling((Get-STTopHz) / 10) * 10) } else { '260' } } }, '[3-9]0|1[0-2]0', 'both'), @('graphicsMode', '<=0'),
+            # Since 1.21.11 a preset stands above the single lines. "custom" lets them count.
+            @('graphicsPreset', { param($t) if ($t -match '(?m)^cutoutLeaves:true') { 'custom' } }, 'fast|fancy|fabulous'), @('cutoutLeaves', 'false', 'true'), @('renderClouds', 'false', 'true|fast'), @('particles', '2', '[01]'), @('entityShadows', 'false', 'true'), @('biomeBlendRadius', '<=0'), @('renderDistance', { if (Test-STWeakGfx) { '<=8' } else { '<=12' } }), @('simulationDistance', '<=8')) },
     @{ Name = 'Roblox'; Form = 'named'; Run = '^RobloxPlayer'
        Files = { param($u, $libs) "$($u.Local)\Roblox\GlobalBasicSettings_13.xml" }
-       # Roblox stops at 60 FPS until someone changes it, and 240 is the most its own menu offers. A number you picked yourself stays.
-       Set = @(@('FramerateCap', { if (Test-STUncap 60) { '240' } }, '-1|60', 'both'), @('SavedQualityLevel', { if (Test-STWeakGfx) { '1' } }, '0|[2-9]|\d\d')) }
+       # Roblox stops at 60 FPS until someone changes it, and 240 is the most its own menu offers. A laptop gets the step at its refresh rate, because more only makes heat. A number you picked yourself stays.
+       Set = @(@('FramerateCap', { if (Test-STUncap 60) { $hz = Get-STTopHz; $s = @(120, 144, 160, 165, 180, 200 | Where-Object { $_ -ge $hz })[0]; if ($ST.Hw.IsLaptop -and $s) { "$s" } else { '240' } } }, '-1|60', 'both'), @('SavedQualityLevel', { if (Test-STWeakGfx) { '1' } }, '0|[2-9]|\d\d')) }
 )
 # Fortnite: what only its file has, in front of the lines every Unreal Engine game gets. First in the list, so its file is not read as "any Unreal game".
 # Fullscreen only when the file's resolution is one a screen runs at now: an old smaller one would come back stretched.
@@ -10050,7 +10349,7 @@ function Get-STGameSources {
         foreach ($f in @(Get-ChildItem -LiteralPath "$env:ProgramData\Epic\EpicGamesLauncher\Data\Manifests" -Filter '*.item' -ErrorAction SilentlyContinue)) { [void]$l.Add("epic $($f.Name)") }
         foreach ($d in @(Get-STSteamLibraries)) { foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $d 'steamapps') -Filter 'appmanifest_*.acf' -ErrorAction SilentlyContinue)) { if ($f.Name -ne 'appmanifest_228980.acf') { [void]$l.Add("steam $($f.Name)") } } }
         foreach ($k in 'HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games', 'HKLM:\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs') { foreach ($n in @(Get-STSubKeys $k)) { [void]$l.Add("$($k.Split('\')[-2]) $n") } }
-        foreach ($p in "$env:SystemDrive\Riot Games\VALORANT", "$env:SystemDrive\Riot Games\League of Legends", "${env:ProgramFiles(x86)}\Overwatch", "${env:ProgramFiles(x86)}\Call of Duty", "$env:SystemDrive\XboxGames", "$env:LOCALAPPDATA\Bloxstrap", "$env:LOCALAPPDATA\Fishstrap", "$env:APPDATA\.minecraft") { if (Test-Path -LiteralPath $p) { [void]$l.Add($p) } }
+        foreach ($p in "$env:SystemDrive\Riot Games\VALORANT", "$env:SystemDrive\Riot Games\League of Legends", "${env:ProgramFiles(x86)}\Overwatch", "${env:ProgramFiles(x86)}\Call of Duty", "$env:SystemDrive\XboxGames", "$env:LOCALAPPDATA\Bloxstrap", "$env:LOCALAPPDATA\Corestrap", "$env:LOCALAPPDATA\Fishstrap", "$env:APPDATA\.minecraft", "$env:APPDATA\ModrinthApp", "$env:APPDATA\PrismLauncher") { if (Test-Path -LiteralPath $p) { [void]$l.Add($p) } }
         foreach ($d in @(Get-ChildItem -LiteralPath "$env:LOCALAPPDATA\Roblox\Versions", "$env:SystemDrive\XboxGames", "$env:ProgramFiles\EA Games" -Directory -ErrorAction SilentlyContinue)) { [void]$l.Add($d.FullName) }
         foreach ($x in @(Get-STSeenGames)) { [void]$l.Add($x) }
         $ST.Cache.GameSrc = @($l | Sort-Object -Unique)
@@ -10341,7 +10640,7 @@ function Invoke-STJob([hashtable]$Job) {
             $ST.Hw = Get-STHardware
             # Caches and settings files belong to the person who is signed in, also when Shadow Tweaks runs with another administrator's password.
             # The temp folder stays: PowerShell compiles there, and that must not happen in a folder that person can change.
-            if ($ST.Hw.UserSid) { $me = [string](Get-STReg "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($ST.Hw.UserSid)" 'ProfileImagePath').Value; if ($me) { $me = [Environment]::ExpandEnvironmentVariables($me); $env:LOCALAPPDATA = "$me\AppData\Local"; $env:APPDATA = "$me\AppData\Roaming" } }
+            if ($ST.Hw.UserSid) { $me = [string](Get-STReg "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($ST.Hw.UserSid)" 'ProfileImagePath').Value; if ($me) { $me = [Environment]::ExpandEnvironmentVariables($me); $ST.Hw.Profile = $me; $env:LOCALAPPDATA = "$me\AppData\Local"; $env:APPDATA = "$me\AppData\Roaming" } }
             Initialize-STData
             try { Stop-STBoost } catch { Write-STLog "boost: $(Get-STWhy $_)" }
             try { Stop-STRest } catch { Write-STLog "rest: $(Get-STWhy $_)" }
@@ -10957,6 +11256,324 @@ function Get-STMsiTargets {
     return $res
 }
 
+
+# ---------------------------------------------------------------------------
+#  Laptops and drives (5.9)
+# ---------------------------------------------------------------------------
+function Format-STSize([double]$Bytes) {
+    if ($Bytes -lt 0) { return '?' }
+    if ($Bytes -ge 1GB) { return '{0:N1} GB' -f ($Bytes / 1GB) }
+    if ($Bytes -ge 1MB) { return '{0:N0} MB' -f ($Bytes / 1MB) }
+    if ($Bytes -ge 1KB) { return '{0:N0} KB' -f ($Bytes / 1KB) }
+    return '0 KB'
+}
+# Laptop makers: which app sets the performance mode, the fans and the graphics mode, and where their drivers are.
+# Match: the maker. Model: part of the model name, left out: every model. The first row that fits wins, so gaming series stand first.
+$Global:STLapMakers = @(
+    @{ Match = 'ASUS'; Model = 'ROG|TUF|Strix|Zephyrus'; Name = 'ASUS'; App = 'Armoury Crate'; How = 'Fn + F5 changes the mode on models from 2020 on. In Armoury Crate: Performance or Turbo. Fan curves of your own are under Manual, not on every model.'; Mux = 'Armoury Crate, GPU Mode: Ultimate, on models that have it (from 2022 on). Then restart.'; Url = 'https://www.asus.com/support/' },
+    @{ Match = 'ASUS'; Name = 'ASUS'; App = 'MyASUS'; How = 'Look for the fan mode in MyASUS.'; Url = 'https://www.asus.com/support/' },
+    @{ Match = 'Lenovo'; Model = 'Legion|LOQ|Gaming'; Name = 'Lenovo'; App = 'Lenovo Vantage, on some models Legion Space or Legion Zone'; How = 'Fn + Q changes the mode. The light of the power button shows it: blue is Quiet, white Balanced, red Performance, purple Extreme or Custom. The strong modes need the original charger. Fan settings of your own are only in Custom.'; Mux = 'Lenovo Vantage or Legion Space: GPU working mode dGPU, or Hybrid mode off. Then restart.'; Url = 'https://pcsupport.lenovo.com/' },
+    @{ Match = 'Lenovo'; Name = 'Lenovo'; App = 'Lenovo Vantage'; How = 'Fn + Q changes the mode on many models. In Lenovo Vantage it is under Power.'; Url = 'https://pcsupport.lenovo.com/' },
+    @{ Match = '^HP|Hewlett|OMEN'; Model = 'OMEN|Victus'; Name = 'HP'; App = 'OMEN Gaming Hub'; How = 'The OMEN key opens the app. Performance Control: Performance. Some models also have Extreme or Unleash: these can take a little from the battery even while the charger is in.'; Mux = 'OMEN Gaming Hub, Graphics Switcher: Discrete, on laptops that have it. Then restart.'; Url = 'https://support.hp.com/us-en/drivers' },
+    @{ Match = '^HP|Hewlett|OMEN'; Name = 'HP'; App = 'myHP, on older models HP Command Center'; How = 'Performance mode in the app, on some models in the BIOS.'; Url = 'https://support.hp.com/us-en/drivers' },
+    @{ Match = 'Acer|Predator'; Model = 'Nitro'; Name = 'Acer'; App = 'NitroSense'; How = 'The NitroSense key opens the app. Mode: Performance. Turbo, where it exists, runs the fans at full speed.'; Mux = 'NitroSense, or the BIOS (F2) under Advanced: Discrete GPU only, on laptops that have it. Then restart.'; Url = 'https://www.acer.com/us-en/support/drivers-and-manuals' },
+    @{ Match = 'Acer|Predator'; Model = 'Predator|Helios|Triton'; Name = 'Acer'; App = 'PredatorSense'; How = 'The PredatorSense key opens the app. Mode: Performance. Turbo runs the fans at full speed. It needs the charger and at least 40% battery.'; Mux = 'PredatorSense, or the BIOS (F2) under Advanced: Discrete GPU only, on laptops that have it. Then restart.'; Url = 'https://www.acer.com/us-en/support/drivers-and-manuals' },
+    @{ Match = 'Acer'; Name = 'Acer'; App = 'AcerSense'; How = 'Performance mode in AcerSense, on models that have one.'; Url = 'https://www.acer.com/us-en/support/drivers-and-manuals' },
+    @{ Match = 'Micro-Star|^MSI'; Name = 'MSI'; App = 'MSI Center'; How = 'User Scenario: Extreme Performance. Cooler Boost runs the fans at full speed.'; Mux = 'MSI Center, GPU Switch: Discrete Graphics Mode, on laptops that have it. Then restart.'; Url = 'https://www.msi.com/support' },
+    @{ Match = 'Alienware'; Name = 'Alienware'; App = 'Alienware Command Center'; How = 'Home page: Performance.'; Mux = 'Alienware Command Center or the BIOS (F2): Hybrid Graphics off, on laptops that have it. Then restart.'; Url = 'https://www.dell.com/support/home/' },
+    @{ Match = 'Dell'; Model = 'Alienware|GSeries|^G[357]\b|^G1[56]\b'; Name = 'Dell'; App = 'Alienware Command Center'; How = 'Home page: Performance. The G key turns on G-Mode: fans at full speed. Press it before the match, because the switch can freeze the picture for about a second.'; Mux = 'The BIOS (F2) under Display: Hybrid Graphics off, on laptops that have it. Then restart.'; Url = 'https://www.dell.com/support/home/' },
+    @{ Match = 'Dell'; Name = 'Dell'; App = 'Dell Optimizer, on older models Dell Power Manager'; How = 'Power or Thermal: the Performance setting. On some models it is also in the BIOS.'; Url = 'https://www.dell.com/support/home/' },
+    @{ Match = 'Razer'; Name = 'Razer'; App = 'Razer Synapse'; How = 'Performance: Custom, with CPU and GPU on High. HyperBoost, where it exists, needs the charger and the cooling pad of Razer.'; Mux = 'Razer Synapse, GPU mode: Dedicated GPU only, on laptops that have it. Then restart.'; Url = 'https://mysupport.razer.com/' },
+    @{ Match = 'GIGA'; Name = 'Gigabyte'; App = 'GIGABYTE Control Center'; How = 'Fan mode: Gaming. Custom takes a fan curve of your own.'; Url = 'https://www.gigabyte.com/Support/Utility' },
+    @{ Match = 'SAMSUNG'; Name = 'Samsung'; App = 'Samsung Settings'; How = 'Fn + F11 changes the mode: Silent, Quiet, Optimized, High performance. Not every model has all four.'; Url = 'https://www.samsung.com/support/' },
+    @{ Match = '^LG'; Name = 'LG'; App = 'LG Smart Assistant, on older models LG Control Center'; How = 'Fn + F1 opens the app. Fan mode: Performance.'; Url = 'https://www.lg.com/us/support' },
+    @{ Match = 'Microsoft'; Model = 'Surface'; Name = 'Microsoft'; App = 'none of its own, Windows does it'; How = 'Settings, System, Power & battery, Power mode: Best performance.'; Url = 'https://support.microsoft.com/surface' },
+    @{ Match = 'Framework'; Name = 'Framework'; App = 'none of its own, Windows does it'; How = 'Settings, System, Power & battery, Power mode: Best performance.'; Url = 'https://frame.work/support' },
+    @{ Match = 'HUAWEI'; Name = 'Huawei'; App = 'HUAWEI PC Manager'; How = 'Fn + P turns the performance mode on and off, on certain models.'; Url = 'https://consumer.huawei.com/en/support/' },
+    @{ Match = 'HONOR'; Name = 'Honor'; App = 'HONOR PC Manager'; How = 'Performance mode in the app, on certain models with Fn + P.'; Url = 'https://www.honor.com/' },
+    @{ Match = '^(TIMI|XIAOMI)'; Name = 'Xiaomi'; App = 'Xiaomi PC Manager'; How = 'Performance mode in the app. The strong modes can need the original charger with the round plug, not USB-C.'; Url = 'https://www.mi.com/' },
+    @{ Match = 'MEDION|SCHENKER|XMG|TUXEDO|TongFang|MECHREVO|PC ?Specialist|MONSTER|Avell|MACHENIKE|THUNDEROBOT|MAIBENBEN|Eluktronics|Clevo|^Notebook$'; App = 'the Control Center that came with the laptop'; How = 'Look there for the performance mode and the fans. Some of these laptops have a key for it.' }
+)
+# ----- Check my laptop (5.9). First only looking, then what it means, so that the rules can be tested without a laptop.
+function Get-STLapMaker([string]$Name, [string]$Model = [string]$ST.Hw.Model) {
+    foreach ($m in $Global:STLapMakers) { if ($Name -match $m.Match -and $Model -match $m.Model) { return $m } }
+    return @{ Name = $Name }
+}
+function Get-STBatteryNow {
+    $b = @{ Has = $false; AC = [ShadowNative]::OnAC(); Pct = -1; Drain = 0; Full = 0; New = 0 }
+    try { $x = Get-CimInstance Win32_Battery -ErrorAction Stop | Select-Object -First 1; if ($x) { $b.Has = $true; $b.Pct = [int]$x.EstimatedChargeRemaining } } catch { }
+    if (-not $b.Has) { return $b }
+    try { foreach ($x in @(Get-CimInstance -Namespace root\wmi -ClassName BatteryStatus -ErrorAction Stop)) { if ($x.PowerOnline -and $x.Discharging) { $b.Drain += [int]$x.DischargeRate } } } catch { }
+    try { $b.Full = [long](Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction Stop | Measure-Object -Property FullChargedCapacity -Sum).Sum } catch { }
+    try { $b.New = [long](Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction Stop | Measure-Object -Property DesignedCapacity -Sum).Sum } catch { }
+    return $b
+}
+# What the laptop itself says about its charger. Empty: it says nothing or all is well.
+function Get-STWeakCharger {
+    if (-not [ShadowNative]::OnAC()) { return '' }
+    try {
+        if (Get-STFirmware 'hpqBIntM') { $r = Invoke-STHpBios 1 0x0F ([byte[]](0, 0, 0, 0)) 4; if ($r.Code -eq 0 -and $r.Data.Count) { if ($r.Data[0] -eq 2) { return 'weak' }; if ($r.Data[0] -eq 4) { return 'broken' } }; return '' }
+        $o = Get-STFirmware 'LENOVO_GAMEZONE_DATA'; if ($o) { foreach ($n in 'IsACFitForOC', 'GetPowerChargeMode') { $v = 1; try { $v = Invoke-STFirmware $o $n } catch { }; if ($v -ne 1) { return 'maybe' } } }
+    } catch { }
+    return ''
+}
+# The graphics card can be switched off completely to save battery: Eco (ASUS), processor graphics only (Lenovo).
+function Test-STCardOff {
+    $o = Get-STFirmware 'AsusAtkWmi_WMNB'; if ($o) { $e = Get-STAsusEco $o; return [bool]($e -and $e.On) }
+    $o = Get-STFirmware 'LENOVO_GAMEZONE_DATA'; if ($o) { return ((Invoke-STFirmware $o 'IsSupportIGPUMode') -gt 0 -and (Invoke-STFirmware $o 'GetIGPUModeStatus') -eq 1) }
+    return $false
+}
+function Get-STLapFacts {
+    $hw = $ST.Hw; $f = @{ Maker = [string]$hw.Maker; Model = [string]$hw.Model; Serial = ''; Bios = ''; BiosDate = $null; Hw = $hw }
+    Set-STProgress 'Looking at your laptop...'
+    try { $b = Get-CimInstance Win32_BIOS -ErrorAction Stop; $f.Bios = ([string]$b.SMBIOSBIOSVersion).Trim(); $f.BiosDate = $b.ReleaseDate; $f.Serial = ([string]$b.SerialNumber).Trim() } catch { }
+    if ($f.Serial -match '^(0+|To be filled.*|Default string|System Serial Number|None|N/?A)$') { $f.Serial = '' }
+    $f.Bat = Get-STBatteryNow
+    # On the charger Windows' own question always says no, only this note is right (Windows 11 24H2 and newer).
+    $x = (Get-STReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'EnergySaverState').Value; $f.Saver = $x -eq 1 -or ($null -eq $x -and [ShadowNative]::Saver()); $f.SaverRule = (Get-STReg 'HKLM:\Software\Policies\Microsoft\Power\EnergySaver' 'EnableEnergySaver').Value -eq 1
+    $f.Weak = Get-STWeakCharger
+    $f.Screens = @(try { Get-STMonitors } catch { })
+    # Memory: sticks, slots and how much the laptop takes. Types 27 to 30 and 35 are the low-power kinds, which are soldered to the board.
+    $f.Ram = @{ Sticks = 0; Slots = 0; MaxGB = 0; Soldered = $false; Mix = $false }
+    try {
+        $m = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop); $f.Ram.Sticks = $m.Count
+        $f.Ram.Soldered = [bool]@($m | Where-Object { [int]$_.SMBIOSMemoryType -in 27, 28, 29, 30, 35 }).Count
+        $f.Ram.Mix = @($m | ForEach-Object { [long]$_.Capacity } | Select-Object -Unique).Count -gt 1
+        $a = @(Get-CimInstance Win32_PhysicalMemoryArray -ErrorAction Stop); $f.Ram.Slots = [int]($a | Measure-Object -Property MemoryDevices -Sum).Sum
+        $kb = [double]($a | Measure-Object -Property MaxCapacityEx -Sum).Sum; if ($kb -le 0) { $kb = [double]($a | Measure-Object -Property MaxCapacity -Sum).Sum }; $f.Ram.MaxGB = [int]($kb / 1MB)
+    } catch { }
+    [void]$ST.Cache.Remove('Maker'); $f.Mode = Get-STMakerState;   # read anew: the key on the laptop changes it as well
+    $f.Mux = $null; if (Get-STMux) { $f.Mux = @{ On = Test-STMux } }
+    $f.Eco = $false; try { $f.Eco = Test-STCardOff } catch { }
+    # Windows writes it down when the firmware puts a cap on the processor (event 37). It is a hint: some laptops write it at every start without any harm.
+    # One event for every core each time, so each day is asked on its own.
+    $f.Held = -1; $day = (Get-Date).Date
+    $any = { param($a, $b) try { [bool](Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Processor-Power'; Id = 37; StartTime = $a; EndTime = $b } -MaxEvents 1 -ErrorAction Stop) } catch { if ("$($_.FullyQualifiedErrorId)" -notmatch 'NoMatchingEvents') { throw }; $false } }
+    try { $n = 0; if (& $any $day.AddDays(-6) $day.AddDays(1)) { foreach ($i in 0..6) { if (& $any $day.AddDays(-$i) $day.AddDays(1 - $i)) { $n++ } } }; $f.Held = $n } catch { }
+    try { $f.Disks = @((Get-STDrives).Find) } catch { $f.Disks = @() }
+    return $f
+}
+function Get-STLapSay($f) {
+    $hw = $f.Hw; $rows = New-Object System.Collections.ArrayList; $find = New-Object System.Collections.ArrayList; $ids = New-Object System.Collections.ArrayList
+    $row = { param($a, $b, $c) if ($b) { [void]$rows.Add(@($a, $b, $c)) } }
+    $say = { param($lv, $t, $id) [void]$find.Add(@($lv, $t)); foreach ($i in @($id)) { if ($i) { [void]$ids.Add($i) } } }
+    & $row 'Laptop' "$($f.Maker) $($f.Model)".Trim()
+    if ($f.Bios) { & $row 'BIOS' $(if ($f.BiosDate) { "$($f.Bios) from $(([datetime]$f.BiosDate).ToString('MMMM yyyy', [Globalization.CultureInfo]::InvariantCulture))" } else { $f.Bios }) }
+    if (-not $hw.IsLaptop) { & $say 'Info' 'This PC looks like a desktop. The checks below still count, but the switches made for laptops are left out.' }
+    # Charger and battery
+    $b = $f.Bat
+    if ($b.Has) {
+        $t = 'on battery'; if ($b.AC) { $t = 'plugged in' }; & $row 'Charger' "$t, battery at $($b.Pct)%"
+        if (-not $b.AC) { & $say 'Bad' 'The laptop runs on battery now. Most laptops cut processor and graphics power by a lot then. Plug the charger in before you play.' }
+        elseif ($f.Weak -eq 'weak') { & $say 'Bad' 'The laptop itself says that this charger is too weak for it, so it cuts processor and graphics power. Use the charger that came with the laptop.' }
+        elseif ($f.Weak -eq 'broken') { & $say 'Bad' 'The laptop itself says that the charger does not work. Try another socket and check the plug, then use the charger that came with the laptop.' }
+        elseif ($f.Weak) { & $say 'Warn' 'The laptop says that this charger does not give full power. Use the charger that came with the laptop, plugged straight into the wall. USB-C chargers are often weaker.' }
+        elseif ($b.Drain -ge 5000) { & $say 'Info' "At this moment the battery loses $([Math]::Round($b.Drain / 1000.0)) watts although the charger is in. One look proves nothing, and a charge limit can do that too. The recording below watches it during a whole game." }
+        if ($b.Full -gt 0 -and $b.New -gt 0 -and $b.Full -le $b.New * 1.2) {
+            $p = [int][Math]::Min(100, 100 * $b.Full / $b.New); & $row 'Battery health' "holds $p% of what it held when it was new"
+            if ($p -lt 60) { & $say 'Info' "The battery holds only $p% of what it once did. That does not cost FPS while the charger is in. If its case bulges or the touchpad lifts, stop using it and have it replaced." }
+        }
+    }
+    if ($f.Saver) { & $say 'Warn' $(if ($f.SaverRule) { 'Energy saver is always on, set by a policy of this PC. It slows Windows and the processor down and blocks the power mode.' } else { 'Energy saver is on. It slows Windows and the processor down and blocks the power mode. Turn it off: Settings, System, Power & battery, Energy saver.' }) }
+    if ($f.Eco) { & $say 'Bad' 'The graphics card is switched off, so games run on the weak built-in graphics. Choose Standard, Optimized or Hybrid in the app of the maker before you play.' }
+    # The chip behind each screen
+    $dg = @($hw.Gpus | Where-Object { $_.Dedicated } | ForEach-Object { $_.Name }); $in = @($hw.Gpus | Where-Object { -not $_.Dedicated } | ForEach-Object { $_.Name })
+    foreach ($s in @($f.Screens)) {
+        $own = [string]$s.Link -like 'Built-in*' -or (-not $s.Link -and $hw.IsLaptop -and @($f.Screens).Count -eq 1); $n = "$($s.Name)"; if ($own) { $n = 'Laptop screen' }
+        & $row $n "$($s.W) x $($s.H) at $($s.Hz) Hz$(if ($s.Adapter) { ", driven by $($s.Adapter)" })"
+        if ($dg.Count -and $in -contains $s.Adapter -and $dg -notcontains $s.Adapter) {
+            if (-not $own) { & $say 'Warn' "$n hangs on the built-in graphics ($($s.Adapter)). Every picture takes a detour there. Try another port of the laptop: HDMI, Mini DisplayPort or another USB-C port often belong to the graphics card." }
+            elseif ($f.Mux -and -not $f.Mux.On) { & $say 'Warn' 'The laptop screen hangs on the built-in graphics, so every picture takes a detour. This laptop can put the screen straight on the graphics card: more FPS and less delay while you play plugged in. The switch is on this page: "Laptop screen straight on the graphics card (MUX)".' 'muxdgpu' }
+            else { & $say 'Info' "The laptop screen hangs on the built-in graphics, so every picture takes a detour. If the app of the maker or the BIOS has a MUX switch, Discrete GPU or Ultimate, use it for games.$(if ($f.MuxHint) { " On your laptop: $($f.MuxHint)" })" }
+        } elseif ($own -and $dg -contains $s.Adapter) { & $say 'Good' 'The laptop screen hangs straight on the graphics card. That is the fastest way.' }
+    }
+    # Memory
+    $r = $f.Ram; $t = "$($hw.RamGB) GB $($hw.RamType)"; if ($hw.RamMTs -gt 0) { $t += " at $($hw.RamMTs) MT/s" }
+    if ($r.Soldered) { $t += ', soldered to the board' } elseif ($r.Sticks -gt 0) { $t += ", $($r.Sticks) stick$(if ($r.Sticks -ne 1) { 's' })"; }
+    if ($r.MaxGB -ge $hw.RamGB -and $r.MaxGB -le 512 -and -not $r.Soldered) { $t += ". The BIOS names $($r.MaxGB) GB as the most" }; & $row 'Memory' $t
+    if (-not $r.Soldered -and $r.Sticks -eq 1) {
+        $x = 'One memory stick: the memory works only half as wide. A second one gives more FPS, most of all with built-in graphics.'
+        if ($r.Slots -gt 1) { $x += ' The BIOS lists an empty position, but that does not always mean a real slot.' }
+        & $say 'Warn' "$x Look into the data sheet of your model first. If it has a second slot, buy the same size and type ($($hw.RamType)$(if ($hw.IsLaptop) { ', SO-DIMM' }))."
+    } elseif ($r.Mix) { & $say 'Info' 'The memory sticks have different sizes. Part of the memory then works only half as wide. Two equal sticks are better, but this is no fault.' }
+    if ($hw.RamGB -gt 0 -and $hw.RamGB -le 8) { & $say 'Warn' "$($hw.RamGB) GB of memory is little for games of today. Close browser and launchers before you play." 'chromememory', 'edgesleep' }
+    # Power mode of the maker
+    if ($f.Mode) {
+        if ($f.Mode.Maker -eq 'Lenovo' -and $f.Mode.Now -eq 255) { & $say 'Info' 'The laptop runs in its Custom mode, with the limits you set yourself. Shadow Tweaks leaves it alone.' }
+        elseif ($f.Mode.Now -eq $f.Mode.Fast) { & $say 'Good' 'The performance mode of the laptop maker is on.' }
+        elseif ($b.AC) { & $say 'Warn' 'The performance mode of the laptop maker is off. It lets the processor and the graphics chip use more power.' 'makermode' }
+    } elseif ($hw.IsLaptop) { & $say 'Info' 'Shadow Tweaks cannot reach a performance mode on this laptop. "Cooling and fans" below says where you find it, if it has one.' }
+    # Heat
+    if ($f.Held -gt 0) { & $say 'Info' "On $($f.Held) of the last 7 days Windows noted that the firmware put a cap on the processor. That can be heat or too little power, but some laptops write it without any harm. The check `"Does your laptop slow itself down?`" below shows if it costs you speed." }
+    foreach ($x in @($f.Disks)) { if ($x -and $x[0] -in 'Bad', 'Warn') { [void]$find.Add($x) } }
+    $rank = @{ Bad = 0; Warn = 1; Info = 2; Good = 3 }; $n = 0
+    $list = @($find | ForEach-Object { [pscustomobject]@{ R = $rank[[string]$_[0]]; N = $n++; F = $_ } } | Sort-Object R, N | ForEach-Object { , $_.F })
+    return @{ Maker = $f.Maker; Model = $f.Model; Serial = $f.Serial; Rows = $rows.ToArray(); Find = $list; Ids = @($ids | Select-Object -Unique) }
+}
+function Get-STLaptopCheck {
+    $f = Get-STLapFacts; $f.MuxHint = [string](Get-STLapMaker $f.Maker $f.Model).Mux
+    Write-STLog "LAPTOP $($f.Maker) $($f.Model), BIOS $($f.Bios), AC $($f.Bat.AC), drain $($f.Bat.Drain), held $($f.Held), sticks $($f.Ram.Sticks) of $($f.Ram.Slots)"
+    $r = Get-STLapSay $f; $r.State = @{ makermode = (Get-STState $ST.ById['makermode']) }   # so its card and the button know the mode of this moment too
+    return $r
+}
+# ----- Does it slow itself down? Compares the start of a recording with its end, only while something demanding ran.
+# Where the graphics chip starts to hold back: 87 on most laptops, 75 to 82 on some. Only the NVIDIA driver says it.
+function Get-STGpuHeatLimit {
+    if (-not $ST.Cache.ContainsKey('GpuHeat')) {
+        $ST.Cache.GpuHeat = 87
+        if (@($ST.Hw.Gpus | Where-Object { $_.Name -match 'NVIDIA' }).Count) { try { $t = (Invoke-STNvSmi '-q', '-d', 'TEMPERATURE') -join "`n"; foreach ($n in 'GPU Target Temperature[^:\n]*', 'GPU Max Operating Temp') { if ($t -match "$n\s*:\s*(\d+) C" -and [int]$Matches[1] -in 60..100) { $ST.Cache.GpuHeat = [int]$Matches[1]; break } } } catch { } }
+    }
+    return $ST.Cache.GpuHeat
+}
+function Get-STSlowVerdict($List) {
+    $avg = { param($l, $k) $v = @($l | ForEach-Object { [double]$_[$k] } | Where-Object { $_ -gt 0 }); if ($v.Count) { ($v | Measure-Object -Average).Average } else { 0.0 } }
+    $top = { param($l, $k) $v = @($l | ForEach-Object { [double]$_[$k] } | Where-Object { $_ -gt 0 }); if ($v.Count) { ($v | Measure-Object -Maximum).Maximum } else { 0.0 } }
+    $all = @(foreach ($x in @($List)) {
+            if (-not $x) { continue }; $g = ([string]$x.Gpu).Split('|'); if ($g.Count -lt 6) { $g = '', 0, 0, 0, 0, 0 }
+            @{ At = $x.At; MHz = [double]$x.MHz; Temp = $(if ($x.Temp -gt 0) { [double]$x.Temp } else { 0.0 }); Load = [double]$x.Load; Max = [double]$x.Max; Held = [int]$x.Held; Pct = [int]$x.Pct; GMHz = [double]$g[1]; GPow = [double]$g[4]; GTemp = [double]$g[5] }
+        })
+    # A menu or the desktop says nothing about heat.
+    $busy = @($all | Where-Object { $_.Load -ge 25 -or $_.GPow -ge 35 }); $min = [Math]::Round($busy.Count * 5 / 60.0, 1)
+    if ($busy.Count -lt 72) { return @{ Rows = @(); Find = @(, @('Info', "Only $min minutes with a demanding program were recorded. A laptop needs about 10 minutes until it is as warm as it gets. Start again and play a little longer.")) } }
+    # The first two minutes are faster on purpose: every laptop may use more power for a short time.
+    $a = @($busy[24..47]); $z = @($busy[($busy.Count - 24)..($busy.Count - 1)]); $rows = @(); $find = New-Object System.Collections.ArrayList; $deg = "$([char]176)C"
+    $row = { param($n, $k, $f, $s) $x = & $avg $a $k; $y = & $avg $z $k; if ($x -gt 0 -and $y -gt 0) { , @($n, ($f -f ($x / $s)), ($f -f ($y / $s)), ($f -f ((& $top $busy $k) / $s))) } }
+    foreach ($q in @(@('Processor speed', 'MHz', '{0:N2} GHz', 1000), @('Processor temperature', 'Temp', "{0:N0} $deg", 1), @('Processor load', 'Load', '{0:N0}%', 1), @('Graphics speed', 'GMHz', '{0:N0} MHz', 1), @('Graphics temperature', 'GTemp', "{0:N0} $deg", 1), @('Graphics power', 'GPow', '{0:N0}%', 1))) { $r = & $row $q[0] $q[1] $q[2] $q[3]; if ($r) { $rows += , $r } }
+    $say = { param($lv, $x) [void]$find.Add(@($lv, $x)) }
+    $c1 = & $avg $a 'MHz'; $c2 = & $avg $z 'MHz'; $g1 = & $avg $a 'GMHz'; $g2 = & $avg $z 'GMHz'; $ct = & $top $busy 'Temp'; $gt = & $top $busy 'GTemp'
+    $bat = @($busy | Where-Object { $_.Pct -eq -1 }).Count; $plug = @($busy | Where-Object { $_.Pct -ge 0 })
+    if ($bat -gt $busy.Count / 4) { & $say 'Info' 'The laptop ran on battery for a good part of the time. Processor and graphics chip are slower then on purpose, so this says nothing about heat. Plug the charger in and record again.'; return @{ Rows = $rows; Find = $find.ToArray(); Min = $min } }
+    # Less to do means lower clocks as well, so a drop only counts while the load stayed the same.
+    $cd = 0; if ($c1 -gt 0 -and $c2 -gt 0 -and (& $avg $z 'Load') -ge (& $avg $a 'Load') - 10) { $cd = [int](100 * (1 - $c2 / $c1)) }
+    $gd = 0; if ($g1 -gt 0 -and $g2 -gt 0) { $gd = [int](100 * (1 - $g2 / $g1)) }
+    $slow = $heat = $false; $mx = & $top $busy 'Max'; if ($mx -le 0) { $mx = 100 }
+    # Intel processors say themselves why they hold back: 1 heat, 2 power, 3 both.
+    $hot = [int](100 * @($busy | Where-Object { $_.Held -gt 0 -and ($_.Held -band 1) }).Count / $busy.Count); $pow = [int](100 * @($busy | Where-Object { $_.Held -gt 0 -and ($_.Held -band 2) }).Count / $busy.Count)
+    if ($cd -ge 12) {
+        $slow = $true; $t = 'The processor got {0}% slower once the laptop was warm: {1:N1} GHz at the start, {2:N1} GHz at the end.' -f $cd, ($c1 / 1000), ($c2 / 1000)
+        $heat = $hot -ge 10 -or $ct -le 0 -or $ct -gt $mx - 10
+        if ($hot -ge 10 -or $ct -ge $mx - 3) { $t += " It reached $([int]$ct) $deg, so heat is the reason." } elseif ($ct -gt 0 -and $ct -le $mx - 10) { $t += " It only reached $([int]$ct) $deg, so the power limit of the laptop is the likely reason, and cleaning would not help. Look at the performance mode of the maker, the charger and Energy saver." } elseif ($ct -gt 0) { $t += " It reached $([int]$ct) $deg. That is near its limit, so heat or the power limit of the laptop is the reason." } else { $t += ' Heat or the power limit of the laptop is the usual reason. With "Get the driver" on the CPU page Shadow Tweaks can read the temperature too.' }
+        & $say 'Warn' $t
+    } elseif ($c1 -gt 0 -and $c2 -gt 0 -and (& $avg $z 'Temp') -ge $mx - 3) {
+        # A weak cooler is full after a minute already, so the drop lies in front of the two windows. It only counts when the chip sits at its heat limit.
+        $s = @($busy[0..11]); $c0 = & $avg $s 'MHz'; $d0 = [int](100 * (1 - $c2 / $c0))
+        if ($d0 -ge 12 -and (& $avg $z 'Load') -ge (& $avg $s 'Load') - 10) { $slow = $heat = $true; & $say 'Warn' ("The processor got {0}% slower in the first minutes, from {1:N1} to {2:N1} GHz, and then stayed at {3:N0} {4}. That is its limit, so heat is the reason." -f $d0, ($c0 / 1000), ($c2 / 1000), (& $avg $z 'Temp'), $deg) }
+    }
+    $gl = Get-STGpuHeatLimit
+    if ($gd -ge 8) {
+        $slow = $true; $t = "The graphics chip got $gd% slower once the laptop was warm: $([int]$g1) MHz at the start, $([int]$g2) MHz at the end$(if ($gt -gt 0) { ", at up to $([int]$gt) $deg" })."
+        if ($gt -ge $gl - 5) { $heat = $true; $t += ' Heat is the likely reason.' }
+        elseif ($gt -gt 0) { $t += ' That is not near its heat limit, so the power limit of the laptop or an easier scene at the end is the likely reason. Compare the same place in the game.' }
+        else { $heat = $true; $t += ' Heat, the power limit of the laptop or an easier scene at the end can be the reason. Compare the same place in the game.' }
+        & $say 'Warn' $t
+    }
+    if ($hot -ge 20) { $slow = $heat = $true; & $say 'Warn' "The processor itself reported for $hot% of the time that it holds back because of heat." }
+    elseif ($pow -ge 20) { & $say 'Info' "The processor itself reported for $pow% of the time that it runs at the power limit of the laptop. That is normal in a heavy game. A stronger performance mode of the maker raises that limit." }
+    # The battery must not get emptier while the charger is in.
+    if ($plug.Count -ge 60) { $lost = $plug[0].Pct - $plug[$plug.Count - 1].Pct; if ($lost -ge 2) { & $say 'Warn' "The battery lost $lost% while the charger was in ($($plug[0].Pct)% to $($plug[$plug.Count - 1].Pct)%). The charger does not deliver enough for this load, or a charge limit lets the battery go down to its mark. Use the charger that came with the laptop, in the charging port." } }
+    if ($heat) { & $say 'Info' 'What helps against heat, in this order: raise the back, clean the dust out, the performance mode of the maker, an FPS limit the laptop can hold. Then record again and compare.' }
+    elseif (-not $slow -and $c1 -gt 0 -and $c2 -ge 0.95 * $c1) { & $say 'Good' "Your laptop holds its speed. After $min minutes it was as fast as at the start." }
+    elseif (-not $slow) { & $say 'Info' 'The clock speed was lower at the end, or it could not be read. The drop is small, or the processor had less to do then. Look at the table above, and record again in the middle of a match.' }
+    if ($ct -ge $mx - 5 -and -not $slow) { & $say 'Info' "The processor reached $([int]$ct) $deg. That is hot but normal for many gaming laptops$(if ($c1 -gt 0 -and $c2 -ge 0.95 * $c1) { ', and it did not get slower' })." }
+    if ($gt -ge $gl) { & $say 'Warn' "The graphics chip reached $([int]$gt) $deg. At about this point it slows itself down. Give the laptop more air." }
+    return @{ Rows = $rows; Find = $find.ToArray(); Min = $min }
+}
+# ----- Drives (5.9): what they say about themselves, and what fills them
+# Folders that only hold other folders are opened: their content counts, not they themselves.
+$Global:STOpenDirs = '^(Steam|SteamLibrary|steamapps|common|Epic Games|XboxGames|Riot Games|GOG Games|GOG Galaxy|Games|EA Games|Ubisoft|Ubisoft Game Launcher|Users|ProgramData|Program Files( \(x86\))?|AppData|Local|Roaming)$'
+function Get-STBigFolders([string]$Root = '', [int]$Seconds = 110) {
+    if (-not $Root) { $Root = "$env:SystemDrive\" }
+    Set-STProgress 'Measuring your folders. This can take a minute or two...'
+    $me = [string]$ST.Hw.Profile; if (-not $me) { $me = [string]$env:USERPROFILE }
+    $todo = New-Object System.Collections.Queue; $todo.Enqueue(@($Root, 0)); $dirs = New-Object System.Collections.ArrayList; $files = @()
+    while ($todo.Count) {
+        $at, $deep = $todo.Dequeue()
+        foreach ($d in @(Get-ChildItem -LiteralPath $at -Force -ErrorAction SilentlyContinue)) {
+            if (-not $d.PSIsContainer) { if ($deep -eq 0 -and $d.Length -ge 1GB) { $files += [pscustomobject]@{ Path = $d.FullName; Bytes = [long]$d.Length } }; continue }
+            if ([int]$d.Attributes -band 0x400) { continue }
+            # In "Users" only the own folder is opened: the others may hold files of other people.
+            $open = $deep -lt 6 -and ($d.FullName -eq $me -or ($d.Name -match $Global:STOpenDirs -and ($d.FullName -notlike "*\Users\*" -or $d.FullName -like "$me\*")))
+            if ($open) { $todo.Enqueue(@($d.FullName, ($deep + 1))) } else { [void]$dirs.Add($d.FullName) }
+        }
+    }
+    $late = $false; $all = [string[]]$dirs.ToArray(); $size = [ShadowDirs]::Sizes($all, $Seconds, [ref]$late)
+    $out = @($files) + @(for ($i = 0; $i -lt $all.Count; $i++) { [pscustomobject]@{ Path = $all[$i]; Bytes = [long]$size[$i] } })
+    return @{ List = @($out | Where-Object { $_.Bytes -ge 200MB } | Sort-Object Bytes -Descending | Select-Object -First 14); Late = $late }
+}
+# The 512 bytes of the NVMe health log. Not a fault: hours, power cuts, corrected errors.
+function Set-STNvmeLog($D, [byte[]]$B) {
+    $t = ([int]$B[1] + 256 * [int]$B[2]) - 273; if ($t -in 1..120) { $D.Temp = $t }
+    $D.Wear = [int]$B[5]; $D.Hours = [long][Math]::Min([double][BitConverter]::ToUInt64($B, 128), 1e9); $D.Err = [long][Math]::Min([double][BitConverter]::ToUInt64($B, 160), 1e12)
+    $D.Bad = [int]$B[0] -band 0x0D   # bit 0 no spare room left, bit 2 no longer reliable, bit 3 read only
+    $D.Hot = [long][BitConverter]::ToUInt32($B, 192) + [BitConverter]::ToUInt32($B, 196)
+}
+function Get-STDriveFacts {
+    Set-STProgress 'Asking your drives...'; $f = @{ Disks = @(); Vols = @(); Trim = $true; NoCare = $false }; $sys = ''
+    try { $sys = [string](Get-Partition -DriveLetter $env:SystemDrive.TrimEnd(':') -ErrorAction Stop).DiskNumber } catch { }
+    try {
+        $f.Disks = @(Get-PhysicalDisk -ErrorAction Stop | Sort-Object { [int]$_.DeviceId } | ForEach-Object {
+                $k = [string]$_.MediaType; if ([string]$_.BusType -eq 'NVMe') { $k = 'NVMe SSD' } elseif ($k -eq 'HDD') { $k = 'Hard drive' } elseif ($k -ne 'SSD') { $k = 'Drive' }
+                $d = @{ Id = "$($_.UniqueId) $($_.SerialNumber)".Trim(); Name = ([string]$_.FriendlyName).Trim(); Kind = $k; Bus = [string]$_.BusType; GB = [Math]::Round([double]$_.Size / 1GB); Health = [string]$_.HealthStatus; Fw = ([string]$_.FirmwareVersion).Trim(); Sys = ([string]$_.DeviceId -eq $sys); Wear = -1; Temp = 0; Max = 0; Hours = 0; Err = 0; Bad = 0; Hot = -1; HotNew = 0 }; if (-not $d.Name) { $d.Name = "Drive $($_.DeviceId)" }
+                try {
+                    $x = $_ | Get-StorageReliabilityCounter -ErrorAction Stop
+                    if ($null -ne $x.Wear) { $d.Wear = [int]$x.Wear }; if ([int]$x.Temperature -in 1..120) { $d.Temp = [int]$x.Temperature }; if ([int]$x.TemperatureMax -in 45..120) { $d.Max = [int]$x.TemperatureMax }
+                    if ($x.PowerOnHours) { $d.Hours = [long]$x.PowerOnHours }; $d.Err = [long]$x.ReadErrorsUncorrected + [long]$x.WriteErrorsUncorrected
+                } catch { }
+                # An NVMe drive keeps its own health log. It knows more than Windows passes on.
+                if ($k -eq 'NVMe SSD') { try { $b = [ShadowNvme]::Read([int]$_.DeviceId); if ($b) { Set-STNvmeLog $d $b } } catch { } }
+                $d
+            })
+    } catch { }
+    try { $f.Vols = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop | Where-Object { $_.Size -gt 0 } | Sort-Object DeviceID | ForEach-Object { @{ Id = [string]$_.DeviceID; Name = [string]$_.VolumeName; Size = [double]$_.Size; Free = [double]$_.FreeSpace } }) } catch { }
+    $f.NoCare = (Get-STReg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' 'MaintenanceDisabled').Value -eq 1
+    $f.Trim = [string](Get-STReg $Global:STFsKey 'DisableDeleteNotification').Value -notin '1', '-1'
+    return $f
+}
+function Get-STDriveSay($f) {
+    $disks = @(); $vols = @(); $find = New-Object System.Collections.ArrayList; $say = { param($lv, $t) [void]$find.Add(@($lv, $t)) }
+    foreach ($d in @($f.Disks)) {
+        $ssd = $d.Kind -like '*SSD'; $r = @(, @('Kind', "$($d.Kind), $($d.GB) GB$(if ($d.Sys) { ', holds Windows' })"))
+        $ill = $d.Health -in 'Warning', 'Unhealthy'   # Unknown: Windows got no answer, as with many card readers and USB boxes
+        $r += , @('Health', $(if ($d.Health -eq 'Healthy') { 'Good, says the drive' } elseif ($ill) { "$($d.Health), says the drive" } else { 'The drive does not report it' }), $(if ($d.Health -eq 'Healthy') { 'Good' } elseif ($ill) { 'Bad' }))
+        if ($ssd -and $d.Wear -ge 0) { $r += , @('Used up', "$($d.Wear)% of the life its maker promises", $(if ($d.Wear -ge 90) { 'Warn' })) }
+        # Its own limit counts, when it names one.
+        $lim = 55; if ($ssd) { $lim = 80 }; if ($d.Max -gt 0) { $lim = $d.Max - 5 }
+        if ($d.Temp) { $r += , @('Temperature', "$($d.Temp) $([char]176)C$(if ($d.Max -gt 0) { ", made for up to $($d.Max)" })", $(if ($d.Temp -ge $lim) { 'Warn' })) } else { $r += , @('Temperature', 'The drive does not report it') }
+        if ($d.Hot -gt 0) { $r += , @('Too hot so far', "$('{0:N0}' -f $d.Hot) minutes in its whole life", $(if ($d.HotNew -gt 0) { 'Warn' })) }
+        if ($d.Hours) { $r += , @('Hours in use', ('{0:N0}' -f $d.Hours)) }
+        if ($d.Fw) { $r += , @('Firmware', $d.Fw) }
+        $disks += @{ Name = $d.Name; Rows = $r }
+        $why = ''; if ($ill) { $why = "says that it is not healthy ($($d.Health))" } elseif ($d.Bad) { $why = 'says that it is no longer reliable' } elseif ($d.Err -gt 0) { $why = "has lost data $($d.Err) time$(if ($d.Err -ne 1) { 's' }) while reading or writing" }
+        if ($why) { & $say 'Bad' "$($d.Name) $why. Back up your files today. Then ask its maker about a replacement." }
+        elseif ($d.Wear -ge 90) { & $say 'Warn' "$($d.Name) has used up $($d.Wear)% of the writing its maker promises. It can go on for a long time after 100%, but keep a copy of your files." }
+        if ($d.HotNew -gt 0) { & $say 'Warn' "$($d.Name) was too hot for $($d.HotNew) more minutes since the last check. A drive that gets too hot slows down until it is cooler. Give it air from below and keep the vents free." }
+        elseif ($d.Temp -ge $lim) { & $say 'Warn' "$($d.Name) is at $($d.Temp) $([char]176)C. That is close to the point where it slows down. Give it air from below and keep the vents free." }
+        elseif ($ssd -and $d.Max -le 0 -and $d.Temp -ge 70) { & $say 'Info' "$($d.Name) is at $($d.Temp) $([char]176)C. That is warm but no fault: most SSDs only slow down from about 80." }
+        if ($d.Sys -and $d.Kind -eq 'Hard drive') { & $say 'Warn' 'Windows is on a hard drive. An SSD is the biggest step for this PC: Windows and games start many times faster, and stutter from loading goes away. It does not raise the average FPS.' }
+    }
+    foreach ($v in @($f.Vols)) {
+        $p = 100 * $v.Free / $v.Size; $c = 'Good'; $t = 'enough room'; if ($p -lt 15 -and $v.Free -lt 100GB) { $c = 'Warn'; $t = 'nearly full' }; if ($p -lt 6 -and $v.Free -lt 30GB) { $c = 'Bad'; $t = 'full' }
+        $vols += , @("$($v.Id) $($v.Name)".Trim(), (Format-STSize $v.Size), (Format-STSize $v.Free), @(('{0:N0}% free, {1}' -f $p, $t), $c))
+        if ($c -ne 'Good' -and $v.Size -ge 10GB) {
+            $x = "$($v.Id) has only $(Format-STSize $v.Free) free. Many SSDs write slower when they are nearly full. Keep about 15% free. It does not change your FPS."
+            if ($v.Id -eq $env:SystemDrive) { if ($v.Free -lt 20GB) { $x += ' Big Windows updates can fail as well.' }; $x += " `"Clean up`" at the top of this page and the card `"What fills drive $($v.Id)`" help." }
+            & $say $c $x
+        }
+    }
+    if (-not $f.Trim) { & $say 'Warn' 'TRIM is off, so an SSD gets slower when it writes. "Repair TRIM for SSDs" on the Devices page turns it back on.' }
+    if ($f.NoCare -and @($f.Disks | Where-Object { $_.Kind -like '*SSD' }).Count) { & $say 'Info' 'Automatic maintenance is off (a tweak on the Advanced page), so Windows no longer sends TRIM by itself. Press "Optimize now" about once a month.' }
+    if ($disks.Count -and -not $find.Count) { & $say 'Good' 'Nothing to do. No drive reports a fault, and all have enough room.' }
+    return @{ Disks = $disks; Vols = $vols; Find = $find.ToArray() }
+}
+function Get-STDrives {
+    $f = Get-STDriveFacts
+    # The minutes only say something when they grow between two checks.
+    $old = $ST.Store['hot']; if ($old -isnot [hashtable]) { $old = @{} }; $new = @{}
+    foreach ($d in @($f.Disks)) { if ($d.Hot -ge 0) { $k = "$($d.Id)|$($d.Name)"; $new[$k] = $d.Hot; if ($old.ContainsKey($k) -and $d.Hot -gt [long]$old[$k]) { $d.HotNew = $d.Hot - [long]$old[$k] } } }   # two drives can have the same name, or none
+    if ($new.Count) { $ST.Store['hot'] = $new; if ($ST.Hw.IsAdmin) { Save-STStore } }
+    return (Get-STDriveSay $f)
+}
+
 #endregion SHADOW-CORE
 $bootGone = @('ShadowNative', 'ShadowWifi', 'ShadowInput', 'ShadowMon' | Where-Object { -not ($_ -as [type]) })
 if ($bootGone.Count) { Write-STBoot "C# helpers missing: $($bootGone -join ', ')"; foreach ($x in @($Error | Select-Object -First 4)) { Write-STBoot "   $(([string]$x).Split("`n")[0])" } }
@@ -10992,8 +11609,8 @@ if ($UndoAll) {
 #  Laptop page groups and profiles (used by the window)
 # ---------------------------------------------------------------------------
 $Global:STLaptopGroups = [ordered]@{
-    'Every laptop'      = @('makermode', 'shadowlaptop', 'powermode', 'gamesgpu', 'pwrgfx', 'pwrramp', 'pwrlatency', 'cooling', 'pwrbright', 'wifipower', 'wifiroam', 'wifisteady', 'wifibgscan', 'wifitx', 'usbsuspend', 'intelcap', 'intelpsr', 'batteryindex', 'quietbattery')
-    'Low-end laptops'   = @('animations', 'transparency', 'visualfx', 'defenderlight', 'bgapps', 'bgprio', 'svchostsplit', 'svcsync', 'svcinventory', 'svcvendor', 'pagefileauto', 'gamedvrpolicy', 'chromememory', 'edgesleep', 'edgesidebar', 'explorerhome', 'folderviews', 'steamgpu', 'prelaunch', 'widgets', 'newsfeeds', 'copilot', 'aiapps', 'searchhl', 'crossdevice')
+    'Every laptop'      = @('makermode', 'muxdgpu', 'nvlapcaps', 'drroff', 'shadowlaptop', 'powermode', 'gamesgpu', 'pwrgfx', 'pwrramp', 'pwrlatency', 'cooling', 'pwrbright', 'wifipower', 'wifiroam', 'wifisteady', 'wifibgscan', 'wifitx', 'usbsuspend', 'intelcap', 'intelpsr', 'batteryindex', 'quietbattery')
+    'Low-end laptops'   = @('animations', 'transparency', 'visualfx', 'defenderlight', 'bgapps', 'bgprio', 'svchostsplit', 'svcsync', 'svcinventory', 'svcvendor', 'pagefileauto', 'gamedvrpolicy', 'chromememory', 'edgesleep', 'edgesidebar', 'explorerhome', 'folderviews', 'storagesense', 'steamgpu', 'prelaunch', 'widgets', 'newsfeeds', 'copilot', 'aiapps', 'searchhl', 'crossdevice')
     'Mid-range laptops' = @('nagle', 'fastboot', 'mouseaccel', 'gamedvr', 'refresh', 'winopt')
     'High-end laptops'  = @('minstate', 'boostaggr', 'epp', 'coreparking', 'timerres', 'usbpower', 'nicpower', 'nicpnp', 'eee', 'rsscore', 'startdelay', 'rawmouse', 'ntfsmem')
 }
@@ -14952,7 +15569,7 @@ function Import-STFx {
 # ---------------------------------------------------------------------------
 $Global:UI = @{
     Cards = @{}; State = @{}; Health = @(); PageMap = [ordered]@{}; NavButtons = @{}; Brushes = @{}
-    Queue = (New-Object System.Collections.Queue); Running = $null; Busy = $false; Ready = $false; Loaded = @{}
+    Queue = (New-Object System.Collections.Queue); Running = $null; Busy = $false; Ready = $false; Loaded = @{}; Spots = @{}
 }
 
 function Get-STBrush([string]$Hex) {
@@ -15053,13 +15670,6 @@ function New-STCard([string]$Title = '', [string]$Sub = '', [string]$Icon = '') 
 }
 function Add-STChild($Parent, $Child) { [void]$Parent.Children.Add($Child); return $Child }
 
-function Format-STSize([double]$Bytes) {
-    if ($Bytes -lt 0) { return '?' }
-    if ($Bytes -ge 1GB) { return '{0:N1} GB' -f ($Bytes / 1GB) }
-    if ($Bytes -ge 1MB) { return '{0:N0} MB' -f ($Bytes / 1MB) }
-    if ($Bytes -ge 1KB) { return '{0:N0} KB' -f ($Bytes / 1KB) }
-    return '0 KB'
-}
 
 # ---------------------------------------------------------------------------
 #  Status bar, spinner and dialogs
@@ -15109,7 +15719,7 @@ function Show-STModal {
     }
     if ($Body) { [void]$UI.ModalList.Children.Add($Body) }
     $UI.ModalOk.Content = $Ok; $UI.ModalOk.IsEnabled = $true
-    if ($UI.ModalChecks.Count -gt 1) {
+    if ($UI.ModalChecks.Count -gt 1 -or @($UI.ModalChecks | Where-Object { -not $_.IsChecked }).Count) {
         $UI.ModalOkText = $Ok
         $UI.ModalAll = New-STButton 'Untick all' 'Link' { $on = -not @($UI.ModalChecks | Where-Object { $_.IsChecked }).Count; foreach ($c in $UI.ModalChecks) { $c.IsChecked = $on }; Update-STModalCount }
         $UI.ModalAll.HorizontalAlignment = 'Left'
@@ -15436,6 +16046,10 @@ $Global:STEffects = @{
     amdafmfoff = 'delay|Every frame you see is a real one, shown without waiting for the next.'
     amdfpscap = 'screen|No tearing, and no queue of frames in front of your screen.'
     makermode = 'bolt|More power for processor and graphics chip, so more FPS.'
+    muxdgpu = 'delay|Every picture goes straight to the screen, so more FPS and less delay on the laptop screen.'
+    nvlapcaps = 'fps|No quiet mode or battery mode holds your games at a low FPS.'
+    drroff = 'screen|Windowed games no longer fall back to the low refresh rate.'
+    storagesense = 'disk|Temporary files no longer fill up a small drive.'
     intelcap = 'fps|Games run as fast as your laptop can, also on battery.'
     intellowlat = 'delay|Your clicks show up sooner when the graphics are flat out.'
     inteltex = 'fps|Every frame gets a little cheaper, and you will hardly see it.'
@@ -15656,7 +16270,7 @@ $Global:STEffects = @{
     nvclean = 'fps|Games draw what their makers meant them to, and nothing extra.'
     nvbgfps = 'heat|Cooler and quieter while you are alt-tabbed out.'
     nvansel = 'fps|One thing less loaded into your games. The gain is small.'
-    nvdxgi = 'delay|Minecraft Java and other OpenGL games can feel quicker in a borderless window.'
+    nvdxgi = 'delay|Minecraft Java and other Vulkan or OpenGL games can feel quicker in a borderless window.'
     nvtelemetry = 'eye|Your PC tells NVIDIA less.'
     nvlockp0 = 'smooth|More a test than a tweak: shows whether clock changes cause your stutter.'
     rsson = 'ping|A download next to your game hurts your ping less.'
@@ -15908,8 +16522,9 @@ function Invoke-STToggle($sw) {
     $id = [string]$sw.Tag
     $want = [bool]$sw.IsChecked
     $t = $ST.ById[$id]
-    if ($want -and $t.Confirm) {
-        Show-STModal -Title $t.Name -Text $t.Confirm -Ok 'Turn it on' -Data $id -OnOk { param($d) Start-STApply @(@{ Id = [string]$d; On = $true }) } -OnCancel { Update-STCards }
+    $ask = $t.Confirm; $ok = 'Turn it on'; if (-not $want) { $ask = $t.ConfirmOff; $ok = 'Turn it off' }
+    if ($ask) {
+        Show-STModal -Title $t.Name -Text $ask -Ok $ok -Data @($id, $want) -OnOk { param($d) Start-STApply @(@{ Id = [string]$d[0]; On = [bool]$d[1] }) } -OnCancel { Update-STCards }
         return
     }
     Start-STApply @(@{ Id = $id; On = $want })
@@ -15951,6 +16566,7 @@ function Complete-STApply($r, $err, $ops) {
     if ($UI.Loaded.Games -and @($ops | Where-Object { $_.Id -eq 'gamesgpu' }).Count) { Update-STGames }
     if ($UI.Loaded.MonOc -and @($ops | Where-Object { $_.Id -eq 'monitoroc' }).Count) { Update-STMonOc }
     if (@($ops | Where-Object { $_.Id -eq 'kbfilter' }).Count) { Update-STFilterNow }
+    if ($UI.Lap -and @($ops | Where-Object { $UI.LapIds -contains $_.Id }).Count) { Start-STLapCheck }   # its findings are old now
     if (-not $UI.Snapshot -and @($ops | Where-Object { $_.Id -eq 'lowres' -and $_.On }).Count) { $UI.Win.MinHeight = [Math]::Min($UI.Win.MinHeight, [System.Windows.SystemParameters]::WorkArea.Height); $UI.Win.WindowState = 'Maximized' }
     if ($r -and $r.Health) { Set-STHealth $r.Health }
     $errs = New-Object System.Collections.ArrayList
@@ -16156,7 +16772,7 @@ function Set-STCosts {
     }
 }
 # In a profile of an older version, but they can cost FPS, add delay or cause spikes, some only on some PCs. Smart Access Memory is not here, because most games gain from it.
-$Global:STNoProfile = @('hags', 'nvbgfps', 'ds4rate', 'nvlowlat', 'amdantilag', 'intellowlat', 'intmod', 'rscoff', 'urooff', 'powerthrottle',
+$Global:STNoProfile = @('muxdgpu', 'storagesense', 'hags', 'nvbgfps', 'ds4rate', 'nvlowlat', 'amdantilag', 'intellowlat', 'intmod', 'rscoff', 'urooff', 'powerthrottle',
     'amdafmfoff', 'timerres', 'nagle', 'flowctl', 'nvpstate', 'throttle', 'boostaggr', 'pwrlatency', 'coreparking')
 # On purpose, or the fix for another problem: offered to be turned off, but not ticked.
 $Global:STFixAsk = @('amdsam', 'mpo', 'quietbattery', 'wifi5only', 'nvgsyncset', 'amdfpscap') + $Global:STOcIds
@@ -16189,9 +16805,9 @@ function Start-STAutoClean([bool]$More) {
         if ($UI.Loaded.Clean) { Update-STCleanSizes }
     } $More
 }
-function Show-STApplyList([string]$Title, [string[]]$Ids, [string]$Text = '', [string]$Ok = 'Apply', [switch]$WithCleanup, [string]$Cancel = 'Cancel', [scriptblock]$Then = $null) {
+function Show-STApplyList([string]$Title, [string[]]$Ids, [string]$Text = '', [string]$Ok = 'Apply', [switch]$WithCleanup, [string]$Cancel = 'Cancel', [scriptblock]$Then = $null, [string[]]$Tick) {
     if (-not (Test-STNoTest)) { return }
-    $items = New-Object System.Collections.ArrayList
+    $items = New-Object System.Collections.ArrayList; $only = $PSBoundParameters.ContainsKey('Tick'); $left = 0
     if ($WithCleanup) {
         [void]$items.Add(@{ Key = 'clean:'; Label = 'Clean up leftovers'; Sub = 'Temp files, browser and Discord caches, crash reports and old Windows logs. Your documents, passwords and sign-ins stay.'; Meta = 'Deleted for good, cannot be put back' })
         foreach ($id in @(Get-STFixIds | Where-Object { $Global:STNoProfile -contains $_ })) { [void]$items.Add(@{ Key = "off:$id"; Label = "Undo: $($ST.ById[$id].Name)"; Sub = "$($ST.ById[$id].Cost), so profiles no longer use it. Untick it if it works well for you$(if ($id -eq 'hags') { ' or you play with frame generation' })." }) }
@@ -16204,11 +16820,23 @@ function Show-STApplyList([string]$Title, [string[]]$Ids, [string]$Text = '', [s
         if ($t.Note -and $Global:STNoteBadge[[string]$t.Note]) { $sub += $Global:STNoteBadge[[string]$t.Note][0] }
         if ($t.Risk -ne 'Low') { $sub += "$($t.Risk) risk" }
         if ($t.Cost) { $sub += [string]$t.Cost }
-        [void]$items.Add(@{ Key = $id; Label = $t.Name; Sub = (Get-STEffect $id).Text; Meta = ($sub -join '  |  ') })
+        $yes = -not $only -or $Tick -contains $id -or (Test-STRec $t $ST.Hw.Code); if (-not $yes) { $left++; $sub += 'Not ticked: not one of the recommended ones for this PC' }
+        [void]$items.Add(@{ Key = $id; Label = $t.Name; Sub = (Get-STEffect $id).Text; Meta = ($sub -join '  |  '); Checked = $yes })
+    }
+    if ($left) { $items = @($items | Where-Object { $_.Checked }) + @($items | Where-Object { -not $_.Checked }) }   # the ticked ones on top
+    if ($items.Count -eq 0) {
+        # A switch with a question of its own never stands in a list. When it is all that is left, it asks right here.
+        $id = @($Ids | Where-Object { $x = $UI.State[$_]; $x -and -not $x.On -and -not $x.Avail -and $ST.ById[$_].Confirm })[0]
+        if ($id) { Show-STModal -Title $ST.ById[$id].Name -Text $ST.ById[$id].Confirm -Ok 'Turn it on' -Data $id -OnOk { param($d) Start-STApply @(@{ Id = [string]$d; On = $true }) }; return }
+    }
+    if ($items.Count -eq 0 -and $only) {
+        # A step of the guide: a switch that is off because it cannot work right now is not "already on".
+        $no = @($Ids | Where-Object { $x = $UI.State[$_]; $x -and -not $x.On -and $x.Avail } | ForEach-Object { "$($ST.ById[$_].Name): $($UI.State[$_].Avail)" })
+        if ($no.Count) { Show-STMessage $Title ($no -join "`n`n"); return }
     }
     if ($items.Count -eq 0) { Show-STMessage $Title 'Everything here that fits this PC is already on.'; return }
     if ($WithCleanup -and $items.Count -eq $extra) { $Text = 'Every tweak that fits this PC is already on. This is left:' }
-    if (-not $Text) { $Text = "These $($items.Count) tweaks are not on yet. Untick any you want to skip. Only want one? Untick all, then tick that one." }
+    if (-not $Text) { $Text = "These $($items.Count) tweaks are not on yet. Untick any you want to skip. Only want one? Untick all, then tick that one."; if ($left) { $Text = "The ticked ones are recommended for this PC. The others have a downside here or only help some people: read their card before you tick them." } }
     Show-STModal -Title $Title -Text $Text -Items $items -Ok $Ok -Cancel $Cancel -Data $Then -OnCancel { param($d) if ($d) { & $d } } -OnOk {
         param($d, $keys)
         $ops = @($keys | Where-Object { $_ -ne 'clean:' } | ForEach-Object { @{ Id = ([string]$_ -replace '^off:', ''); On = ($_ -notlike 'off:*') } })
@@ -16226,6 +16854,7 @@ function Show-STAgain([string]$From = '') {
     Show-STApplyList 'Turn these on again' (Get-STAgainIds) $text 'Turn on again'
 }
 function Show-STApplyPage([string]$Name) {
+    Build-STNextPage $Name
     $pg = $UI.PageMap[$Name]
     $ids = @($pg.Cards | Where-Object { $_.Rec } | ForEach-Object { $_.Id })
     $label = [string]@($Global:STNav | Where-Object { $_.Name -eq $Name } | ForEach-Object { $_.Label })[0]; if (-not $label) { $label = $Name }
@@ -16239,6 +16868,7 @@ function Set-STState($State) {
     if ($State) { $UI.State = $State }
     Update-STCards
     Update-STCounts
+    if ($UI.LapPanel -and $UI.Current -eq 'Laptop') { Show-STLapSteps $UI.LapLevel }
 }
 # How much of a page is on: a small bar at the top, and a number in the heading of each group.
 function Update-STPageDone($pg) {
@@ -16586,7 +17216,7 @@ function Invoke-STUndoAll {
     if (-not (Test-STNoTest)) { return }
     if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Administrator rights needed' 'Undoing changes needs administrator rights.'; return }
     $c = Get-STCounts
-    Show-STModal -Title 'Undo everything?' -Text "Puts back everything Shadow Tweaks changed: $($c.Applied) tweak(s), plus any startup apps and DNS servers you changed here. Settings you changed yourself in Windows are not touched." -Ok 'Undo everything' -OnOk {
+    Show-STModal -Title 'Undo everything?' -Text "Puts back everything Shadow Tweaks changed: $($c.Applied) tweak(s), plus any startup apps and DNS servers you changed here. Settings you changed yourself in Windows are not touched.$(if ($UI.State['muxdgpu'].Applied -and $UI.State['muxdgpu'].On) { ' The laptop screen goes back to the built-in graphics too. If your drive is encrypted, Windows can ask for the BitLocker recovery key at the next restart: look it up first at aka.ms/myrecoverykey.' })" -Ok 'Undo everything' -OnOk {
         foreach ($id in @($UI.State.Keys)) { if ($UI.State[$id].Applied) { Set-STCardWork $id $false 1 } }
         Stop-STBoostUi; $UI.Rest = $null; Show-STRestNow
         Start-STJob -Job @{ Kind = 'undoall' } -Busy 'Putting everything back...' -Done {
@@ -16689,17 +17319,11 @@ $Global:STLaptopInfo = @{
 }
 function Build-STLaptop {
     $hw = $ST.Hw
-    $sub = 'The settings that matter most on laptops, grouped by how strong the laptop is.'
+    $sub = 'A guide from easy to advanced, checks for your laptop, and below them the settings that matter most, grouped by how strong the laptop is.'
     if (-not $hw.IsLaptop) { $sub += ' This PC is a desktop, so laptop-only tweaks are grayed out.' }
     $pg = New-STPage 'Laptop' 'Laptop |tweaks' $sub
     Add-STPageTools $pg
-    $sec = New-STSection $pg 'Before you tweak' '' $pg.Top
-    foreach ($tip in @(
-        @(0xE945, 'Plug in to play', 'On battery, most laptops cut processor and graphics power by a lot. Plugged in, the tweaks below can use full speed.'),
-        @(0xE7F4, 'Use the dedicated graphics', 'If the maker''s app has a MUX switch, an Ultimate or a dGPU-only mode (Armoury Crate, Legion Space, Omen Gaming Hub, MSI Center and others), turn it on for games. It skips the built-in graphics and lowers delay.'),
-        @(0xE9D9, 'Keep it cool', 'Raise the back of the laptop or use a cooling pad, and clean the fans now and then. Heat slows a laptop down more than any setting.'))) {
-        [void]$sec.Wrap.Children.Add((New-STCard $tip[1] $tip[2] ([string][char]$tip[0])))
-    }
+    Add-STLaptopGuide $pg
     foreach ($gn in $Global:STLaptopGroups.Keys) {
         $g = Add-STGroup $pg $gn $Global:STLaptopInfo[$gn]
         foreach ($id in $Global:STLaptopGroups[$gn]) { $t = $ST.ById[$id]; if ($t) { [void](New-STTweakCard $t $pg $g) } }
@@ -17053,7 +17677,7 @@ function Add-STAim($pg) {
 function Get-STFortniteBest {
     $x = @('Rendering Mode: Performance', 'Window Mode: Fullscreen', 'V-Sync: Off')
     if (Test-STGpuVendor 'NVIDIA') { if ($ST.Hw.IsLaptop) { $x += 'NVIDIA Reflex: On' } else { $x += 'NVIDIA Reflex: On + Boost' } }
-    $x += 'Frame Rate Limit: Unlimited, or your screen''s refresh rate if the picture tears'
+    if ($ST.Hw.IsLaptop) { $x += 'Frame Rate Limit: your screen''s refresh rate, or the number it holds in a busy fight' } else { $x += 'Frame Rate Limit: Unlimited, or your screen''s refresh rate if the picture tears' }
     $x += 'Shadows: Off'; $x += 'Effects and Post Processing: Low'; $x += 'View Distance: Medium'
     if ($ST.Hw.Vram -lt 6) { $x += 'Textures: Medium at most' }
     if (Test-STWeakGfx) { $x += '3D Resolution: 75%' }
@@ -17078,7 +17702,7 @@ $Global:STGpuGuide = @{
     NVIDIA = @(
         'Shadow Tweaks sets the important ones for you below: Power management mode, Texture filtering, Preferred refresh rate, Shader Cache Size, Vertical sync, the G-SYNC setup and the forced picture effects.',
         'Games with NVIDIA Reflex: turn Reflex On (or On + Boost on fast PCs) in the game. In other games, Low Latency Mode in the driver lowers the delay while the graphics card is flat out, but can cost a few FPS.',
-        'With a G-SYNC monitor: turn on both G-SYNC tweaks below. They set V-Sync and the frame cap for you. Turn V-Sync off inside your games.',
+        'With a G-SYNC monitor: turn on both G-SYNC tweaks below. They set V-Sync and the frame cap for you. Turn V-Sync off inside your games, except in Counter-Strike 2, which asks for its own V-Sync together with G-SYNC and Reflex.',
         'Without G-SYNC: Vertical sync Off. Max Frame Rate Off, or a cap you can always reach.',
         'Threaded Optimization: Auto. Monitor Technology: G-SYNC Compatible if you have a FreeSync screen.',
         'Display > Change resolution: your highest refresh rate, Output dynamic range: Full.',
@@ -17401,7 +18025,7 @@ function Add-STProcTools($pg) {
     [void]$ax.Child.Children.Add($aw)
     [void]$sec.Wrap.Children.Add($ax)
 
-    $mem = New-STCard 'Memory' 'Standby memory is a cache of recently used files. Windows frees it by itself, but clearing it right before a game can help on PCs with 8-16 GB.' ([string][char]0xE964)
+    $mem = New-STCard 'Memory' 'Standby memory is a cache of recently used files. Windows hands it to a game by itself as soon as it is needed, so clearing it rarely changes anything. Try it only when a game stutters while nearly no memory is free.' ([string][char]0xE964)
     $UI.MemText = New-STText 'Reading...' 13 'Text' -Wrap -Margin '0,10,0,0'
     [void]$mem.Child.Children.Add($UI.MemText)
     $mb = New-STButton 'Free standby memory' 'Primary' {
@@ -17615,6 +18239,7 @@ function Build-STCleanup {
         [void]$c.Child.Children.Add($b)
         [void]$sec2.Wrap.Children.Add($c)
     }
+    Add-STDrives $pg
     $pg.OnShow = { param($p) if (-not $UI.Loaded.Clean) { $UI.Loaded.Clean = $true; Update-STCleanSizes } }
     return $pg
 }
@@ -17774,8 +18399,10 @@ function Get-STGfxWord([string]$N) {
         'fsr_detail'               { return 'FidelityFX Super Resolution on Performance' }
         'low_?latency'             { return 'low latency mode on' }
         'FrameGeneration'          { return 'generated frames off' }
-        '^FramerateCap$'           { return 'up to 240 FPS instead of 60' }
-        '^(FrameRateLimit|maxFps)$' { return 'no FPS cap' }
+        '^FramerateCap$'           { return 'FPS limit at your refresh rate or 240 instead of 60' }
+        '^(FrameRateLimit|maxFps)$' { if ($ST.Hw.IsLaptop) { return 'FPS limit at your refresh rate' }; return 'no FPS cap' }
+        '^cutoutLeaves$'           { return 'see-through leaves off' }
+        '^graphicsPreset$'         { return 'your own preset' }
         '^DoF$'                    { return 'depth of field off' }
         '^SavedQualityLevel$'      { return 'graphics quality' }
     }
@@ -17786,7 +18413,7 @@ function Get-STFortniteWords($Fn) { return @(@($Fn.Lag) + @($Fn.Names) | ForEach
 function Show-STFortnite {
     $fn = @($UI.Gfx | Where-Object { $_.Game -eq 'Fortnite' })[0]
     if (-not $fn) { return }
-    $menu = "Then look at these once in Fortnite's own menu, because the game keeps some settings online:`n" + ((@($Global:STGameGuides | Where-Object { $_.Id -eq 'fortnite' })[0].Settings | ForEach-Object { "- $_" }) -join "`n")
+    $menu = "Then look at these once in Fortnite's own menu, because the game keeps some settings online:`n" + ((Get-STGuideLines @($Global:STGameGuides | Where-Object { $_.Id -eq 'fortnite' })[0] | ForEach-Object { "- $_" }) -join "`n")
     $n = @(Get-STFortniteWords $fn)
     if (-not $n.Count) { Show-STMessage 'Fortnite: best settings' ("The settings file is already right.`n`n" + $menu); return }
     Show-STModal -Title 'Fortnite: best settings' -Text ("This changes in Fortnite's settings file: $($n -join ', ').`n`nClose Fortnite first. `"Put the old settings back`" or Undo everything restores what you had.`n`n" + $menu) -Ok 'Set up Fortnite' -Data $fn.Path -OnOk {
@@ -17808,7 +18435,7 @@ function Show-STGfxDialog([bool]$Lag, [bool]$Potato) {
         return
     }
     if ($Potato) {
-        Show-STModal -Title 'Potato graphics in these games' -Text 'The ticked games are drawn at 60% of your resolution and stretched ("resolution quality"; Counter-Strike 2 uses FidelityFX Super Resolution on Performance for that), with the lowest textures and view distance. Blurry, and the most FPS on a weak graphics chip. It helps little when the processor is the limit. In Fortnite, also set Meshes to Low in its video settings. Close the games first. "Put the old settings back" or Undo everything restores what you had.' -Items $items -Ok 'Make it potato' -OnOk {
+        Show-STModal -Title 'Potato graphics in these games' -Text 'The ticked games are drawn at 60% of your resolution and stretched ("resolution quality"; Counter-Strike 2 uses FidelityFX Super Resolution on Performance for that), with the lowest textures and view distance. Blurry, and the most FPS on a weak graphics chip. It helps little when the processor is the limit. In Fortnite, also set Meshes to Low, if your version shows it, in its video settings. Close the games first. "Put the old settings back" or Undo everything restores what you had.' -Items $items -Ok 'Make it potato' -OnOk {
             param($d, $keys)
             if (-not $keys) { return }
             Invoke-STCall 'Set-STGfx' @([string[]]@($keys), $false, $true) 'Setting potato graphics...' { param($r, $err) if ($err) { Show-STMessage 'Graphics not changed' $err } else { $x = $r.Result; Set-STStatus "$($x.Lines) settings changed for potato graphics in $($x.Games) game(s)."; if (@($x.Errors).Count) { Show-STMessage 'Some games were left as they are' (@($x.Errors) -join "`n`n") } }; Update-STGfx }
@@ -17897,7 +18524,7 @@ $Global:STLinks = @(
     @{ Name = 'Display Driver Uninstaller'; Desc = 'Removes a graphics driver completely before a clean install.'; Url = 'https://www.wagnardsoft.com/' },
     @{ Name = 'HWiNFO'; Desc = 'Temperatures, clocks and throttling for every part of your PC.'; Url = 'https://www.hwinfo.com/download/' },
     @{ Name = 'LatencyMon'; Desc = 'Finds drivers that cause stutter and audio crackle.'; Url = 'https://www.resplendence.com/latencymon' },
-    @{ Name = 'MSI Afterburner'; Desc = 'Graphics card monitoring, fan curves and frame caps.'; Url = 'https://www.msi.com/Landing/afterburner/graphics-cards' },
+    @{ Name = 'MSI Afterburner'; Desc = 'Graphics card monitoring, fan curves and frame caps. With Minecraft and the mod Sodium its RivaTuner must be 7.3.4 or newer.'; Url = 'https://www.msi.com/Landing/afterburner/graphics-cards' },
     @{ Name = 'CrystalDiskInfo'; Desc = 'Checks the health of your drives.'; Url = 'https://crystalmark.info/en/software/crystaldiskinfo/' },
     @{ Name = 'Process Explorer'; Desc = 'Microsoft''s detailed Task Manager.'; Url = 'https://learn.microsoft.com/en-us/sysinternals/downloads/process-explorer' },
     @{ Name = 'Waveform bufferbloat test'; Desc = 'A second opinion on your ping while the line is full, in your browser.'; Url = 'https://www.waveform.com/tools/bufferbloat' },
@@ -17916,7 +18543,7 @@ $Global:STShortcuts = @(
     @('Resource Monitor', 'exe', 'resmon.exe'), @('Performance options', 'exe', 'SystemPropertiesPerformance.exe'),
     @('Disk Cleanup', 'exe', 'cleanmgr.exe'), @('System Restore', 'exe', 'rstrui.exe'), @('Event Viewer', 'exe', 'mmc.exe', 'eventvwr.msc')
 )
-# The code generator is an app of its own, Shadow Keys. Only two admin keys can install it, and nothing in this file can make a key.
+# The code generator is an app of its own, Shadow Keys. Only chosen admin keys can install it, and nothing in this file can make a key.
 function Get-STKeysApp { $d = [string](Get-STReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ShadowKeys' 'InstallLocation').Value; if ($d) { $f = Join-Path $d 'Shadow Keys.exe'; if (Test-Path -LiteralPath $f) { return $f } } }
 # Ctrl+Shift+G, only after an admin key.
 function Open-STGenerator {
@@ -17929,6 +18556,19 @@ function Open-STGenerator {
 #  Update log: every update with its day, the newest first
 # ---------------------------------------------------------------------------
 $Global:STNews = @(
+    @('5.9', 'Jan 1, 2027', @(
+        'Laptops: a guide from easy to advanced, new at the top of the Laptop page. 42 steps, each with what to do, the gain, the downside, how you test it and how you undo it.'
+        'Check my laptop: looks at charger, battery, memory, drive, heat, screen and performance mode, says what holds your laptop back, and turns on what helps.'
+        'Does your laptop slow itself down? Records clock speed and heat while you play and tells you if heat, the power limit or a weak charger is the reason.'
+        'Cooling and fans: what really cools a laptop, and the app and keys of your laptop maker.'
+        'The performance mode now also works on Acer and many HP laptops. New switch: the screen straight on the graphics card (MUX) for ASUS, Lenovo and HP laptops that can do it.'
+        'More new switches: hidden NVIDIA FPS caps off, dynamic refresh rate off, and Storage Sense.'
+        'Drive health on the Cleanup page: wear, temperature, errors and free space of every drive, and what fills drive C.'
+        '49 safe Windows commands, explained, on the Tools page.'
+        'Game guides brought up to date, with an extra line for the graphics of your laptop. Minecraft from the Prism Launcher and the Modrinth App is found too.'
+        'The details of every tweak now name its level, what it changes and which PCs it works on.'
+        'Keys: paste the whole message with your key, Shadow Tweaks finds the key in it. When a key does not fit, the window says what is wrong with it.'
+        'Fixed: some ASUS laptops without a performance mode were shown as if they had one. A laptop with a dynamic refresh rate could stay at 60 Hz after you turned off "Highest refresh rate" or "Lower screen resolution".')),
     @('5.8', 'Dec 30, 2026', @(
         'Lowest Fortnite ping, new at the top of the Network page: a guide in three levels, from easy to advanced. Every step says what it does, if you need administrator rights, what the downside is, how you test it and how you undo it.'
         'Which Fortnite region is the fastest for you? Pings every place Fortnite plays in and tells you what to pick in the game. The live ping on the Network page now measures to your place.'
@@ -18171,6 +18811,7 @@ $Global:STSince = @{
     '5.2' = 'wifi6band'
     '5.5' = 'cpuco1 cpuco2 cpuco3'
     '5.8' = 'nicrepair'
+    '5.9' = 'muxdgpu nvlapcaps drroff storagesense'
 }
 function Get-STSince([string]$Id) { foreach ($v in $Global:STSince.Keys) { if ($Global:STSince[$v].Split(' ') -contains $Id) { return $v } } }
 # "Came with update 2.4. Improved in update 4.7."
@@ -18224,6 +18865,8 @@ function Build-STTools {
     [void]$sc.Child.Children.Add($wr)
     [void]$sec3.Wrap.Children.Add($sc)
 
+    Add-STCommands $pg
+
     $sec4 = New-STSection $pg 'About' '' -Full
     $ab = New-STCard "Shadow Tweaks $($ST.Version)" "Backups and the log are kept in $($ST.Data). Only administrators can change them. Unlocked with $(if ($UI.KeyNo) { 'a key for this PC' } else { 'the admin key' }). Only updates, the connection tests, Shadow Booster and Ask AI use the internet." ([string][char]0xE946)
     $aw = New-STWrap -Margin '0,12,0,0'
@@ -18261,7 +18904,7 @@ $mem = New-Ctr 'Memory' 'Available MBytes' ''
 $disk = New-Ctr 'PhysicalDisk' '% Idle Time' '_Total'
 $cats = @{}
 foreach ($n in 'GPU Engine', 'GPU Adapter Memory', 'Network Interface') { try { $c = New-Object System.Diagnostics.PerformanceCounterCategory $n; [void]$c.ReadCategory(); $cats[$n] = $c } catch { } }
-$prev = @{}; $heatAt = [DateTime]::MinValue
+$prev = @{}; $heatAt = [DateTime]::MinValue; $recAt = [DateTime]::MinValue
 while (-not $S.Stop) {
     $want = [string]$S.Want; $now = [DateTime]::Now; $gap = [Math]::Min(6, ($now - $heatAt).TotalSeconds)
     # The processor's temperature: every second on the pages that show it, every five seconds elsewhere and behind a game, for the highest one. One look takes a few microseconds.
@@ -18269,6 +18912,16 @@ while (-not $S.Stop) {
         $heatAt = $now; $S.Temp = [ShadowCpu.Chip]::Temp(); if ($S.Temp -gt $S.TempMax) { $S.TempMax = $S.Temp }
         # Hot: the seconds at its limit. A short peak means nothing.
         $l = [ShadowCpu.Chip]::Limit; if ($l -gt 0 -and $S.Temp -ge $l - 1) { $S.Hot += $gap }
+    }
+    # "Does your laptop slow itself down?" records a few numbers every 5 seconds, also behind a game. It has counters of its own: one counter read by two gives both a wrong number.
+    if ($null -ne $S.Rec -and ($now - $recAt).TotalSeconds -ge 5) {
+        if (-not $rec) { $rec = @{ Perf = (New-Ctr 'Processor Information' '% Processor Performance' '_Total'); Time = (New-Ctr 'Processor' '% Processor Time' '_Total') } }
+        $x = @{ At = $now; Temp = $S.Temp; MHz = 0.0; Load = 0.0; Gpu = ''; Max = [ShadowCpu.Chip]::Limit; Held = [ShadowCpu.Chip]::Held; Pct = [ShadowNative]::Charge() }
+        if ($rec.Perf) { $x.MHz = [double]$S.Base * [double]$rec.Perf.NextValue() / 100 }
+        if ($rec.Time) { $x.Load = [double]$rec.Time.NextValue() }
+        try { $x.Gpu = [string][ShadowFx.GpuSense]::Read([string]$S.Gpu) } catch { }
+        if (($now - $recAt).TotalSeconds -lt 60) { [void]$S.Rec.Add($x) }   # the first look only starts the counters
+        $recAt = $now
     }
     if (-not $S.On) { Start-Sleep -Milliseconds 300; continue }
     $r = @{ Time = $now; For = $want; Temp = $S.Temp }
@@ -18339,7 +18992,7 @@ function Start-STUsage([string]$Page = 'Home') {
     if ($Global:STLivePages -notcontains $Page) { $Page = 'Mini' }
     $active = [bool]$UI.Win.IsActive -or [bool]$UI.Snapshot
     if ($UI.Usage) { $UI.Usage.Data = $null; $UI.Usage.Want = $Page; $UI.Usage.On = $active; return }
-    $UI.Usage = [hashtable]::Synchronized(@{ On = $active; Stop = $false; Data = $null; Want = $Page; Gpu = [string]$ST.Hw.Gpu; Temp = [double]::NaN; TempMax = 0.0; Hot = 0.0 })
+    $UI.Usage = [hashtable]::Synchronized(@{ On = $active; Stop = $false; Data = $null; Want = $Page; Gpu = [string]$ST.Hw.Gpu; Base = [double]$ST.Hw.BaseMHz; Temp = [double]::NaN; TempMax = 0.0; Hot = 0.0 })
     $rs = [runspacefactory]::CreateRunspace()
     $rs.Open()
     $ps = [powershell]::Create()
@@ -18840,18 +19493,18 @@ function Open-STRouter {
     $a = ''; try { $a = [string]@((Get-STLineNic).GetIPProperties().GatewayAddresses | ForEach-Object { [string]$_.Address } | Where-Object { $_ -match '^\d+\.' -and $_ -ne '0.0.0.0' })[0] } catch { }
     if ($a) { Open-STUrl "http://$a" } else { Show-STMessage 'Router not found' 'This PC is not connected to a router right now.' }
 }
-# Scrolls the Network page to one of its cards.
-function Move-STTo([string]$Key) {
+# Scrolls a page to one of its cards.
+function Move-STTo([string]$Key, [string]$Page = 'Network') {
+    if ($UI.Current -ne $Page) { Show-STPage $Page }
     $c = $UI.Spots[$Key]; if (-not $c) { return }
-    if ($UI.Current -ne 'Network') { Show-STPage 'Network' }
-    $UI.Win.UpdateLayout(); $r = $UI.PageMap['Network'].Root
+    $UI.Win.UpdateLayout(); $r = $UI.PageMap[$Page].Root
     $r.ScrollToVerticalOffset([Math]::Max(0.0, $r.VerticalOffset + $c.TranslatePoint((New-Object System.Windows.Point -ArgumentList 0, 0), $r).Y - 12))
 }
 function New-STPick([string]$Text, [string]$Group, $Tag, [bool]$On, [scriptblock]$Do) {
     $r = New-Object System.Windows.Controls.RadioButton; $r.Style = Get-STRes 'Chip'; $r.GroupName = $Group; $r.Margin = '0,0,6,6'; $r.Content = $Text; $r.Tag = $Tag; $r.IsChecked = $On; $r.Add_Checked($Do); return $r
 }
 function Add-STLowPing($pg) {
-    $UI.Spots = @{}; $UI.TryBtn = @{}; $UI.Place = ''; $old = Get-STUiPref; if ($old -and $Global:STSub.Contains([string]$old.Place)) { $UI.Place = [string]$old.Place }
+    $UI.TryBtn = @{}; $UI.Place = ''; $old = Get-STUiPref; if ($old -and $Global:STSub.Contains([string]$old.Place)) { $UI.Place = [string]$old.Place }
     $sec = New-STSection $pg 'Lowest Fortnite ping' 'One step at a time, from easy to advanced. Everything is measured on your own line, so you see what helps and what does not. No tweak gets below the time the distance to the server takes.' $pg.Top -Full
     foreach ($c in @((New-STStepCard), (New-STPlaceCard), (New-STRecordCard), (New-STLineCard), (New-STWayCard), (New-STCommandCard))) { [void]$sec.Wrap.Children.Add($c) }
 }
@@ -18860,19 +19513,12 @@ function New-STStepCard {
     $w = New-STWrap -Margin '0,12,0,0'; foreach ($l in $Global:STSteps.Keys) { [void]$w.Children.Add((New-STPick $l 'steps' $l ($l -eq 'Beginner') { try { Show-STSteps ([string]$this.Tag) } catch { Show-STError $_ } })) }
     $UI.StepPanel = New-STPanel; [void]$c.Child.Children.Add($w); [void]$c.Child.Children.Add($UI.StepPanel); Show-STSteps 'Beginner'; return $c
 }
-function Show-STSteps([string]$Level) {
-    $p = $UI.StepPanel; $p.Children.Clear(); $n = 0
-    foreach ($s in $Global:STSteps[$Level]) {
-        $n++; [void]$p.Children.Add((New-STText "$n. $($s.T)" 14 'Text' 'SemiBold' -Wrap -Margin '0,14,0,0')); [void]$p.Children.Add((New-STText $s.Say 12.5 '#DAD0E4' -Wrap -Margin '0,3,0,0'))
-        $more = New-STRows @(@('Administrator rights', $s.Adm), @('Downside', $s.Bad), @('How to test it', $s.Try), @('How to undo it', $s.Undo)); $more.Visibility = 'Collapsed'
-        $w = New-STWrap -Margin '0,6,0,0'; if ($s.Go) { [void]$w.Children.Add((New-STButton $s.B 'Ghost' { try { Open-STStep ([string]$this.Tag) } catch { Show-STError $_ } } $s.Go '' '0,0,12,0')) }
-        [void]$w.Children.Add((New-STButton 'Rights, downside, test and undo' 'Link' { if ($this.Tag.Visibility -eq 'Visible') { $this.Tag.Visibility = 'Collapsed' } else { $this.Tag.Visibility = 'Visible' } } $more))
-        [void]$p.Children.Add($w); [void]$p.Children.Add($more)
-    }
-}
+function Show-STSteps([string]$Level) { $p = $UI.StepPanel; $p.Children.Clear(); Add-STStepRows $p $Global:STSteps[$Level] }
 function Open-STStep([string]$Go) {
-    if ($Go -like 'page:*') { Show-STPage $Go.Substring(5) }
-    elseif ($Go -eq 'apply') { Show-STApplyPage 'Network' }
+    $k, $page, $spot = $Go.Split(':')
+    if ($k -eq 'page') { Show-STPage $page }
+    elseif ($k -eq 'spot') { Move-STTo $spot $page }
+    elseif ($k -eq 'apply') { if (-not $page) { $page = 'Network' }; Show-STApplyPage $page }
     elseif ($Go -eq 'switch') {
         $l = 'eee', 'pktcoalesce', 'intmod'; if ((Get-STLineKind) -eq 'Wi-Fi') { $l = 'wifisteady', 'wifipower', 'nicsaving', 'pktcoalesce' }
         $id = @($l | Where-Object { $UI.State[$_] -and -not $UI.State[$_].Avail })[0]
@@ -19021,13 +19667,38 @@ function Show-STTry([string]$Id, $d, $err) {
 }
 function Get-STTried([string]$Id) { $o = Get-STUiPref; $v = ''; if ($o) { $v = [string]$o."Try_$Id" }; if ($v) { $a, $t = $v.Split('|', 2); return "Tested on your line on ${a}: $t" }; return 'Turns it off, on, off and on again and measures the ping to Fortnite each time.' }
 # What every tweak says about itself in its details: why, how, rights, downside, test and undo.
+# For whom a tweak is, what it changes in a match, and which PCs it works on (5.9).
+$Global:STAreaWord = @{
+    delay = 'Input delay'; aim = 'Your aim, not the FPS'; keys = 'Input delay'; fps = 'FPS'; smooth = 'Stability: steadier FPS'; ping = 'Ping and how steady it is'; wifi = 'Ping and how steady it is'
+    band = 'Ping, while something else loads'; cpu = 'FPS and how steady they are'; share = 'Stability: steadier FPS'; bolt = 'FPS and how steady they are'; gpu = 'FPS'; procs = 'Stability and free memory'
+    mem = 'Stability, when memory runs short'; disk = 'Loading times and room on the drive'; usb = 'How quickly and steadily your devices react'; pad = 'Input delay of the controller'; screen = 'What you see on the screen'
+    heat = 'Heat and noise'; batt = 'Battery life'; eye = 'Privacy, not the FPS'; lock = 'Security, not the FPS'; win = 'How Windows feels, not the FPS'; sound = 'What you hear, not the FPS'; calm = 'Interruptions, not the FPS'; fix = 'Stability'
+}
+function Get-STLevel($t) {
+    $x = 'Beginner: one click.'; if ($t.Note -eq 'Restart') { $x = 'Intermediate: one click and a restart.' }
+    if ($t.Risk -eq 'Medium' -or $t.Page -eq 'Advanced') { $x = 'Advanced: it changes how Windows behaves in a way you may notice.' }
+    if ($t.Risk -eq 'High' -or $t.Confirm) { $x = 'Advanced: read the warning on this card first.' }
+    if ($t.Group -like '* overclock') { return 'Expert, and an experiment: every PC takes another value, so test each step.' }
+    if ($t.Ev -eq 'Community') { return "$x It is an experiment: popular among players, but the effect is not proven." }
+    return "$x It is no experiment: what it does is documented or measured."
+}
+function Get-STChangeWord($t, $Fx) {
+    $x = [string]$Global:STAreaWord[$Fx.Kind]; if ($t.Id -in $Global:STNoGain -or $Fx.Text -match $Global:STNoGainSay) { $x = 'Nothing you would notice in a match' }
+    if (-not $x) { $x = 'See the text on this card' }; if ($t.Cost) { $x += ". Possible cost: $(([string]$t.Cost).ToLower())" }
+    return "$x."
+}
+function Get-STFitWord($t) {
+    $x = 'Desktops and laptops.'; if ($t.For -eq 'Laptop') { $x = 'Laptops only.' } elseif ($t.For -eq 'Desktop') { $x = 'Desktops only.' }
+    $s = $UI.State[$t.Id]; if ($s -and $s.Avail) { $x += " Not on this PC: $($s.Avail)" } elseif ($s) { $x += ' Fits this PC.' }
+    return "$x $(Get-STTierText $t)"
+}
 function Get-STDetailRows($t) {
     $fx = Get-STEffect $t.Id; $why, $test = ([string]$Global:STAreaFn[$fx.Kind]).Split('|')
     if ($Global:STOwnFn[$t.Id]) { $why, $test = $Global:STOwnFn[$t.Id].Split('|') }
     elseif ($t.Id -in $Global:STNoGain -or $fx.Text -match $Global:STNoGainSay) { $why = $(if ($fx.Text -match 'not expect') { $fx.Text } else { "Do not expect a difference in a match. $($fx.Text)" }); $test = 'No test in Fortnite is known to show it. If you miss something, switch it off.' }
     $then = @{ 'Restart' = ' Then restart the PC.'; 'Sign out' = ' Then sign out of Windows and in again.'; 'Reconnects' = ' The connection drops for a few seconds, so not in the middle of a match.' }[[string]$t.Note]
     $bad = 'Nothing more than what the text on this card says.'; if ($t.Warn) { $bad = 'See the warning on this card.' }
-    return @(@('Why it can help in Fortnite', $why), @('How to turn it on', "Click the switch on this card.$then"), @('Administrator rights', 'Needed. Shadow Tweaks asks for them when it starts.'), @('Downside', $bad), @('How to test it', $test), @('How to undo it', "Click the switch again. The value from before Shadow Tweaks changed it comes back.$then"))
+    return @(@('Level', (Get-STLevel $t)), @('What it changes', (Get-STChangeWord $t $fx)), @('Works on', (Get-STFitWord $t)), @('Why it can help in Fortnite', $why), @('How to turn it on', "Click the switch on this card.$then"), @('Administrator rights', 'Needed. Shadow Tweaks asks for them when it starts.'), @('Downside', $bad), @('How to test it', $test), @('How to undo it', "Click the switch again. The value from before Shadow Tweaks changed it comes back.$then"))
 }
 # The cards are narrow, so every heading stands above its text.
 function New-STDetailLines($t) { $p = New-STPanel; foreach ($r in Get-STDetailRows $t) { [void]$p.Children.Add((New-STText $r[0] 11.5 'Faint' 'SemiBold' -Margin '0,9,0,1')); [void]$p.Children.Add((New-STText $r[1] 12 '#CBC0D6' -Wrap)) }; return $p }
@@ -19089,6 +19760,468 @@ function Switch-STSignal {
         } catch { Switch-STSignal; $UI.SigText.Text = 'The signal cannot be read.' }
     }); $UI.SigTimer.Start(); $UI.SigText.Text = 'Reading the signal...'
 }
+# ---------------------------------------------------------------------------
+#  Laptop guide (5.9): step by step, from easy to advanced
+# ---------------------------------------------------------------------------
+# T name, Cat category, Fx what it changes, Fit which laptops, Do the exact steps, Gain, Bad downside, Try test, Undo, Adm rights.
+# Ids: the switches behind the button. Go: where the button leads. Gpu: only for this kind of graphics.
+$Global:STLapSteps = [ordered]@{
+    'Level 1' = @(
+        @{ T = 'Play with the original charger plugged in'; Cat = 'Power'; Fx = 'FPS and stability'; Fit = 'Every laptop'; Ids = 'powermode shadowlaptop pwrgfx'
+           Do = 'Plug in the charger that came with the laptop. A small USB-C charger or a dock often gives too little power for a game.', '"Check my laptop" on this page shows if the battery drains while you are plugged in.', 'Turn on the switches behind the button. They set Windows to Best performance while the charger is in. By hand: Settings, System, Power & battery, Power mode.'
+           Gain = 'On battery most laptops cut the power of the processor and the graphics chip by a lot. For many laptops this is the biggest step of all.'
+           Bad = 'More heat and louder fans.'; Try = 'Play the same 5 minutes once on battery and once plugged in, and compare the lowest FPS.' },
+        @{ T = 'Turn on the performance mode of the laptop maker'; Cat = 'Power'; Fx = 'FPS'; Fit = 'Laptops with such a mode, mostly gaming laptops'; Ids = 'makermode'
+           Do = 'Press the button. If Shadow Tweaks can reach the mode of your laptop, one switch turns it on.', 'If not, the card "Cooling and fans" on this page names the app and the key of your maker.'
+           Gain = 'The processor and the graphics chip may use more power. Windows power plans cannot reach this setting. In a test of a Lenovo Legion it gave 14.5% more FPS than balanced mode. On a few laptops it changes nothing.'
+           Bad = 'Louder fans: 56 instead of 50 dB in the same test. Some laptops forget the mode after a restart or when the charger was out.'; Try = 'Compare the FPS at the same spot in your game, 10 minutes in each mode.'; Undo = 'Click the switch again, or pick Balanced in the app of the maker.' },
+        @{ T = 'Stop programs that start with Windows'; Cat = 'Startup'; Fx = 'Stability and memory'; Fit = 'Every laptop'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.'; Go = 'page:Processes'; B = 'Open startup apps'
+           Do = 'Open the Processes page and scroll to "Startup apps".', 'Turn off what you do not need right after the start: launchers, chat programs, update helpers. Leave touchpad, sound, graphics and antivirus on.', 'Restart the laptop.'
+           Gain = 'Windows is ready sooner, and more memory and processor time are left for the game. It helps most with 8 GB of memory or less.'
+           Bad = 'You start these programs yourself when you need them.'; Try = 'Count the processes on the Processes page right after a restart, before and after.'; Undo = 'Turn the app on again in the same list.' },
+        @{ T = 'Less work in the background'; Cat = 'Background'; Fx = 'Stability'; Fit = 'Every laptop, most of all with 4 to 8 threads'; Ids = 'bgapps bgprio svcvendor svcappupdaters svcupdaters defenderlight winagents autodownloads'
+           Do = 'Turn on the switches behind the button.', 'Before you play, press "Fewest processes while you play" on the Processes page. It closes what you do not need and brings the services back afterwards.'
+           Gain = 'Fewer programs wake up in the middle of a match, so there are fewer short stutters. The average FPS changes little on a strong laptop.'
+           Bad = 'Store apps show messages only while they are open.'; Try = 'Watch the lowest FPS in busy fights, with it and without it.' },
+        @{ T = 'A lighter browser'; Cat = 'Background'; Fx = 'Stability and memory'; Fit = 'Every laptop, most of all with 8 GB of memory'; Ids = 'edgebg chromebg edgesleep chromememory edgesidebar edgelight chromelight firefoxlight'
+           Do = 'Turn on the switches behind the button.', 'Close the browser before you play. A video on a second screen costs FPS on a small graphics chip.'
+           Gain = 'A browser with many tabs can hold several GB of memory and keeps working behind your game.'
+           Bad = 'A sleeping tab loads again when you click it. Edge shows no news page and no Microsoft Rewards while its switch is on.'; Try = 'Look at the memory in use on the Live page, with the browser open and closed.' },
+        @{ T = 'Let Windows draw less'; Cat = 'Windows look'; Fx = 'Stability on weak graphics'; Fit = 'Low-end laptops with built-in graphics'; Ids = 'animations transparency visualfx fxthumbs fxlogon'
+           Do = 'Turn on the switches behind the button. By hand: Settings, Accessibility, Visual effects.'
+           Gain = 'Windows feels quicker and the small graphics chip has less to do. In a full screen game the gain is tiny.'
+           Bad = 'Windows looks plainer.'; Try = 'Open and close a few windows. In games do not expect more FPS.' },
+        @{ T = 'Game Mode on, background recording off'; Cat = 'Windows gaming'; Fx = 'FPS and stability'; Fit = 'Every laptop'; Ids = 'gamemode gamedvr gamedvrpolicy'; Tick = 'gamemode'
+           Do = 'Turn on the switches behind the button.', 'By hand: Settings, Gaming, Game Mode: On. Settings, Gaming, Captures: Record what happened: Off.'
+           Gain = 'With Game Mode Windows holds back updates and messages while you play. Recording in the background costs FPS all the time.'
+           Bad = 'No clip of what just happened, unless you record with another program.'; Try = 'Compare the lowest FPS. If one game stutters with Game Mode, switch it off again.' },
+        @{ T = 'Make room on the drive'; Cat = 'Storage'; Fx = 'Loading times and stability'; Fit = 'Every laptop, most of all with 256 GB or less'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.'; Go = 'spot:Cleanup:drives'; B = 'Show my drives'
+           Do = 'Press the button. "What fills drive C:" shows the biggest folders.', 'Clean temporary files with "Clean up" at the top of that page.', 'Move or uninstall games you no longer play. Keep about 15% of the drive free.', 'The switch "Storage Sense" on the Laptop page lets Windows clear temporary files once a month by itself.'
+           Gain = 'A nearly full SSD gets slower, and Windows cannot make its page file bigger. Updates fail as well.'
+           Bad = 'Cleaned files are gone for good.'; Try = 'Look at the free space on the same page.'; Undo = 'Cleaned files cannot be brought back. Games can be installed again.' },
+        @{ T = 'Remove programs you do not need'; Cat = 'Apps'; Fx = 'Memory and storage'; Fit = 'Every laptop, most of all new ones full of trial programs'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.'; Go = 'page:Processes'; B = 'Open Processes'
+           Do = 'Pre-installed Windows apps: the list on the Processes page.', 'Everything else: Settings, Apps, Installed apps. Trial antivirus programs and "PC boosters" first.', 'Leave the tools of the laptop maker for fans, keys and the battery alone.'
+           Gain = 'Fewer services and update helpers in the background.'
+           Bad = 'What you uninstall is gone until you install it again.'; Try = 'Count the processes before and after a restart.'; Undo = 'Windows apps come back from the Microsoft Store, programs from the website of their maker.' },
+        @{ T = 'New graphics and chipset drivers'; Cat = 'Drivers'; Fx = 'FPS and stability'; Fit = 'Every laptop'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.'; Go = 'page:Devices'; B = 'Look for drivers'
+           Do = 'Graphics: get the driver from NVIDIA, AMD or Intel. The button "Get the latest driver" is on the Graphics page.', 'Chipset, Wi-Fi, sound and touchpad: "Driver updates" on the Devices page, or the support page of the laptop.', 'Restart the laptop.'
+           Gain = 'New games often run better or without crashes with a new graphics driver. An old chipset driver can keep the processor from its best clock speed.'
+           Bad = 'Now and then a new driver brings a new fault.'; Try = 'Play the same map before and after.'; Undo = 'Device Manager, the device, Properties, Driver, Roll Back Driver.' },
+        @{ T = 'No messages while you play'; Cat = 'Windows'; Fx = 'Stability'; Fit = 'Every laptop'; Ids = 'fxtoasts tips widgets startads promoapps'; Tick = 'fxtoasts'
+           Do = 'Turn on the switches behind the button. By hand: Settings, System, Notifications.'
+           Gain = 'No window comes in front of the game, and nothing loads for tips and news.'
+           Bad = 'You no longer see messages of apps in the corner.'; Try = 'Play an evening. Nothing should pop up.' },
+        @{ T = 'Memory: enough free room for the game'; Cat = 'Memory'; Fx = 'Stability'; Fit = 'Laptops with 8 GB or less'; Ids = 'prelaunch memrepair'
+           Do = 'Turn on the switches behind the button.', 'Close the browser and launchers before a match.', 'Still short? "Check my laptop" shows how many memory sticks are in it. A second one helps more than every setting.'
+           Gain = 'When memory runs out, Windows moves data to the drive, and the game stutters.'
+           Bad = 'Store apps need a moment longer the first time you open them.'; Try = 'The Live page shows the memory in use while you play. Stay below 85%.' },
+        @{ T = 'Lower the graphics inside the game'; Cat = 'Games'; Fx = 'FPS'; Fit = 'Every laptop with weak or built-in graphics'; Go = 'page:Games'; B = 'Open Games'
+           Do = 'On the Games page press "Lowest graphics settings, written into your games".', 'Still too slow? Take "Potato graphics for weak PCs" on the same page. It lowers the resolution as well.'
+           Gain = 'This gives far more FPS than every Windows setting together, because the graphics chip has less to draw.'
+           Bad = 'The game looks plainer, and with a low resolution softer.'; Try = 'Look at the FPS at the same spot before and after.'; Undo = 'The same card on the Games page puts your old settings back.' },
+        @{ T = 'Set an FPS limit the laptop can hold'; Cat = 'Games'; Fx = 'Stability, heat and noise'; Fit = 'Every laptop that gets hot or loud'
+           Do = 'Play for 10 minutes and look at the lowest FPS in busy fights.', 'Set the limit in the game to about that number, but not above the refresh rate of your screen. 60, 90, 120 and 144 are good values.', 'Take the limit of the game, not two limits at once.'
+           Gain = 'The laptop stays cooler and does not slow itself down after a while, so the FPS are steadier.'
+           Bad = 'With a limit far below what the laptop can do you get a little more input delay.'; Try = '"Does your laptop slow itself down?" on this page, once without and once with the limit.'; Undo = 'Set the limit back to Unlimited in the game.' },
+        @{ T = 'Give it air'; Cat = 'Cooling'; Fx = 'FPS after the first minutes'; Fit = 'Every laptop'; Go = 'spot:Laptop:cool'; B = 'Cooling and fans'
+           Do = 'Put the laptop on a hard, flat surface, never on a bed or a blanket.', 'Raise the back by 2 to 3 cm so that the fans get air from below.', 'Keep the openings at the back and at the sides free.'
+           Gain = 'A hot laptop slows itself down. Cooler air keeps the clock speed up for longer.'
+           Bad = 'None.'; Try = '"Does your laptop slow itself down?" on this page, before and after.'; Undo = 'Nothing to undo.' })
+    'Level 2' = @(
+        @{ T = 'Fine settings of the power plan'; Cat = 'Power'; Fx = 'FPS and stability'; Fit = 'Every laptop, while the charger is in'; Ids = 'cooling pwrramp pwrlatency pwrnvme pwrbright powerthrottle usbsuspend wifipower'
+           Do = 'Turn on the switches behind the button. Each one changes one value of the plan, only for the time with the charger.'
+           Gain = 'The processor reaches its full clock faster, and drive, USB and Wi-Fi do not doze off between two fights.'
+           Bad = 'A little more power and heat while the charger is in.'; Try = 'The clock speed on the Live page while you play.' },
+        @{ T = 'Every game on the fast graphics chip'; Cat = 'Graphics'; Fx = 'FPS'; Fit = 'Laptops with two graphics chips'; Ids = 'gamesgpu steamgpu'
+           Do = 'Turn on the switch behind the button. It does this for every game Shadow Tweaks finds.', 'By hand: Settings, System, Display, Graphics, pick the game, High performance.'
+           Gain = 'Without it Windows can start a game on the small built-in chip. Then the FPS are only a fraction.'
+           Bad = 'None while the charger is in.'; Try = 'The Live page shows which program uses the graphics card.' },
+        @{ T = 'Graphics scheduling by the graphics card'; Cat = 'Graphics'; Fx = 'Stability, sometimes FPS'; Fit = 'NVIDIA GTX 10 or newer, AMD RX 5600 or newer, Windows 10 2004 or newer'; Ids = 'hags'
+           Do = 'Turn it on when you use frame generation: that needs it. Without frame generation leave it as it is, because it is a gamble: some PCs gain a little, others stutter more.', 'By hand: Settings, System, Display, Graphics, Advanced graphics settings. Restart, then play your games for a day.'
+           Gain = 'Takes a little work off the processor. In most tests the FPS change by a few percent or not at all.'
+           Bad = 'Needs a little more video memory. With 4 GB or less leave it off.'; Try = 'Compare the lowest FPS in the same game, with it and without it.' },
+        @{ T = 'NVIDIA settings'; Cat = 'NVIDIA'; Fx = 'FPS, input delay and stability'; Fit = 'NVIDIA graphics'; Gpu = 'NVIDIA'; Ids = 'nvpstate nvtexfilter nvshader nvlowlat nvvsyncoff nvclean nvbgfps nvansel nvrefresh nvcapoff'
+           Do = 'Turn on the switches behind the button. They write the same values as the NVIDIA app and the NVIDIA Control Panel, for all games. Only the ones recommended for your PC are ticked.', 'The Graphics page explains each one and names the place in the app.'
+           Gain = 'A big shader cache prevents stutter when shaders load again, V-Sync off takes delay away, and the texture filter saves a little work.'
+           Bad = 'Textures can shimmer a little. "Prefer maximum performance" makes a laptop warmer, so it is not ticked there.'; Try = 'Compare FPS and the PC latency in the statistics of the NVIDIA app.' },
+        @{ T = 'AMD settings'; Cat = 'AMD'; Fx = 'FPS, input delay and stability'; Fit = 'AMD graphics'; Gpu = 'AMD'; Ids = 'amdantilag amdvsyncoff amdchilloff amdesync amdclean amdtess amdtfq amdfrtcoff amdquiet amdsam amdboost'
+           Do = 'Turn on the switches behind the button. They write the same values as AMD Software: Adrenalin Edition, for all games.', 'The Graphics page explains each one and names the place in the app.'
+           Gain = 'Chill and the frame rate target can hold your FPS down when they are on, and V-Sync adds delay.'
+           Bad = 'Textures can shimmer a little. With Radeon Boost the picture gets softer while you turn.'; Try = 'Compare FPS and frame time in the metrics overlay of AMD Software (Alt+R, Performance).' },
+        @{ T = 'Intel settings'; Cat = 'Intel'; Fx = 'FPS and input delay'; Fit = 'Intel graphics'; Gpu = 'Intel'; Ids = 'intelcap intellowlat inteltex intelclean intelshaders intelvsyncoff intelpsr'
+           Do = 'Turn on the switches behind the button. They write the same values as Intel Graphics Software, for all games.'
+           Gain = 'Some laptops arrive with an FPS cap for battery life, and V-Sync adds delay.'
+           Bad = 'Textures can shimmer a little, and the battery lasts a bit shorter.'; Try = 'Compare the FPS at the same spot.' },
+        @{ T = 'Low delay inside the game: Reflex or Anti-Lag 2'; Cat = 'Games'; Fx = 'Input delay'; Fit = 'Games with that option'; Go = 'page:Games'; B = 'Open Games'
+           Do = 'On the Games page press "Lowest delay settings, written into your games".', 'By hand: in the video settings of the game, NVIDIA Reflex Low Latency: On (On + Boost only while plugged in and cool), or AMD Anti-Lag 2: On. V-Sync: Off. Frame generation: Off.'
+           Gain = 'Reflex and Anti-Lag 2 work inside the game and take away more delay than every driver or Windows setting.'
+           Bad = 'Boost makes more heat and can cost a few FPS.'; Try = 'The PC latency in the statistics of the NVIDIA app.'; Undo = 'The same card on the Games page puts your old settings back.' },
+        @{ T = 'Two memory sticks instead of one'; Cat = 'Memory'; Fx = 'FPS'; Fit = 'Laptops with a memory socket. Many thin ones have soldered memory.'; Go = 'spot:Laptop:check'; B = 'Check my memory'
+           Do = 'Press the button. "Check my laptop" shows how many sticks are in, their type and speed.', 'One stick and a free slot? Buy a second one with the same size, type (DDR4 or DDR5) and speed, in the laptop size SO-DIMM.', 'Look into the manual of the laptop first: how many slots, how much memory, and if opening it touches the warranty.'
+           Gain = 'With two sticks the memory works twice as wide. With built-in graphics that gives clearly more FPS. With a graphics card it helps the lowest FPS most.'
+           Bad = 'Costs money, and you have to open the laptop.'; Try = 'Compare the FPS at the same spot before and after.'; Undo = 'Take the stick out again.' },
+        @{ T = 'Leave the page file to Windows'; Cat = 'Memory'; Fx = 'Stability'; Fit = 'Every laptop'; Ids = 'pagefileauto'; Tick = 'pagefileauto'
+           Do = 'Turn on the switch and restart. By hand: press Windows + R, type sysdm.cpl, then Advanced, Performance Settings, Advanced, Virtual memory: Automatically manage.'
+           Gain = 'Without a page file, or with a small fixed one, games crash when the memory is full. Windows picks the right size by itself. A bigger one is not faster.'
+           Bad = 'Takes a few GB on the drive.'; Try = 'Games no longer close with "out of memory".' },
+        @{ T = 'Services and tasks you do not need'; Cat = 'Background'; Fx = 'Stability and memory'; Fit = 'Every laptop'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.'; Go = 'apply:Processes'; B = 'Show the list'
+           Do = 'Press the button. It shows every recommended switch of the Processes page that is still off.', 'Untick what you use: printer, sharing folders, Phone Link.', 'Restart the laptop.'
+           Gain = 'Less runs beside the game. Do not expect more than a few FPS on a strong laptop.'
+           Bad = 'Each switch names what stops working.'; Try = 'The number of processes right after a restart.'; Undo = 'Click a switch again on the Processes page.' },
+        @{ T = 'Watch load, clock and heat'; Cat = 'Monitoring'; Fx = 'Nothing, it only shows'; Fit = 'Every laptop'; Go = 'page:Live'; B = 'Open Live'
+           Do = 'Open the Live page beside the game, or look right after a match.', 'Graphics card near 97 to 99%: the graphics are the limit, so lower the resolution or the settings.', 'Graphics card below 85% without an FPS limit: the processor is the limit, so close programs and lower view distance and crowds.'
+           Gain = 'You see what holds you back, and change the right thing.'
+           Bad = 'None.'; Try = 'This is the test.'; Undo = 'Nothing to undo.' },
+        @{ T = 'The highest refresh rate, all the time'; Cat = 'Screen'; Fx = 'Input delay and smoothness'; Fit = 'Screens with more than 60 Hz'; Ids = 'refresh drroff winopt vrrwin intelpsr'
+           Do = 'Turn on the switches behind the button.', 'By hand: Settings, System, Display, Advanced display: pick the highest number, and turn Dynamic refresh rate off.', 'In the game take Fullscreen. Borderless is as quick with "Optimizations for windowed games".'
+           Gain = 'A 144 Hz screen left at 60 Hz shows every picture later. A dynamic rate can drop to 60 Hz at the wrong moment.'
+           Bad = 'The battery lasts shorter without the charger.'; Try = 'Move the pointer in circles: it should leave more, closer pictures.' },
+        @{ T = 'The best settings for your game'; Cat = 'Games'; Fx = 'FPS, input delay and stability'; Fit = 'Fortnite, Roblox, Minecraft, Valorant, Counter-Strike 2 and 12 more'; Go = 'page:Games'; B = 'Open the game guides'
+           Do = 'Pick your game under "Best settings for each game" and go through the list.'
+           Gain = 'Every game has one or two settings that cost most of the FPS. The guide names them.'
+           Bad = 'Lower settings look plainer.'; Try = 'Show the FPS of the game and compare the same spot.'; Undo = 'Set them back in the game.' },
+        @{ T = 'Look if the laptop slows itself down'; Cat = 'Cooling'; Fx = 'Nothing, it only measures'; Fit = 'Every laptop'; Go = 'spot:Laptop:heat'; B = 'Open the check'
+           Do = 'Press Start, play for 10 minutes, come back and press Stop.', 'The result says how far the clock speed fell and if it was heat or the power limit.'
+           Gain = 'Heat is the most common reason for good FPS at the start and bad FPS after 10 minutes.'
+           Bad = 'None. It reads a few numbers every 5 seconds.'; Try = 'Do it again after every change to the cooling.'; Undo = 'Nothing to undo.' })
+    'Level 3' = @(
+        @{ T = 'The picture straight from the graphics card (MUX switch)'; Cat = 'Graphics'; Fx = 'FPS and input delay'; Fit = 'Gaming laptops with a MUX switch or Advanced Optimus'; Ids = 'muxdgpu'; Tick = 'muxdgpu'
+           Do = '"Check my laptop" shows which chip drives the screen.', 'ASUS, Lenovo and many HP gaming laptops: the switch behind the button does it. Restart the laptop afterwards.', 'Others: look in the app of the maker or in the BIOS for MUX switch, Discrete GPU, dGPU only or Ultimate.'
+           Gain = 'Normally every picture takes a detour through the built-in graphics. A test of 9 games at the highest settings found 17% more FPS on average without it, ASUS itself names 9%. It is more at low settings and less at high resolutions. The delay gets lower as well.'
+           Bad = 'The battery lasts much shorter. Switch back when you travel. After the change Windows may ask for the BitLocker recovery key: have it ready.'; Try = 'Compare the FPS at the same spot before and after the restart.' },
+        @{ T = 'No hidden FPS caps'; Cat = 'Graphics'; Fx = 'FPS'; Fit = 'Every gaming laptop'; Ids = 'nvlapcaps nvcapoff amdfrtcoff amdchilloff intelcap'
+           Do = 'Turn on the switches behind the button.', 'Look in the app of the laptop maker as well: silent modes often cap the FPS.'
+           Gain = 'WhisperMode, Battery Boost, Chill and similar functions hold the FPS down on purpose, and people forget that they are on.'
+           Bad = 'Louder fans without the cap.'; Try = 'The FPS should no longer stop at the same number.' },
+        @{ T = 'Even pictures: variable refresh rate and one cap'; Cat = 'Frame pacing'; Fx = 'Stability and tearing'; Fit = 'Screens with G-SYNC, FreeSync or adaptive sync'; Ids = 'nvgsyncset nvgsyncwin amdfreesync amdfpscap'; Tick = 'nvgsyncset amdfpscap'
+           Do = 'First look that G-SYNC is on: NVIDIA Control Panel, Display, Set up G-SYNC. Without it the NVIDIA switch only adds delay, so leave it out.', 'Turn on the switches behind the button. They set the driver so that the screen waits for the game, with a cap a little below the refresh rate.', 'In the game turn V-Sync off and leave only one limit on.'
+           Gain = 'No tearing and even pictures, with hardly more delay than without sync.'
+           Bad = 'The FPS stop just below the refresh rate of the screen. For the very lowest delay in shooters play without the cap.'; Try = 'Turn around slowly in the game and look for tearing and small jumps.' },
+        @{ T = 'Processor: full speed while the charger is in'; Cat = 'Processor'; Fx = 'FPS and stability'; Fit = 'Laptops with 8 or more cores and good cooling'; Ids = 'boostaggr epp minstate coreparking pwrpcores cpumaxfreq'
+           Do = 'First look if the laptop slows itself down (Level 2). If it does, skip this step.', 'Turn on the switches behind the button.'
+           Gain = 'Shorter dips when the load jumps up. On a laptop at its heat limit it makes things worse.'
+           Bad = 'More heat and noise, also on the desktop.'; Try = 'The check "Does your laptop slow itself down?" once with and once without.' },
+        @{ T = 'Your own fan profile'; Cat = 'Cooling'; Fx = 'FPS after the first minutes'; Fit = 'Gaming laptops with an app for the fans'; Go = 'spot:Laptop:cool'; B = 'Cooling and fans'
+           Do = 'Open the app of the maker. The card "Cooling and fans" names it.', 'Take the performance or manual mode and let the fans turn up 5 to 10 degrees earlier than before.', 'Never turn the fans off and never go around a heat protection.'
+           Gain = 'The chips stay cooler, so the clock speed stays up.'
+           Bad = 'Louder.'; Try = 'The check "Does your laptop slow itself down?" before and after.'; Undo = 'Take the automatic profile in the same app.' },
+        @{ T = 'An external screen in the right port'; Cat = 'Screen'; Fx = 'FPS and input delay'; Fit = 'Laptops with a graphics card and an external screen'; Go = 'spot:Laptop:check'; B = 'Check my laptop'
+           Do = 'Press the button. It names the chip that drives each screen.', 'Does the external screen hang on the built-in graphics? Try the other ports: HDMI and Mini DisplayPort often belong to the graphics card, USB-C differs from laptop to laptop.', 'Turn the laptop screen off while you play: Windows + P, Second screen only.'
+           Gain = 'The picture takes no detour, the same as with a MUX switch.'
+           Bad = 'None.'; Try = 'Press "Check my laptop" again after you moved the cable.'; Undo = 'Put the cable back.' },
+        @{ T = 'DLSS, FSR, XeSS and frame generation'; Cat = 'Graphics'; Fx = 'FPS, frame generation also adds delay'; Fit = 'DLSS: NVIDIA RTX. FSR and XeSS: most graphics chips.'; Ids = 'nvdlss amdafmfoff'; Go = 'page:Games'; B = 'Open Games'
+           Do = 'In the game turn the upscaler on: Quality at 1440p or more, Balanced or Performance when the FPS are short.', 'Frame generation: Off for shooters. For story games: On, when you already have 60 FPS or more without it.', 'The switches behind the first button: on NVIDIA the newest DLSS version for every game, which looks better but costs some FPS on RTX 20 and 30. On AMD the frame generation of the driver (AFMF) off.'
+           Gain = 'The game is drawn smaller and scaled up. That is the biggest FPS gain without a new graphics card, when the graphics card is the limit.'
+           Bad = 'Fine lines can flicker. Frame generation shows more pictures but adds delay.'; Try = 'Compare the FPS at the same spot, and look at fences and power lines.' },
+        @{ T = 'Internet: cable, Wi-Fi band and router'; Cat = 'Network'; Fx = 'Ping and its stability'; Fit = 'Every laptop'; Go = 'page:Network'; B = 'Open Network'
+           Do = 'Go through "Step by step" at the top of the Network page. It measures every step on your own line.', 'Laptops without a network port: a USB 3 adapter with 1 or 2.5 Gbit/s works well.'
+           Gain = 'A steadier ping. No setting gets below the time the distance to the server takes.'
+           Bad = 'See the steps there.'; Try = '"Before and after" on that page.'; Undo = 'See the steps there.' },
+        @{ T = 'Drive: health, firmware and TRIM'; Cat = 'Storage'; Fx = 'Stability and loading times'; Fit = 'Every laptop with an SSD'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.'; Go = 'spot:Cleanup:drives'; B = 'Show my drives'
+           Do = 'Press the button, best right after a long match, because the drive is warmest then. It shows health, wear, temperature and free space.', 'New firmware: from the tool of the drive maker (for example Samsung Magician, Western Digital Dashboard, Crucial Storage Executive or Kingston SSD Manager) or the support page of the laptop. Save your files first.', 'TRIM should be on. The switch "Repair TRIM for SSDs" on the Devices page does that.'
+           Gain = 'A dying or full drive causes stutter and lost files. A healthy one needs nothing.'
+           Bad = 'A firmware update that is cut off can break the drive: charger in, and do not switch the laptop off.'; Try = 'Look at the values again a month later.'; Undo = 'A firmware update usually cannot be undone.' },
+        @{ T = 'BIOS and firmware of the laptop'; Cat = 'BIOS'; Fx = 'Stability, sometimes FPS'; Fit = 'Every laptop'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.'; Go = 'page:BIOS'; B = 'Open BIOS'
+           Do = 'Get new BIOS versions only from the support page of your laptop. "Check my laptop" opens it.', 'Charger in, battery above 50%, all programs closed. Have your BitLocker recovery key ready (aka.ms/myrecoverykey).', 'Inside the BIOS most laptops offer little. The BIOS page says what is worth a look.'
+           Gain = 'New versions often fix fan control, power limits, stutter and security holes.'
+           Bad = 'An update that is cut off can leave the laptop dead. Do not do it when everything runs well and the notes name nothing you need.'; Try = 'Read the list of changes of the new version.'; Undo = 'Some laptops allow an older version, many do not.' },
+        @{ T = 'Windows Update that does not disturb'; Cat = 'Windows'; Fx = 'Stability and ping'; Fit = 'Every laptop'; Ids = 'dolimit bitslimit dosharing'
+           Do = 'Turn on the switches behind the button. Updates stay on, they only use less of your line.', 'By hand: Settings, Windows Update, Advanced options, Active hours: your gaming time. Leave "Get the latest updates as soon as they are available" off.'
+           Gain = 'Downloads take less of your line. With active hours set to your gaming time there is no restart while you play. All updates still come.'
+           Bad = 'Updates take longer.'; Try = '"Who uses my internet right now?" on the Network page.' },
+        @{ T = 'Leave the protection of Windows on'; Cat = 'Security'; Fx = 'Stability'; Fit = 'Every laptop'; Ids = 'defenderlight'; Tick = 'defenderlight'
+           Do = 'Leave Microsoft Defender, the firewall, Secure Boot and Windows Update on. Many games with an anti-cheat need Secure Boot and the TPM.', 'The switch behind the button only moves the scans out of the way.', 'Remove a second antivirus program. Two of them slow each other down.'
+           Gain = 'Turning protection off gives next to nothing in games and opens the door for stolen accounts.'
+           Bad = 'A few experimental switches on the Advanced page give a little speed for less protection. They are marked, never recommended, and nothing here turns them on.'; Try = 'Windows Security should show green ticks.' },
+        @{ T = 'Repair Windows with its own tools'; Cat = 'Commands'; Fx = 'Stability'; Fit = 'Every laptop with crashes or strange faults'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.'; Go = 'spot:Tools:cmds'; B = 'Show the commands'
+           Do = 'Press the button. Every command has a line on what it does, the rights it needs, how to undo it and the risk.', 'Start with the group "Repair": the DISM command with /RestoreHealth first, then sfc /scannow. "Repair Windows files" on the Cleanup page runs both by itself.'
+           Gain = 'Damaged system files cause crashes and odd stutter. On a healthy Windows it changes nothing.'
+           Bad = 'Takes 10 to 30 minutes.'; Try = 'SFC ends with "did not find any integrity violations".'; Undo = 'Nothing to undo: only damaged files are replaced.' })
+}
+# Cooling, from free to a little money. Pairs: heading, text.
+$Global:STCoolSteps = @(
+    @('1. Free the air (free, one minute)', 'Most laptops take in air at the bottom and blow it out at the back or the sides. Play on a hard, flat surface and raise the back by 2 to 3 cm. Never play on a bed, a blanket or your lap.'),
+    @('2. Set an FPS limit (free)', 'Pictures your screen cannot show only make heat. A limit at the refresh rate, or at a number the laptop holds in a busy fight, keeps it cooler and the FPS steadier.'),
+    @('3. Let the fans turn up earlier (free)', 'Take the performance mode of the maker, or a fan curve of your own in its app, 5 to 10 degrees earlier than before. The fans get louder: one test measured 56 instead of 50 dB in performance mode. Never switch a fan off.'),
+    @('4. Clean the dust out (a can of air, twice a year)', 'Shut the laptop down, let it cool, and pull out the charger. Hold the fan blades still with a wooden toothpick, because a spinning fan can be damaged. Blow short bursts into the openings, the can upright and a hand away. No vacuum cleaner and no air compressor. Dust is the usual reason why a laptop got hotter over the years. Less of it gets in when the laptop does not stand on the floor, on carpet or on a bed.'),
+    @('5. A stand or a cooling pad (a little money)', 'A stand is enough when it lifts the back by 2 to 3 cm and leaves every opening free. Before you buy a pad, look with the check above if heat slows your laptop down. If not, save the money: in both tests that measured the FPS as well, they stayed the same. Plain pads with fans brought 0 to 12 degrees less on the processor. A pad that seals the bottom with foam made the graphics chip 9 degrees cooler, but it is loud. No opening may be covered.'),
+    @('6. New thermal paste (when the laptop got hotter over the years and cleaning did not help)', 'Old paste dries out. Let a repair shop do it, or follow a guide for your exact model, and look first what your warranty says. Some laptops use liquid metal: leave those to a shop. On a new laptop it is not worth it.'),
+    @('What is normal', 'Laptop processors are built to run hot. 85 to 95 degrees in a game is common. At their limit, 95 to 110 degrees on most models, they slow down by themselves so that nothing breaks. Never switch that protection off. NVIDIA laptop graphics hold back from about 87 degrees, some models from 75 or 80.'),
+    @('When to stop', 'The laptop switches itself off, smells burnt, a fan rattles or stands still, or the case bulges: do not go on playing. Have it looked at. A swollen battery is a fire risk.')
+)
+$Global:STTruth = @{
+    Yes = @(
+        'Lower settings and a lower resolution inside the game. Nothing else gives as many FPS.',
+        'The charger in, and the performance mode of the laptop maker on.',
+        'The game on the fast graphics chip, and the screen straight on it when the laptop has a MUX switch.',
+        'Two memory sticks instead of one, most of all with built-in graphics.',
+        'Cool air: a raised back, clean fans, an FPS limit the laptop can hold.',
+        'Nothing heavy in the background, and enough free memory.',
+        'Reflex or Anti-Lag 2 inside the game, for less input delay.',
+        'For the ping: a cable, or Wi-Fi on 5 or 6 GHz in the same room, the nearest server region, and nobody filling the line.')
+    No = @(
+        '"Game boosters", "RAM cleaners" and "FPS unlockers" from the internet. At best they do what Windows does anyway.',
+        'Registry packs with hundreds of values. Most of them do nothing, some break things, and nobody can tell you which.',
+        'Turning off Windows Update, Defender or the firewall. It gives hardly any FPS and leaves you open to attacks.',
+        'Turning off heat protection. It can destroy the laptop.',
+        'A bigger page file than the one Windows picks, or none at all.',
+        'Setting "Number of processors" in msconfig, or a game to "Realtime" priority. Windows uses all cores already, and Realtime can freeze the mouse.',
+        'Defragmenting an SSD by hand. Windows trims it by itself, about once a month while the laptop is plugged in and idle. That is enough.',
+        'Another DNS server for a lower ping. It only looks names up faster.',
+        'Tweaks that promise "0 ping". Your distance to the server decides that.')
+}
+# ----- The commands of Windows. C the command ("PS " in front: PowerShell), Say what it does, Adm needs administrator rights, Undo, Risk, Ask: it changes something.
+$Global:STCmdBook = [ordered]@{
+    'Repair' = @(
+        @{ C = 'DISM /Online /Cleanup-Image /CheckHealth'; Adm = 1; Say = 'Asks Windows if it already knows about damaged system files. Takes a few seconds.' },
+        @{ C = 'DISM /Online /Cleanup-Image /ScanHealth'; Adm = 1; Say = 'Goes through the store of system files and looks for damage. Takes a few minutes.' },
+        @{ C = 'DISM /Online /Cleanup-Image /RestoreHealth'; Adm = 1; Ask = 1; Say = 'Replaces damaged files in the store of system files with fresh ones from Windows Update. Run it before sfc /scannow. Takes 10 to 30 minutes.'; Undo = 'Not needed: only damaged files are replaced, by the original ones.'; Risk = 'Low. Leave the charger in and the laptop on until it is done.' },
+        @{ C = 'sfc /verifyonly'; Adm = 1; Say = 'Compares every system file with the original and only tells you the result. Takes 5 to 15 minutes.' },
+        @{ C = 'sfc /scannow'; Adm = 1; Ask = 1; Say = 'The same, and it replaces what is damaged. "Did not find any integrity violations" means that all is fine.'; Undo = 'Not needed: only damaged files are replaced, by the original ones.'; Risk = 'Low. System files that a theme or a mod has changed are put back to the original.' },
+        @{ C = 'DISM /Online /Cleanup-Image /AnalyzeComponentStore'; Adm = 1; Say = 'Shows how much room old versions of updates take and if cleaning them up is worth it.' },
+        @{ C = 'DISM /Online /Cleanup-Image /StartComponentCleanup'; Adm = 1; Ask = 1; Say = 'Deletes old versions of updates that newer ones have replaced. Can free a few GB. Windows does it by itself after 30 days.'; Undo = 'Cannot be undone.'; Risk = 'Low. Updates can still be uninstalled. Only the version with /ResetBase takes that away, and it is not in this list.' },
+        @{ C = 'chkdsk C: /scan'; Adm = 1; Ask = 1; Say = 'Looks for faults in the file system of drive C while Windows keeps running, and mends small ones right away. Takes a few minutes. For bigger ones it says how to repair them at the next start.'; Undo = 'Not needed.'; Risk = 'Low. If the drive itself reports faults, copy your files to another drive first.' })
+    'Drives' = @(
+        @{ C = 'PS Get-PhysicalDisk | Format-Table FriendlyName, MediaType, BusType, HealthStatus, FirmwareVersion -AutoSize'; Say = 'Every drive with its kind, health and firmware. Health should be Healthy.' },
+        @{ C = 'PS Get-PhysicalDisk | Get-StorageReliabilityCounter | Format-List DeviceId, Temperature, Wear, PowerOnHours, ReadErrorsUncorrected'; Adm = 1; Say = 'Temperature in degrees Celsius, used-up life in percent, hours in use and errors. Not every drive answers all of them.' },
+        @{ C = 'fsutil behavior query DisableDeleteNotify'; Say = 'Shows if TRIM is on. 0 means on, and that is right for an SSD.' },
+        @{ C = 'defrag C: /A /U'; Adm = 1; Say = 'Looks how the drive is laid out and says if it needs optimizing. Changes nothing.' },
+        @{ C = 'defrag C: /O /U'; Adm = 1; Ask = 1; Say = 'The same upkeep Windows does by itself, about once a month on an SSD and only while the PC is plugged in and idle: TRIM on an SSD, putting files back in one piece on a hard drive. Your files stay as they are.'; Undo = 'Nothing to undo.'; Risk = 'None. On a hard drive it can take hours.' })
+    'Drivers' = @(
+        @{ C = 'pnputil /enum-devices /problem'; Say = 'Lists devices with a problem: no driver, a wrong one or switched off. An empty list is good.' },
+        @{ C = 'pnputil /enum-drivers'; Say = 'Lists every driver that did not come with Windows, with maker, version and date.' },
+        @{ C = 'driverquery /fo table'; Say = 'Lists all drivers that are loaded or can be loaded, with their type and date.' },
+        @{ C = 'PS Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion, DriverDate, CurrentRefreshRate'; Say = 'Your graphics chips, their driver and the refresh rate each one runs.' },
+        @{ C = 'msinfo32'; Say = 'Opens System Information: model, BIOS version, memory, drivers and problems in one window.' })
+    'Network' = @(
+        @{ C = 'ipconfig /all'; Say = 'Your adapters, your address, your router (Default Gateway) and your DNS servers.' },
+        @{ C = 'ping -n 30 1.1.1.1'; Say = '30 pings to a server near you. The last lines show lost packets and the lowest, highest and average time. Lost should be 0. A big gap between lowest and highest is jitter.' },
+        @{ C = 'tracert -d 1.1.1.1'; Say = 'Every station on the way with three times. A star is a station that does not answer, and that is normal.' },
+        @{ C = 'pathping -n 1.1.1.1'; Say = 'Follows the way and measures lost packets at every station. Takes 5 minutes or more. Losses only count when the last station has them too.' },
+        @{ C = 'netsh wlan show interfaces'; Say = 'Your Wi-Fi: band, channel, signal in percent, speed and access point. Windows 11 24H2 and newer only answers while Location services are on (Settings, Privacy & security, Location). It also stays silent while the tweak "Wi-Fi: desktop apps may not search for networks" is on.' },
+        @{ C = 'netsh wlan show wlanreport'; Adm = 1; Say = 'Writes a report of the last three days of Wi-Fi: every drop with its reason. The window names the file. Open it in your browser. It stays empty while the tweak "Turn off background recording sessions" is on.' },
+        @{ C = 'PS Get-NetAdapter | Format-Table Name, InterfaceDescription, Status, LinkSpeed, DriverVersion -AutoSize'; Say = 'Every network adapter with its state, link speed and driver.' },
+        @{ C = 'netstat -e'; Say = 'What was sent and received since Windows started. "Errors" should stay at 0.' },
+        @{ C = 'netsh winsock reset'; Adm = 1; Ask = 1; Say = 'Puts the list of programs that sit between Windows and the network back to the original. Helps after a broken VPN or antivirus. Restart afterwards.'; Undo = 'Install the VPN or antivirus program again if it no longer works.'; Risk = 'VPN and antivirus programs may need to be installed again.' })
+    'DNS' = @(
+        @{ C = 'PS Get-DnsClientServerAddress -AddressFamily IPv4 | Format-Table InterfaceAlias, ServerAddresses -AutoSize'; Say = 'Which DNS servers each adapter uses.' },
+        @{ C = 'nslookup www.epicgames.com'; Say = 'Asks your DNS server for the address of a page. An error means that names cannot be looked up.' },
+        @{ C = 'nslookup www.epicgames.com 1.1.1.1'; Say = 'The same question to the server of Cloudflare. If this works and the one above does not, your own DNS server is the problem.' },
+        @{ C = 'ipconfig /displaydns'; Say = 'Shows the names Windows has looked up and still remembers.' },
+        @{ C = 'ipconfig /flushdns'; Adm = 1; Say = 'Forgets them. Helps when a page or game does not find its server after a change. It does not change your ping.'; Undo = 'Nothing to undo: Windows looks the names up again.' })
+    'Performance' = @(
+        @{ C = 'perfmon /report'; Adm = 1; Say = 'Watches the laptop for 60 seconds and writes a report on processor, memory, drive and network, with warnings.' },
+        @{ C = 'perfmon /rel'; Say = 'Opens the reliability history: every crash and every failed update on a time line. The quickest way to see since when something is wrong.' },
+        @{ C = 'resmon'; Say = 'Opens Resource Monitor: which program uses processor, drive, network and memory right now.' },
+        @{ C = "PS Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Name, Id, @{ n = 'Processor seconds'; e = { [int]`$_.CPU } }, @{ n = 'Memory MB'; e = { [int](`$_.WorkingSet64 / 1MB) } }"; Say = 'The 15 programs that used the most processor time since they started.' },
+        @{ C = "PS Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1, 2; StartTime = (Get-Date).AddDays(-7) } -MaxEvents 30 | Format-Table TimeCreated, ProviderName, Id, Message -Wrap"; Say = 'The last 30 errors Windows wrote down in the past 7 days. Single ones are normal, the same one every day is not.' },
+        @{ C = 'systeminfo'; Say = 'Windows version, start time, memory and updates as text. Takes a few seconds.' },
+        @{ C = 'mdsched.exe'; Adm = 1; Ask = 1; Say = 'Opens the Windows Memory Diagnostic. "Restart now" restarts the PC and tests the memory, for 15 to 60 minutes.'; Undo = 'Nothing to undo.'; Risk = 'The PC restarts at once. Save your work first.' })
+    'Battery' = @(
+        @{ C = 'powercfg /batteryreport /output "%TEMP%\battery.html" & start "" "%TEMP%\battery.html"'; Say = 'Opens a report on the battery: what it could hold when new, what it holds now, and how long it lasted.' },
+        @{ C = 'powercfg /energy /duration 30 /output "%TEMP%\energy.html" & start "" "%TEMP%\energy.html"'; Adm = 1; Say = 'Watches for 30 seconds what keeps the laptop from saving power. Close all programs first.' },
+        @{ C = 'powercfg /sleepstudy /output "%TEMP%\sleep.html" & start "" "%TEMP%\sleep.html"'; Adm = 1; Say = 'Shows what used the battery while the laptop slept. Only on laptops with Modern Standby.' },
+        @{ C = 'powercfg /requests'; Adm = 1; Say = 'Names the programs and drivers that keep the screen or the laptop awake right now.' },
+        @{ C = 'powercfg /lastwake'; Say = 'Says what woke the laptop the last time.' },
+        @{ C = 'powercfg /list'; Say = 'Your power plans. The one with the star is in use.' })
+    'Terminal' = @(
+        @{ C = 'wt.exe'; Say = 'Opens Windows Terminal, where Command Prompt and PowerShell run in tabs. Part of Windows 11. On Windows 10 it is free in the Microsoft Store.' },
+        @{ C = 'winget upgrade'; Say = 'Lists the programs on this PC that have a newer version. It installs nothing.' },
+        @{ C = 'winver'; Say = 'Shows your version of Windows in a small window.' },
+        @{ C = 'PS $PSVersionTable'; Say = 'Shows the version of PowerShell. Windows brings 5.1.' })
+}
+# ----- One list of steps, for the Network page and the Laptop page
+$Global:STStepWord = @{ Say = 'What to do'; Ids = 'Click the switch again. The value from before comes back.' }
+function Add-STStepRows($p, $Steps) {
+    $n = 0
+    foreach ($s in $Steps) {
+        $n++; [void]$p.Children.Add((New-STText "$n. $($s.T)" 14 'Text' 'SemiBold' -Wrap -Margin '0,14,0,0'))
+        if ($s.Cat) { [void]$p.Children.Add((New-STText "$($s.Cat)  |  Changes: $($s.Fx)" 11.5 'Accent2' -Wrap -Margin '0,3,0,0')) }
+        if ($s.Say) { [void]$p.Children.Add((New-STText $s.Say 12.5 '#DAD0E4' -Wrap -Margin '0,3,0,0')) }
+        foreach ($x in @($s.Do)) { if ($x) { [void]$p.Children.Add((New-STBullet $x)) } }
+        if ($s.Gain) { [void]$p.Children.Add((New-STText "What you gain: $($s.Gain)" 12.5 '#DAD0E4' -Wrap -Margin '0,7,0,0')) }
+        $adm = $s.Adm; if (-not $adm) { $adm = 'Not needed.'; if ($s.Ids) { $adm = 'Needed for the switches. Shadow Tweaks asks for them when it starts.' } }
+        $undo = $s.Undo; if (-not $undo) { $undo = $Global:STStepWord.Ids }
+        $rows = @(); if ($s.Fit) { $rows += , @('Works on', $s.Fit) }
+        $rows += @(@('Administrator rights', $adm), @('Downside', $s.Bad), @('How to test it', $s.Try), @('How to undo it', $undo))
+        $more = New-STRows $rows; $more.Visibility = 'Collapsed'
+        $w = New-STWrap -Margin '0,8,0,0'
+        if ($s.Ids) {
+            # Counted are the ones that are on, that are recommended for this PC, and what the step itself is about.
+            $ids = $s.Ids.Split(' '); $can = @($ids | Where-Object { $UI.State[$_] -and -not $UI.State[$_].Avail }); $on = @($can | Where-Object { $UI.State[$_].On })
+            $fit = @($can | Where-Object { $on -contains $_ -or "$($s.Tick)".Split(' ') -contains $_ -or (Test-STRec $ST.ById[$_] $ST.Hw.Code) })
+            $b = New-STButton 'Show the switches' 'Ghost' { try { Show-STApplyList ([string]$this.Tag.T) ($this.Tag.Ids.Split(' ')) -Tick ("$($this.Tag.Tick)".Split(' ')) } catch { Show-STError $_ } } $s '' '0,0,12,0'; [void]$w.Children.Add($b)
+            $say = 'None of them works on this PC right now. The button says why.'; if ($can.Count) { $say = 'None of them is recommended for this PC. Read their cards first.' }; if ($fit.Count) { $say = "$($on.Count) of $($fit.Count) on" }; $col = 'Muted'; if ($fit.Count -and $on.Count -eq $fit.Count) { $col = 'Good' }
+            $tx = New-STText $say 12 $col -Margin '0,0,12,0'; $tx.VerticalAlignment = 'Center'; [void]$w.Children.Add($tx)
+        }
+        if ($s.Go) { [void]$w.Children.Add((New-STButton $s.B 'Ghost' { try { Open-STStep ([string]$this.Tag) } catch { Show-STError $_ } } $s.Go '' '0,0,12,0')) }
+        [void]$w.Children.Add((New-STButton 'Rights, downside, test and undo' 'Link' { if ($this.Tag.Visibility -eq 'Visible') { $this.Tag.Visibility = 'Collapsed' } else { $this.Tag.Visibility = 'Visible' } } $more))
+        [void]$p.Children.Add($w); [void]$p.Children.Add($more)
+    }
+}
+# ----- The guide on the Laptop page
+$Global:STLapLevels = @{
+    'Level 1' = 'For beginners, and the most important level for low-end laptops. Every switch here can be put back.'
+    'Level 2' = 'For everyday gaming laptops. Do level 1 first.'
+    'Level 3' = 'For gaming laptops with a good graphics card and cooling. Do levels 1 and 2 first.'
+}
+function New-STLapStepCard {
+    $c = New-STCard 'Step by step' 'Start at the top. Do one step, look if it helped, then take the next one. Every step says what it changes, what it costs and how to go back.' ([string][char]0xE8FD); $UI.Spots.steps = $c
+    $now = 'Level 1'; $old = [string](Get-STUiPref).LapLevel; if ($Global:STLapSteps.Contains($old)) { $now = $old }
+    $w = New-STWrap -Margin '0,12,0,0'; foreach ($l in $Global:STLapSteps.Keys) { [void]$w.Children.Add((New-STPick $l 'lapsteps' $l ($l -eq $now) { try { Show-STLapSteps ([string]$this.Tag); Save-STUiPref @{ LapLevel = [string]$this.Tag } } catch { Show-STError $_ } })) }
+    $UI.LapPanel = New-STPanel; [void]$c.Child.Children.Add($w); [void]$c.Child.Children.Add($UI.LapPanel); $UI.LapLevel = $now; return $c
+}
+function Show-STLapSteps([string]$Level) {
+    $UI.LapLevel = $Level; $p = $UI.LapPanel; $p.Children.Clear(); $have = @($ST.Hw.Gpus | ForEach-Object { [string]$_.Vendor }) + [string]$ST.Hw.GpuVendor
+    [void]$p.Children.Add((New-STText $Global:STLapLevels[$Level] 12.5 'Muted' -Wrap -Margin '0,6,0,0'))
+    $out = @($Global:STLapSteps[$Level] | Where-Object { $_.Gpu -and $have -notcontains $_.Gpu })
+    Add-STStepRows $p @($Global:STLapSteps[$Level] | Where-Object { $out -notcontains $_ })
+    if ($out.Count) { [void]$p.Children.Add((New-STText "Left out, because this PC has no such graphics: $(@($out | ForEach-Object { $_.T }) -join ', ')." 12 'Faint' -Wrap -Margin '0,16,0,0')) }
+}
+# ----- What this laptop is, and what holds it back
+function New-STLapCheckCard {
+    $c = New-STCard 'Check my laptop' 'Charger, battery, graphics chip behind each screen, memory slots, drive, heat and the mode of the maker. Takes a few seconds and changes nothing.' ([string][char]0xE7F8); $UI.Spots.check = $c
+    $w = New-STWrap -Margin '0,12,0,0'
+    [void]$w.Children.Add((New-STButton 'Check my laptop' 'Primary' { try { Start-STLapCheck } catch { Show-STError $_ } } $null ([string][char]0xE768) '0,0,10,8'))
+    $UI.LapFix = New-STButton 'Turn on what helps' 'Ghost' { try { Show-STApplyList 'From the laptop check' @($UI.LapIds) } catch { Show-STError $_ } } $null ([string][char]0xE945) '0,0,10,8'; $UI.LapFix.Visibility = 'Collapsed'; [void]$w.Children.Add($UI.LapFix)
+    $UI.LapWeb = New-STButton 'Drivers and BIOS for this laptop' 'Ghost' { try { Open-STLapSupport } catch { Show-STError $_ } } $null ([string][char]0xE8A7) '0,0,10,8'; $UI.LapWeb.Visibility = 'Collapsed'; [void]$w.Children.Add($UI.LapWeb)
+    [void]$c.Child.Children.Add($w); $UI.LapOut = New-STPanel; [void]$c.Child.Children.Add($UI.LapOut); return $c
+}
+function Start-STLapCheck { Invoke-STCall 'Get-STLaptopCheck' @() 'Looking at your laptop...' { param($r, $err) Show-STLapCheck $r.Result $err } }
+function Show-STLapCheck($d, $err) {
+    $p = $UI.LapOut; $p.Children.Clear(); if ($err -or -not $d) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }
+    if ($d.State) { foreach ($k in @($d.State.Keys)) { $UI.State[$k] = $d.State[$k] }; Set-STState }
+    $UI.Lap = $d; [void]$p.Children.Add((New-STRows $d.Rows)); Add-STFindings $p $d.Find
+    $UI.LapIds = @($d.Ids | Where-Object { Test-STCanApply $_ }); $UI.LapFix.Visibility = 'Collapsed'; if ($UI.LapIds.Count) { $UI.LapFix.Visibility = 'Visible' }
+    $UI.LapWeb.Visibility = 'Collapsed'; if ($d.Maker -and (Get-STLapMaker $d.Maker $d.Model).Url) { $UI.LapWeb.Visibility = 'Visible' }
+}
+# The model and the serial number stay on this PC: they are only copied, so that they can be pasted into the search box of the maker.
+function Open-STLapSupport {
+    $d = $UI.Lap; if (-not $d) { return }; $m = Get-STLapMaker $d.Maker $d.Model
+    try { [System.Windows.Clipboard]::SetText($d.Model) } catch { }
+    $say = "The page of $($d.Maker) opens in your browser. The name of your laptop is copied: paste it into the search box there.`n`n$($d.Model)"
+    if ($d.Serial) { $say += "`nSerial number: $($d.Serial)" }
+    Show-STModal -Title 'Drivers and BIOS for this laptop' -Text $say -Ok 'Open the page' -Data $m.Url -OnOk { param($u) Open-STUrl $u }
+}
+# ----- Does the laptop slow itself down? A few numbers every 5 seconds, also while the game is in front.
+function New-STSlowCard {
+    $c = New-STCard 'Does your laptop slow itself down?' 'Press Start, play for 10 minutes, come back and press Stop. Shadow Tweaks writes down clock speed, temperature and power every 5 seconds. That costs your game nothing you could measure.' ([string][char]0xE9CA); $UI.Spots.heat = $c
+    $w = New-STWrap -Margin '0,12,0,0'; $UI.SlowBtn = New-STButton 'Start' 'Primary' { try { Switch-STSlow } catch { Show-STError $_ } } $null '' '0,0,14,0'; $UI.SlowBtn.MinWidth = 90; [void]$w.Children.Add($UI.SlowBtn)
+    $UI.SlowText = New-STText 'No game at hand? A benchmark that runs for 10 minutes does it as well.' 12.5 'Muted' -Wrap; $UI.SlowText.VerticalAlignment = 'Center'; [void]$w.Children.Add($UI.SlowText)
+    [void]$c.Child.Children.Add($w); $UI.SlowOut = New-STPanel; [void]$c.Child.Children.Add($UI.SlowOut); return $c
+}
+function Switch-STSlow {
+    if (-not $UI.Usage) { Start-STUsage $UI.Current }
+    if ($UI.SlowTimer) {
+        $UI.SlowTimer.Stop(); $UI.SlowTimer = $null; $UI.SlowBtn.Content = 'Start'; $list = @($UI.Usage.Rec.ToArray()); $UI.Usage.Rec = $null
+        $UI.SlowText.Text = "Recorded $([Math]::Round($list.Count * 5 / 60.0, 1)) minutes."
+        Invoke-STCall 'Get-STSlowVerdict' @(, $list) 'Looking at the numbers...' { param($r, $err) Show-STSlow $r.Result $err }; return
+    }
+    $UI.SlowOut.Children.Clear(); $UI.Usage.Rec = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList)); $UI.SlowFrom = Get-Date; $UI.SlowBtn.Content = 'Stop'
+    $UI.SlowTimer = New-Object System.Windows.Threading.DispatcherTimer; $UI.SlowTimer.Interval = [TimeSpan]::FromSeconds(5)
+    $UI.SlowTimer.Add_Tick({ try { if ($UI.Win.IsActive) { Update-STSlowText }; if (((Get-Date) - $UI.SlowFrom).TotalMinutes -ge 60) { Switch-STSlow } } catch { } })
+    $UI.SlowTimer.Start(); Update-STSlowText
+}
+function Update-STSlowText {
+    $m = ((Get-Date) - $UI.SlowFrom).TotalMinutes; $x = $null; if ($UI.Usage.Rec -and $UI.Usage.Rec.Count) { $x = $UI.Usage.Rec[$UI.Usage.Rec.Count - 1] }
+    $t = 'Recording. Start your game now.'; if ($m -ge 1) { $t = "Recording for $([Math]::Floor($m)) min. 10 minutes of play are enough." }
+    if ($x -and $x.MHz -gt 0) { $t += " Processor $([Math]::Round($x.MHz / 1000.0, 1)) GHz"; if ($x.Temp -gt 0) { $t += ", $([Math]::Round($x.Temp)) $([char]176)C" }; $t += '.' }
+    $UI.SlowText.Text = $t
+}
+function Show-STSlow($d, $err) {
+    $p = $UI.SlowOut; $p.Children.Clear(); if ($err -or -not $d) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }
+    if ($d.Rows.Count) { [void]$p.Children.Add((New-STTable @('', 'AT THE START', 'AT THE END', 'HIGHEST') $d.Rows @(230, 130, 130, 0))) }
+    Add-STFindings $p $d.Find
+}
+# ----- Cooling and fans
+function New-STCoolCard {
+    $hw = $ST.Hw; $m = Get-STLapMaker ([string]$hw.Maker)
+    $c = New-STCard 'Cooling and fans' 'A laptop holds its speed only as long as it can get rid of the heat. From free to a little money, in this order.' ([string][char]0xE9CA); $UI.Spots.cool = $c
+    if ($hw.IsLaptop -and $m.App) { foreach ($x in @(@('Info', "$(if ($m.Name) { "Your laptop is from $($m.Name). " })App: $($m.App)."), @('Info', "Performance and fans: $($m.How)"), @('Info', $(if ($m.Mux) { "Graphics mode: $($m.Mux)" })))) { if ($x[1]) { Add-STFindings $c.Child @(, $x) } } }
+    foreach ($s in $Global:STCoolSteps) { [void]$c.Child.Children.Add((New-STText $s[0] 13 'Text' 'SemiBold' -Wrap -Margin '0,12,0,0')); [void]$c.Child.Children.Add((New-STText $s[1] 12.5 '#DAD0E4' -Wrap -Margin '0,3,0,0')) }
+    if ($m.Url) { $b = New-STButton "Open the page of $($m.Name)" 'Ghost' { Open-STUrl ([string]$this.Tag) } $m.Url ([string][char]0xE8A7) '0,14,0,0'; $b.HorizontalAlignment = 'Left'; [void]$c.Child.Children.Add($b) }
+    return $c
+}
+# ----- What helps and what does not
+function New-STTruthCard {
+    $c = New-STCard 'What really helps, and what does not' 'So that you spend your time on the right things. What does not help is not in this app, or it is marked as such.' ([string][char]0xE946); $UI.Spots.truth = $c
+    foreach ($g in @(@('Helps most, in this order', $Global:STTruth.Yes, 'Good'), @('Does not help, whatever a video says', $Global:STTruth.No, 'Bad'))) {
+        [void]$c.Child.Children.Add((New-STText $g[0] 13.5 'Text' 'SemiBold' -Margin '0,14,0,0')); foreach ($x in $g[1]) { Add-STFindings $c.Child @(, @($g[2], $x)) }
+    }
+    return $c
+}
+function Add-STLaptopGuide($pg) {
+    $sec = New-STSection $pg 'Your laptop, step by step' 'From easy to expert. Everything can be measured here and put back. Nothing promises a number: how much you gain depends on the laptop.' $pg.Top -Full
+    foreach ($c in @((New-STLapCheckCard), (New-STLapStepCard), (New-STSlowCard), (New-STCoolCard), (New-STTruthCard))) { [void]$sec.Wrap.Children.Add($c) }
+    # The numbers of the switches change while the page is closed.
+    Add-STOnShow $pg { param($p) if ($UI.LapPanel) { Show-STLapSteps $UI.LapLevel }; if (-not $UI.Loaded.Lap -and $ST.Hw.IsLaptop) { $UI.Loaded.Lap = $true; Start-STLapCheck } }
+}
+
+# ---------------------------------------------------------------------------
+#  Drives (Cleanup page, 5.9)
+# ---------------------------------------------------------------------------
+function Add-STDrives($pg) {
+    $sec = New-STSection $pg 'Drives' 'Health, free space and what takes it.' -Full
+    $c = New-STCard 'Drive health' 'What each drive says about itself: wear, temperature, hours and errors. Reading it changes nothing.' ([string][char]0xEDA2); $UI.Spots.drives = $c
+    $w = New-STWrap -Margin '0,12,0,0'
+    [void]$w.Children.Add((New-STButton 'Check my drives' 'Primary' { Invoke-STCall 'Get-STDrives' @() 'Asking your drives...' { param($r, $err) Show-STDrives $r.Result $err } } $null ([string][char]0xE768) '0,0,10,8'))
+    [void]$w.Children.Add((New-STButton 'Optimize now' 'Ghost' { Show-STModal -Title 'Optimize the drives?' -Text 'Windows does its own upkeep now: on an SSD it tells the drive which blocks are free (TRIM), on a hard drive it puts files back in one piece. Windows does the same by itself while the PC is plugged in and idle: on an SSD about once a month, on a hard drive every week. An SSD needs less than a minute, a hard drive can need hours. A window shows how far it is, and you can close it at any time.' -Ok 'Start' -OnOk { param($d) Start-STCommand 'defrag /C /O /U' } } $null ([string][char]0xE945) '0,0,10,8'))
+    [void]$c.Child.Children.Add($w); $UI.DrivePanel = New-STPanel; [void]$c.Child.Children.Add($UI.DrivePanel); [void]$sec.Wrap.Children.Add($c)
+    $c2 = New-STCard "What fills drive $env:SystemDrive" 'Measures the folders of your programs, games and files and shows the biggest ones. Can take a minute or two. Nothing is deleted.' ([string][char]0xE8B7); $UI.Spots.fill = $c2
+    $b = New-STButton 'Measure' 'Primary' { Invoke-STCall 'Get-STBigFolders' @() 'Measuring your folders...' { param($r, $err) Show-STBigFolders $r.Result $err } } $null ([string][char]0xE768) '0,12,0,0'; $b.HorizontalAlignment = 'Left'
+    [void]$c2.Child.Children.Add($b); $UI.FillPanel = New-STPanel -Margin '0,8,0,0'; [void]$c2.Child.Children.Add($UI.FillPanel); [void]$sec.Wrap.Children.Add($c2)
+}
+function Show-STDrives($d, $err) {
+    $p = $UI.DrivePanel; $p.Children.Clear(); if ($err -or -not $d) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }
+    foreach ($x in @($d.Disks)) { [void]$p.Children.Add((New-STText $x.Name 14 'Text' 'SemiBold' -Wrap -Margin '0,12,0,0')); [void]$p.Children.Add((New-STRows $x.Rows)) }
+    if (@($d.Vols).Count) { [void]$p.Children.Add((New-STTable @('DRIVE', 'SIZE', 'FREE', '') @($d.Vols) @(120, 110, 110, 0))) }
+    Add-STFindings $p $d.Find
+}
+function Show-STBigFolders($d, $err) {
+    $p = $UI.FillPanel; $p.Children.Clear(); if ($err -or -not $d) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }
+    foreach ($x in @($d.List)) {
+        $l = New-Object System.Windows.Controls.DockPanel; $l.Margin = '0,5,0,0'
+        $b = New-STButton 'Open' 'Link' { $a = '"' + [string]$this.Tag + '"'; if (-not (Test-Path -LiteralPath ([string]$this.Tag) -PathType Container)) { $a = "/select,$a" }; Start-STTool 'explorer.exe' $a } $x.Path; [System.Windows.Controls.DockPanel]::SetDock($b, 'Right')
+        $s = New-STText (Format-STSize $x.Bytes) 13 'Accent2' 'SemiBold'; $s.Width = 90; [System.Windows.Controls.DockPanel]::SetDock($s, 'Left')
+        [void]$l.Children.Add($b); [void]$l.Children.Add($s); [void]$l.Children.Add((New-STText $x.Path 12.5 '#DAD0E4' -Wrap)); [void]$p.Children.Add($l)
+    }
+    if ($d.Late) { Add-STFindings $p @(, @('Info', 'The drive is slow or very full, so measuring stopped after two minutes. Some folders can be bigger than shown.')) }
+    Add-STFindings $p @(, @('Info', 'Uninstall programs and games in Settings, Apps, Installed apps, or in their launcher. Never delete folders of Windows or of a program by hand.'))
+}
+
+# ---------------------------------------------------------------------------
+#  Commands (Tools page, 5.9)
+# ---------------------------------------------------------------------------
+# Runs in a window that stays open. $Cmd comes only from the list below.
+function Start-STCommand([string]$Cmd) {
+    if ($Cmd -like 'PS *') { Start-STTool 'powershell.exe' "-NoLogo -NoProfile -NoExit -Command `"`$Host.UI.RawUI.WindowTitle = 'Shadow Tweaks'; $($Cmd.Substring(3).Replace('"', '\"'))`"" }
+    else { Start-STTool 'cmd.exe' "/c title Shadow Tweaks & $Cmd & echo. & pause" }
+}
+function Add-STCommands($pg) {
+    $sec = New-STSection $pg 'Commands of Windows' 'For everybody who wants to check it themselves. One click runs a command in its own window, or copy it and paste it into Windows Terminal, Command Prompt or PowerShell.' -Full
+    $c = New-STCard 'Safe commands, explained' 'Those marked "changes something" ask first. Shadow Tweaks runs as administrator, so the commands do too.' ([string][char]0xE756); $UI.Spots.cmds = $c
+    $w = New-STWrap -Margin '0,12,0,0'; $first = @($Global:STCmdBook.Keys)[0]
+    foreach ($l in $Global:STCmdBook.Keys) { [void]$w.Children.Add((New-STPick $l 'cmdbook' $l ($l -eq $first) { try { Show-STCommands ([string]$this.Tag) } catch { Show-STError $_ } })) }
+    $UI.CmdPanel = New-STPanel; [void]$c.Child.Children.Add($w); [void]$c.Child.Children.Add($UI.CmdPanel); Show-STCommands $first; [void]$sec.Wrap.Children.Add($c)
+}
+function Show-STCommands([string]$Kind) {
+    $p = $UI.CmdPanel; $p.Children.Clear()
+    foreach ($x in $Global:STCmdBook[$Kind]) {
+        $code = $x.C -replace '^PS '; $h = New-STText $code 13 'Text' 'SemiBold' -Wrap -Margin '0,16,0,0'; $h.FontFamily = 'Consolas, Courier New'; [void]$p.Children.Add($h)
+        [void]$p.Children.Add((New-STText $x.Say 12.5 '#DAD0E4' -Wrap -Margin '0,3,0,0'))
+        $ps = 'Command Prompt'; if ($x.C -like 'PS *') { $ps = 'PowerShell' }
+        $adm = 'not needed'; if ($x.Adm) { $adm = 'needed' }
+        if ($x.Undo) { [void]$p.Children.Add((New-STRows @(@('Where', $ps), @('Administrator rights', "$adm."), @('How to undo it', $x.Undo), @('Risk', $(if ($x.Risk) { $x.Risk } else { 'None.' }), $(if ($x.Ask) { 'Warn' }))))) }
+        else { [void]$p.Children.Add((New-STText "${ps}. Administrator rights: $adm. It only shows something, so there is no risk and nothing to undo." 12 'Faint' -Wrap -Margin '0,4,0,0')) }
+        $w = New-STWrap -Margin '0,6,0,0'
+        [void]$w.Children.Add((New-STButton $(if ($x.Ask) { 'Run (changes something)' } else { 'Run' }) 'Ghost' {
+                    $x = $this.Tag
+                    if ($x.Ask) { Show-STModal -Title 'Run this command?' -Text "$($x.C -replace '^PS ')`n`n$($x.Say)`n`nRisk: $($x.Risk)`nHow to undo it: $($x.Undo)" -Ok 'Run' -Data $x.C -OnOk { param($d) Start-STCommand $d } } else { Start-STCommand $x.C }
+                } $x '' '0,0,10,0'))
+        [void]$w.Children.Add((New-STButton 'Copy' 'Link' { try { [System.Windows.Clipboard]::SetText([string]$this.Tag); Set-STStatus 'Copied.' } catch { Set-STStatus 'Could not copy it. Try again.' } } $code))
+        [void]$p.Children.Add($w)
+    }
+}
 # Shadow Booster: closed until its own key is typed in. An admin key opens it too.
 function Add-STBooster($pg) {
     $sec = New-STSection $pg 'Shadow Booster' 'Finds the fastest route to the game server that your line allows, shows it on the map, and checks 10 things that raise your ping.' $pg.Top -Full
@@ -19107,7 +20240,7 @@ function New-STBoostLock {
     [void]$c.Child.Children.Add($r)
     $w = New-STWrap -Margin '0,12,0,0'
     $UI.BoostKey = New-Object System.Windows.Controls.TextBox
-    $UI.BoostKey.Style = Get-STRes 'Input'; $UI.BoostKey.Tag = 'Paste your Shadow Booster key here'; $UI.BoostKey.Width = 420; $UI.BoostKey.Height = 34; $UI.BoostKey.MaxLength = 4000; $UI.BoostKey.Margin = '0,0,10,8'
+    $UI.BoostKey.Style = Get-STRes 'Input'; $UI.BoostKey.Tag = 'Paste your Shadow Booster key here'; $UI.BoostKey.Width = 420; $UI.BoostKey.Height = 34; Set-STPasteAll $UI.BoostKey; $UI.BoostKey.Margin = '0,0,10,8'
     [System.Windows.Automation.AutomationProperties]::SetName($UI.BoostKey, 'Your Shadow Booster key')
     $UI.BoostKey.Add_KeyDown({ if ($_.Key -eq 'Return') { $_.Handled = $true; try { Submit-STBoostKey } catch { Show-STError $_ } } })
     [void]$w.Children.Add($UI.BoostKey)
@@ -19119,7 +20252,7 @@ function New-STBoostLock {
 function Submit-STBoostKey {
     $n = Get-STKeyNumber $UI.BoostKey.Text 'BOOST|'
     if ($n -lt 0) {
-        $UI.BoostNote.Text = 'This key does not open Shadow Booster on this PC. It has to be a Shadow Booster key that was made for the PC code above.'
+        $UI.BoostNote.Text = Get-STKeyWhy $UI.BoostKey.Text 'BOOST|'
         $UI.BoostKey.SelectAll(); [void]$UI.BoostKey.Focus(); return
     }
     try { Save-STKey 'Booster' $UI.BoostKey.Text $n } catch { Write-STLog "The booster key could not be saved: $($_.Exception.Message)" }
@@ -19687,7 +20820,7 @@ function Show-STSpecs($s) {
     $ram = $s.Ram
     $speed = ''; if ($ram.MTs) { $speed = "$($ram.MTs) MT/s"; if ($ram.Rated -gt $ram.MTs) { $speed += " (rated $($ram.Rated))" } }
     $chan = ''; $chanColor = ''
-    if ($ram.Count -eq 1) { $chan = 'Single channel (one stick)'; $chanColor = 'Warn' } elseif ($ram.Count -ge 2) { $chan = "Dual channel ($($ram.Count) sticks)"; $chanColor = 'Good' }
+    if ($ram.Type -like 'LP*') { $chan = 'Soldered to the board' } elseif ($ram.Count -eq 1) { $chan = 'Single channel (one stick)'; $chanColor = 'Warn' } elseif ($ram.Count -ge 2) { $chan = "Dual channel ($($ram.Count) sticks)"; $chanColor = 'Good' }
     $mrows = @(@('Amount', "$($ram.GB) GB $($ram.Type)"), @('Speed', $speed), @('Channels', $chan, $chanColor))
     foreach ($st2 in @($ram.Sticks | Select-Object -First 4)) { $mrows += , @($st2.Slot, ("$($st2.GB) GB $($st2.Maker) $($st2.Part)").Trim()) }
     [void]$w.Children.Add((New-STSpecCard 'Memory' ([string][char]0xE964) $mrows))
@@ -20054,7 +21187,7 @@ function Get-STHeatText {
         $t = '{0:N0} {2} now. The highest since you opened Shadow Tweaks is {1:N0} {2}, games included.' -f $u.Temp, $u.TempMax, $deg
         $l = [ShadowCpu.Chip]::Limit
         if ($l -gt 0 -and $u.Hot -ge 30) { $t += " It spent $(if ($u.Hot -ge 120) { "$([int]($u.Hot / 60)) minutes" } else { "$([int]$u.Hot) seconds" }) at its limit of $l $deg and slowed itself down there. That does not break it, but in a game it costs FPS: clean the fans and the cooler, and check that air can get in." }
-        elseif ($l -gt 0) { $t += " It slows itself down at $l $deg, so that is $(if ($u.TempMax -le $l - 10) { 'fine' } else { 'warm, but it still runs at full speed' })." }
+        elseif ($l -gt 0) { $t += " It slows itself down at $l $deg, so that is $(if ($u.TempMax -le $l - 10) { 'fine' } else { 'warm, but still below that' })." }
         return $t
     }
     if (-not $s) { return 'Looking for a reading...' }
@@ -20643,7 +21776,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/5.8";
+    public string Agent = "ShadowTweaks/5.9";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -21238,7 +22371,7 @@ function Get-STAISystem {
         if ($Global:STGuideBase) { [void]$sb.Append("Tweaks that help every game when they are recommended for the PC: $($Global:STGuideBase -join ', ').`n") }
         foreach ($g in $Global:STGameGuides) {
             [void]$sb.Append("`n## $($g.Name)`n$(Format-STAIText $g.About)`n")
-            if (@($g.Settings).Count) { [void]$sb.Append("In-game settings: $((@($g.Settings) | ForEach-Object { Format-STAIText $_ }) -join ' / ')`n") }
+            if (@($g.Settings).Count) { [void]$sb.Append("In-game settings: $((Get-STGuideLines $g | ForEach-Object { Format-STAIText $_ }) -join ' / ')`n") }
             if (@($g.Key).Count) { [void]$sb.Append("Key tweaks: $((@($g.Key) | ForEach-Object { "$($_[0]) ($(Format-STAIText $_[1]))" }) -join '; ')`n") }
             foreach ($n in @($g.Notes)) { [void]$sb.Append("Note: $(Format-STAIText $n[1])`n") }
         }
@@ -21447,7 +22580,7 @@ function Get-STAIBrief([string]$Q, [int]$Max, [string]$Before = '', [string]$Las
     $lines = New-Object System.Collections.ArrayList
     foreach ($g in @($fit.Games | Select-Object -First 2)) {
         [void]$lines.Add("`n# Game guide: $($g.Name)"); [void]$lines.Add((Format-STAIText $g.About))
-        foreach ($x in @($g.Settings)) { if ($x) { [void]$lines.Add("- In the game: $(Format-STAIText $x)") } }
+        foreach ($x in @(Get-STGuideLines $g)) { if ($x) { [void]$lines.Add("- In the game: $(Format-STAIText $x)") } }
         foreach ($x in @($g.Notes)) { if ($x) { [void]$lines.Add("- $(Format-STAIText $x[1])") } }
         foreach ($x in @($g.Key)) { if ($x) { [void]$lines.Add("- Key tweak [$($x[0])]: $(Format-STAIText $x[1])") } }
     }
@@ -23208,18 +24341,22 @@ $Global:STGuideBase = @('gamemode', 'gamedvr', 'gamesgpu', 'foreground', 'mmcssg
     'boostaggr', 'epp', 'minstate', 'coreparking', 'pcieaspm', 'throttle', 'nicpower', 'intmod', 'nvpstate', 'amdulps', 'hags', 'mouseaccel')
 $Global:STGameGuides = @(
     @{ Id = 'valorant'; Name = 'Valorant'; Exe = 'VALORANT'
-       About = 'Unreal Engine 4 on DirectX 11. Light on the graphics card, so processor speed, memory and input matter most.'
+       About = 'Unreal Engine 5 on DirectX 11. Light on the graphics card, so processor speed, memory and input matter most.'
        Settings = @(
         'Display Mode: Fullscreen, at your monitor''s native resolution.',
-        'NVIDIA Reflex Low Latency: On + Boost (NVIDIA cards).',
-        'Limit FPS Always: Off. If your FPS swings a lot, cap it at a value your PC can always hold.',
-        'Multithreaded Rendering: On.',
+        'NVIDIA Reflex Low Latency: On + Boost. AMD Radeon RX 5000 or newer: Anti-Lag 2 on.',
+        'Limit FPS Always: Off on a desktop. If your FPS swings a lot or the PC gets hot, set it a little below your average FPS, as Riot advises.',
+        'Limit FPS in Background: not very low. Riot says a low number can bring a jump and extra delay right after you switch back.',
+        'Multithreaded Rendering: On. Riot says it helps strong PCs, so try it both ways on a weak processor.',
         'Material, Texture, Detail and UI Quality: Low (Medium textures are fine with 6 GB or more of video memory).',
         'Vignette, VSync, Bloom, Distortion and Cast Shadows: Off.',
         'Anti-Aliasing: MSAA 2x or None. Anisotropic Filtering: 4x.',
         'Raw Input Buffer (General > Mouse): On, especially for 1000 Hz and faster mice.')
+       Own = @('Limit FPS Always: On, a little below your average FPS. Material, Texture, Detail and UI Quality Low, Anti-Aliasing None.',
+        'Limit FPS Always: On, at the refresh rate of your screen or below your average FPS. Textures Medium from 6 GB of video memory, MSAA 2x.',
+        'Limit FPS Always: On at the refresh rate of your screen when the laptop gets hot, Off while it is plugged in and cool. Textures Medium or High, MSAA 2x or 4x.')
        Key = @(
-        @('refresh', 'Valorant easily runs above 240 FPS, so let your monitor use its highest refresh rate.'),
+        @('refresh', 'Valorant can run above 240 FPS on a gaming PC, so let your monitor use its highest refresh rate.'),
         @('winopt', 'Lowers delay if you play in Windowed Fullscreen (Valorant runs on DirectX 11).'))
        Notes = @(
         @('Info', 'On Windows 11, Riot Vanguard needs TPM 2.0 and Secure Boot. The BIOS page shows both.'),
@@ -23228,43 +24365,52 @@ $Global:STGameGuides = @(
        About = 'Source 2 on DirectX 11. Very processor-heavy: fast memory and high, steady FPS matter more than graphics settings.'
        Settings = @(
         'Display Mode: Fullscreen.',
-        'Boost Player Contrast: Enabled.',
-        'Wait for Vertical Sync: Disabled.',
-        'NVIDIA Reflex Low Latency: Enabled or Enabled + Boost.',
-        'Multisampling Anti-Aliasing: 4x MSAA is a common choice. Lower it if your FPS is short.',
-        'Global Shadow Quality: Medium or High. Many players keep it up to see player shadows.',
-        'Shader Detail and Particle Detail: Low. Ambient Occlusion: Disabled. High Dynamic Range: Performance.',
-        'FidelityFX Super Resolution: Disabled (Highest Quality), unless your PC cannot reach your refresh rate.')
+        'Boost Player Contrast: Enabled. It costs some FPS, so turn it off on a weak PC.',
+        'V-Sync: Disabled. With G-SYNC on: V-Sync Enabled together with Reflex, as the game itself recommends.',
+        'NVIDIA Reflex Low Latency: Enabled + Boost. AMD cards: AMD Anti-Lag 2.0 Enabled.',
+        'Multisampling Anti-Aliasing Mode: 4x MSAA is a common choice. Lower it if your FPS is short.',
+        'Global Shadow Quality: Medium or High. Many players keep it up to see player shadows. Dynamic Shadows: All. Sun Only gives FPS, but Valve says it can put you at a disadvantage indoors.',
+        'Shader Detail and Particle Detail: Low. Ambient Occlusion and Parallax Occlusion Mapping: Disabled. High Dynamic Range: Performance.',
+        'FidelityFX Super Resolution: Disabled (Highest Quality), unless your PC cannot reach your refresh rate.',
+        'Maximum FPS In Menus: 64 to 120, so the lobby does not heat the PC.',
+        'Settings > Game > Telemetry > Show frame time and FPS: Always, while you test.')
+       Own = @('Maximum FPS In Game: a number it holds, at least 64. FidelityFX Super Resolution: Balanced or Performance. Multisampling: None or 2x. Model / Texture Detail: Low.',
+        'Maximum FPS In Game: the refresh rate of your screen. Multisampling: 2x or 4x. Model / Texture Detail and Global Shadow Quality: Medium.',
+        'Maximum FPS In Game: the refresh rate of your screen or more. Multisampling: 4x. Model / Texture Detail: High. Global Shadow Quality: High.')
        Key = @(
-        @('refresh', 'CS2 runs at very high FPS, so your monitor should run at its highest refresh rate.'),
+        @('refresh', 'CS2 can run at very high FPS, so your monitor should run at its highest refresh rate.'),
         @('winopt', 'Lowers delay if you play CS2 in windowed or borderless mode.'))
        Notes = @() },
     @{ Id = 'fortnite'; Name = 'Fortnite'; Exe = 'FortniteClient'
-       About = 'Unreal Engine 5. Performance mode runs on almost any PC; DirectX 12 looks better but needs a stronger one.'
+       About = 'Unreal Engine 5 on DirectX 12. The Performance mode runs on almost any PC, the DirectX 12 mode looks better but needs a stronger one. DirectX 11 is gone since April 2026.'
        Settings = @(
         'Window Mode: Fullscreen.',
-        'Rendering Mode: Performance - Lower Graphical Fidelity. It gives the most FPS and the lowest delay on every PC. DirectX 12 looks better: only for a strong PC, when looks matter more to you.',
+        'Rendering Mode: Performance. It gives the most FPS and the lowest delay on every PC. DirectX 12 looks better: only for a strong PC, when looks matter more to you.',
         'NVIDIA Reflex Low Latency: On + Boost.',
-        'Frame Rate Limit: Unlimited. If the picture tears, set it to your monitor''s refresh rate. If your FPS jumps up and down, set a number your PC can hold in a busy fight.',
+        'Frame Rate Limit: Unlimited on a desktop. If the picture tears, set it to your monitor''s refresh rate. If your FPS jumps up and down, set a number your PC can hold in a busy fight.',
         'Matchmaking Region (Game, Language and Region): your nearest place, not Auto. "Which Fortnite region is the fastest for you?" on the Network page finds it.',
         'Net Debug Stats (Game UI, HUD): On while you test. You then see your ping and your lost packets in a match.',
         'View Distance: Medium or Far. Textures: to fit your video memory. Shadows, Effects and Post Processing: Low.',
         '3D Resolution: 100%. If the FPS is still too low, go down 10% at a time, as Epic advises.',
         'Motion Blur: Off. Show FPS: On while you test.',
-        'On DirectX 12, the first matches after an update stutter while shaders are built. Judge smoothness after that.')
+        'The first matches after an update can stutter while shaders are built. Judge smoothness after that.',
+        'Epic Games Launcher, options of Fortnite: High Resolution Textures off. Epic says that saves more than 15 GB and can help performance.')
+       Own = @('3D Resolution: 75%, lower in steps if it is still too slow. Textures Low, Shadows Off, View Distance Near or Medium. Frame Rate Limit: 60, or the number it holds in a busy fight.',
+        '3D Resolution: 100%. Textures Medium, Shadows Off, the rest Low. Frame Rate Limit: the refresh rate of your screen. That keeps the laptop cooler, so it holds its speed.',
+        '3D Resolution: 100%. Textures High, Shadows Off or Low. Frame Rate Limit: the refresh rate of your screen. Unlimited only while it is plugged in and cool.')
        Key = @(, @('refresh', 'Fortnite in Performance mode can run far above 144 FPS.'))
        Notes = @(, @('Info', 'Tournaments need Secure Boot, TPM 2.0 and IOMMU (VT-d on Intel) since February 2026. Normal matches do not. The BIOS page shows if Secure Boot and the TPM are on.')) },
     @{ Id = 'apex'; Name = 'Apex Legends'; Exe = 'r5apex'
-       About = 'Source engine on DirectX 11 or 12. Fights are fast, so steady frame times matter more than looks.'
+       About = 'Source engine on DirectX 12. Fights are fast, so steady frame times matter more than looks.'
        Settings = @(
         'Display Mode: Full screen. V-Sync: Disabled.',
-        'NVIDIA Reflex: Enabled + Boost.',
+        'NVIDIA Reflex: Enabled + Boost. AMD cards: Anti-Lag 2 on.',
         'Adaptive Resolution FPS Target: 0 (off).',
         'Anti-aliasing: None or TSAA. Texture Filtering: Anisotropic 4x.',
         'Texture Streaming Budget: the level below your video memory, for example Very High (6 GB) on an 8 GB card.',
         'Ambient Occlusion, Volumetric Lighting and Dynamic Spot Shadows: Disabled. Sun Shadow Coverage and Detail: Low.',
         'Model Detail, Effects Detail and Ragdolls: Low. Impact Marks: Disabled.')
-       Key = @(@('refresh', 'Apex can run well above 144 FPS on a mid-range PC.'), @('winopt', 'Lowers delay in borderless mode when Apex runs on DirectX 11.'))
+       Key = @(, @('refresh', 'Apex can run well above 144 FPS on a mid-range PC.'))
        Notes = @() },
     @{ Id = 'cod'; Name = 'Call of Duty'; Exe = '^cod(\d+)?$|BlackOps|ModernWarfare'
        About = 'DirectX 12 and demanding. Uses a lot of video memory and processor time, and shader preloading matters.'
@@ -23289,7 +24435,7 @@ $Global:STGameGuides = @(
        Key = @(, @('refresh', 'Siege runs well above 144 FPS on most gaming PCs.'))
        Notes = @() },
     @{ Id = 'overwatch'; Name = 'Overwatch 2'; Exe = '^Overwatch$'
-       About = 'DirectX 11 and well optimized. Lower effects make fights easier to read.'
+       About = 'Runs on DirectX 11, a DirectX 12 beta exists. Well optimized. Lower effects make fights easier to read.'
        Settings = @(
         'Display Mode: Fullscreen.',
         'NVIDIA Reflex Low Latency: Enabled + Boost.',
@@ -23317,14 +24463,14 @@ $Global:STGameGuides = @(
     @{ Id = 'dota2'; Name = 'Dota 2'; Exe = '^dota2$'
        About = 'Source 2. Uses the Windows pointer, and DirectX 11 is usually the smoothest choice on Windows.'
        Settings = @(
-        'Display Mode: Exclusive Fullscreen. Rendering API: DirectX 11 (try Vulkan if you stutter on an AMD card).',
-        'Maximum frames per second: above your refresh rate. V-Sync: Off.',
+        'Display Mode: Exclusive Fullscreen. Rendering API: Direct3D 11 (try Vulkan if you stutter on an AMD card, then restart the game).',
+        'NVIDIA Reflex Low Latency: Enabled + Boost. AMD cards: AMD Anti-Lag 2.0.',
+        'Maximum frames per second allowed: above your refresh rate. V-Sync: Off.',
         'Game screen render quality: 100%.',
         'Shadows and Ambient Occlusion: Off. Ambient Creatures: Off. Effects: Low.')
        Key = @(
         @('mouseaccel', 'Dota 2 uses the Windows pointer, so Enhance pointer precision changes your clicks. This turns it off.'),
-        @('mousesens', 'Keeps the Windows pointer speed at the 1:1 step.'),
-        @('nvlowlat', 'Dota 2 has no NVIDIA Reflex, so the driver''s Low Latency Mode does that job. It can cost a few FPS.'))
+        @('mousesens', 'Keeps the Windows pointer speed at the 1:1 step.'))
        Notes = @() },
     @{ Id = 'rocketleague'; Name = 'Rocket League'; Exe = 'RocketLeague'
        About = 'Unreal Engine 3 on DirectX 11. Easy to run, so aim for the highest steady FPS.'
@@ -23340,15 +24486,18 @@ $Global:STGameGuides = @(
         @('xboxbtn', 'Stops the Xbox button on your controller from opening Game Bar in the middle of a match.'))
        Notes = @() },
     @{ Id = 'minecraft'; Name = 'Minecraft'; Exe = 'Minecraft'
-       About = 'Java Edition runs on OpenGL and is mostly limited by the processor. Mods make the biggest difference. Bedrock Edition: turn off Ray Tracing and VSync and lower the render distance.'
+       About = 'Java Edition runs on Vulkan since version 26.4 (before that on OpenGL) and is mostly limited by the processor. Mods make the biggest difference. Bedrock Edition: Graphics Mode Simple, no Ray Tracing, VSync off, lower render distance.'
        Settings = @(
-        'Install Sodium (Fabric) for much higher FPS. It keeps the normal look.',
+        'Install Sodium (Fabric or NeoForge) for higher FPS, and Lithium, FerriteCore and ModernFix with it. They keep the normal look. Easiest: the ready-made pack Fabulously Optimized. Sodium needs NVIDIA driver 536.23 or newer, and RivaTuner 7.3.4 or newer if you use MSI Afterburner.',
         'Render Distance: 8-12 chunks. Simulation Distance: 6-8.',
-        'Max Framerate: Unlimited or your refresh rate. VSync: Off.',
-        'Graphics: Fast. Clouds: Off. Smooth Lighting: Off on low-end PCs.',
+        'Max Framerate: your refresh rate on a laptop, Unlimited on a desktop. VSync: Off. With a G-SYNC or FreeSync screen: Exclusive Fullscreen On, or it does not work.',
+        'Preset: Fast (up to 1.21.10: Graphics: Fast). See-Through Leaves and Improved Transparency: Off. Clouds: Off.',
         'Entity Shadows: Off. Biome Blend: Off.',
         'Controls > Mouse Settings > Raw Input: On.',
-        'Memory in the launcher: 4 GB for normal play, 6-8 GB for big modpacks. More than that is not faster.')
+        'Memory: keep the value of the launcher. Since 26.4 that is a quarter of your memory, at most 4 GB. Only big mod packs need 6-8 GB, and only with 16 GB or more in the PC.')
+       Own = @('Preset Fast, Render Distance 8, Simulation Distance 5 or 6, Particles Minimal. Max Framerate: a number it holds.',
+        'Preset Fast, Render Distance 12, Simulation Distance 8, Particles Decreased. Max Framerate: the refresh rate of your screen.',
+        'Preset Fancy, Render Distance 12 to 16, Simulation Distance 8. Max Framerate: the refresh rate of your screen.')
        Key = @()
        Notes = @() },
     @{ Id = 'gtav'; Name = 'GTA V'; Exe = '^GTA5'
@@ -23365,19 +24514,22 @@ $Global:STGameGuides = @(
     @{ Id = 'roblox'; Name = 'Roblox'; Exe = 'RobloxPlayer'
        About = 'Runs on DirectX 11. Every experience is different, so set graphics by feel.'
        Settings = @(
-        'Graphics Mode: Manual, then lower Graphics Quality until it feels smooth.',
-        'Maximum Frame Rate (Settings): your refresh rate or higher. You do not need an FPS unlocker for this anymore.',
-        'Full Screen: On (F11).')
+        'Graphics Mode: Manual, then lower Graphics Quality until it feels smooth. Below 4 Roblox draws no shadows.',
+        'Maximum Frame Rate: the step at the refresh rate of your screen, up to 240. Roblox says more is not shown and costs power. You do not need an FPS unlocker.',
+        'Fullscreen: On (F11). Performance Stats (Shift+F5): On while you test.')
+       Own = @('Graphics Quality: 1 to 3. Maximum Frame Rate: 60, or the refresh rate of your screen if it holds it.',
+        'Graphics Quality: 4 to 7. Maximum Frame Rate: the step at the refresh rate of your screen.',
+        'Graphics Quality: 8 to 10. Maximum Frame Rate: the step at the refresh rate of your screen, at most 240.')
        Key = @(
         @('mouseaccel', 'Roblox follows the Windows pointer settings, so this keeps camera and aim movement consistent.'),
         @('winopt', 'Lowers delay in windowed and borderless mode (DirectX 11).'),
         @('nvlowlat', 'Roblox has no NVIDIA Reflex, so the driver''s Low Latency Mode does that job. It can cost a few FPS.'))
-       Notes = @() },
+       Notes = @(, @('Info', 'FastFlag packs do nothing any more: since September 2025 Roblox only accepts flags from its own list.')) },
     @{ Id = 'rivals'; Name = 'Marvel Rivals'; Exe = 'Marvel'
        About = 'Unreal Engine 5 and demanding. Upscaling helps a lot on mid-range PCs.'
        Settings = @(
         'Display Mode: Fullscreen. V-Sync: Off.',
-        'NVIDIA Reflex Low Latency: On + Boost.',
+        'NVIDIA Reflex Low Latency: On + Boost. AMD cards: Anti-Lag 2 on.',
         'Super Resolution: DLSS, FSR or XeSS Quality or Balanced. Frame Generation: Off for the lowest delay.',
         'Global Illumination and Reflections: Low or Off. Shadows: Low.',
         'Effects and Foliage: Low. Model Detail: Medium.',
@@ -23398,7 +24550,7 @@ $Global:STGameGuides = @(
        About = 'Unreal Engine 5 with destructible maps. Global illumination is the setting that costs the most.'
        Settings = @(
         'Window Mode: Fullscreen. V-Sync: Off.',
-        'NVIDIA Reflex: On + Boost.',
+        'NVIDIA Reflex: On + Boost. AMD cards: Anti-Lag 2 on.',
         'Upscaling: DLSS, FSR or XeSS Quality on mid-range cards. Frame Generation: Off for the lowest delay.',
         'RTX Global Illumination: Static (Dynamic costs a lot of FPS).',
         'Texture Quality: to fit your video memory. Effects and Volumetric Clouds: Low.',
@@ -23417,6 +24569,15 @@ $Global:STGameGuides = @(
        Key = @(@('pagingexec', 'Battlefield uses a lot of memory. With 16 GB or more, Windows keeps its own code in memory.'), @('hags', 'Needed only if you use DLSS Frame Generation.'))
        Notes = @(, @('Info', 'Battlefield 6 needs Secure Boot turned on for its anti-cheat. The BIOS page shows it.')) }
 )
+# In-game settings for this PC. A laptop gets one line more, for its kind of graphics: 0 = weak or built-in, 1 = middle, 2 = 8 GB and a fast screen.
+# Boost costs power and some FPS, so a laptop starts with On.
+function Get-STGuideLines($g) {
+    if (-not $ST.Hw.IsLaptop) { return @($g.Settings) }
+    $k = 1; if (Test-STWeakGfx) { $k = 0 } elseif ($ST.Hw.Vram -ge 8 -and (Get-STTopHz) -ge 120) { $k = 2 }
+    $l = @(); if ($g.Own) { $l += "Your laptop has $(@('weak', 'middle', 'strong')[$k]) graphics. $(@($g.Own)[$k])" }
+    foreach ($x in @($g.Settings)) { $l += $x -replace '(On|Enabled) \+ Boost', '$1 (add + Boost only while plugged in and cool)' }
+    return $l
+}
 # A tweak fits a guide if this PC can use it and it is not limited to bigger PCs (RecIf).
 function Test-STGuideFits([string]$Id) {
     $t = $ST.ById[$Id]
@@ -23490,7 +24651,7 @@ function Show-STGuide([string]$Id) {
     foreach ($i in 0, 1) { $cd = New-Object System.Windows.Controls.ColumnDefinition; $cd.Width = '*'; [void]$cols.ColumnDefinitions.Add($cd) }
     $left = New-STPanel -Margin '0,0,18,0'
     [void]$left.Children.Add((New-STText 'IN-GAME SETTINGS' 10.5 'Faint' 'SemiBold' -Margin '0,8,0,0'))
-    foreach ($line in $g.Settings) { [void]$left.Children.Add((New-STBullet $line)) }
+    foreach ($line in @(Get-STGuideLines $g)) { [void]$left.Children.Add((New-STBullet $line)) }
     [void]$cols.Children.Add($left)
     $right = New-STPanel
     [System.Windows.Controls.Grid]::SetColumn($right, 1)
@@ -24057,7 +25218,7 @@ function Step-STSnapshot {
 # ----- Keys -----
 # An admin key opens the app on any PC. There are four, and none is in this file, only a fingerprint of each that is slow to make (PBKDF2).
 # Every other key is a signature (RSA) of one PC code, so it opens the app on that PC only. This file can check keys, but nothing in it can make one:
-# that takes the private half of the signing pair, which is only in the app Shadow Keys. A key has 410 letters. Those from before version 5.6 have 205 and a pair of their own.
+# that takes the private half of the signing pair, which is only in the app Shadow Keys. A key has 205 letters. There is a second pair for keys of 410 letters, which a few people got.
 # shortcut: checked on this PC only, so someone who edits this script can take the check out; a key server is needed to change that.
 $Global:STSignPublic = @{ 205 = '<RSAKeyValue><Modulus>w8016YhPoSeZ3V1euRsnrmMB3r6h9y0K6JxWjNM0CsCTzSIdj5qoBzGDkO9iXOCXCUilFu8ahcoqAAqKVSlM3GA1MBlWDg75jcCJk+SZ13skNw9NLgAs2t5uPoTfjY0iV2EfCWoAP8ZzQZ9tXJlSQAvac9zxOf/Scn+ZCNIcAVs=</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'; 410 = '<RSAKeyValue><Modulus>r68zNxfmJnOf6ZkwMPuYN/A7SXpP/G6rRgj6Bd0egyx+VEehEn3wFM+U8th2xiIaNXC9AH1cMv9eAD8uMWdVtPhxPtQgFr+aJDU8ooI8LO5aCp93gRRpOvGVtyJAaGeERZ0j4mTe91+ROTFb+u0g5GhZyShOj5CWAhy6xWAfEzqIGRaaBpbgCHIJHCkiebd09f8vcmruLnTqc2uCxQ2H61OKNqpU70ATlcu64Isqm8i1AnFQw942o/5T3/Cl11VdNZi6uijSYO3s2uek2wqm65Sr5/LzalsZrx5CTov5CBD6QIuSkt4UnccYVjJEa1cjJRYtxnKNA7OmVDXV6Nwc+w==</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>' }
 $Global:STAdminMarks = @('siOT4nIomyhoFqg4LgXWNQ==', 'zm+dqy4HfYB0YzwaSoEL8qi3ZpLOhKuyZfYynKsiPwE=', 'rQl7KPp372tjHBgDxQQMb5/BrD1++mXDROuTUst60Ec=', 'ZztnBIqWa7V+ExUSPaTkXEy849lahgJCcC2Llbtxb1Y=', '6gyqs2qRMyC417t2Qr+yB7Nor7l8pRBAYN7L1B3Ydqo=')
@@ -24097,27 +25258,47 @@ function Get-STAdminMark([string]$Key) {
     try { return 'ADMIN:' + [Convert]::ToBase64String($kdf.GetBytes(32)) } finally { $kdf.Dispose() }
 }
 function Test-STAdminMark([string]$Mark) { return ($Mark -clike 'ADMIN:*' -and $Global:STAdminMarks -ccontains [Convert]::ToBase64String((Get-STSha $Mark))) }
-# The key may stand in the middle of a message. When its letters are broken up, everything else between them is left out.
+# The keys in a text, one by one. A key may stand in the middle of a message, or in a list with the keys of others. When its letters are broken up, everything else between them is left out.
 function Get-STKeyText([string]$Key) {
     $t = $Key.ToUpperInvariant()
-    foreach ($gap in '', '[\s-]*') { $k = [regex]::Match($t, "(?<![A-Z0-9])((?:[A-Z2-7]$gap){410}|(?:[A-Z2-7]$gap){205})(?![A-Z0-9])").Value -creplace '[\s-]', ''; if ($k) { return $k } }
-    return ''
+    foreach ($gap in '', '[\s-]*') { $l = @([regex]::Matches($t, "(?<![A-Z0-9])((?:[A-Z2-7]$gap){410}|(?:[A-Z2-7]$gap){205})(?![A-Z0-9])") | ForEach-Object { $_.Value -creplace '[\s-]', '' }); if ($l.Count) { return $l } }
+    $k = $t -creplace '[^A-Z0-9]', ''; if ($k -cmatch '^([A-Z2-7]{205}){1,2}$') { return $k }
 }
-# 0 for an admin key, 1 for a key that was made for this PC, -1 for anything else. Shadow Booster has keys of its own: For is BOOST| there.
+# 0 for an admin key, 1 for a key that was made for this PC (it is in $Global:STKeyFit then), -1 for anything else. Shadow Booster has keys of its own: For is BOOST| there.
 function Get-STKeyNumber([string]$Key, [string]$For = '') {
-    $k = Get-STKeyText $Key; if (-not $k) { $k = $Key.ToUpperInvariant() -creplace '[^A-Z0-9]', '' }
-    $pub = $Global:STSignPublic[$k.Length]
-    if (-not $pub -or $k -cmatch '[^A-Z2-7]') { if ($k.Length -ge 8 -and (Test-STAdminMark (Get-STAdminMark $k))) { return 0 }; return -1 }
-    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
-    try {
-        $rsa.FromXmlString($pub)
-        if ($rsa.VerifyData([Text.Encoding]::ASCII.GetBytes($For + (Get-STPcCode)), 'SHA256', (ConvertFrom-STLetters $k))) { return 1 }
-    } finally { $rsa.Dispose() }
+    $l = @(Get-STKeyText $Key)
+    if (-not $l.Count) { $k = $Key.ToUpperInvariant() -creplace '[^A-Z0-9]', ''; if ($k.Length -ge 8 -and (Test-STAdminMark (Get-STAdminMark $k))) { return 0 }; return -1 }
+    $want = [Text.Encoding]::ASCII.GetBytes($For + (Get-STPcCode))
+    foreach ($k in $l) {
+        $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+        try { $rsa.FromXmlString($Global:STSignPublic[$k.Length]); if ($rsa.VerifyData($want, 'SHA256', (ConvertFrom-STLetters $k))) { $Global:STKeyFit = $k; return 1 } } finally { $rsa.Dispose() }
+    }
     return -1
+}
+# What is wrong with a text that opened nothing. For: what it should have opened, as above.
+function Get-STKeyWhy([string]$Text, [string]$For = '') {
+    $pc = Get-STPcCode; $what, $other, $alt = 'Shadow Tweaks', 'Shadow Booster', 'BOOST|'; if ($For) { $what, $other, $alt = $other, $what, '' }
+    $codes = @([regex]::Matches($Text.ToUpperInvariant(), '\bHW(-[A-Z2-7]{4}){3}\b') | ForEach-Object { $_.Value } | Select-Object -Unique)
+    if (-not @(Get-STKeyText $Text).Count) {
+        if ($Text -match '\bKBM-') { return "This is a key for Shadow Tweaks KBM, which is another app. $what needs a key of its own: send the PC code $pc to the person you got it from." }
+        if ($codes.Count) { return "This is only a PC code. The key is a line of 205 letters: copy that line, or the whole message, and paste it again. No key yet? Send your PC code to the person you got Shadow Tweaks from." }
+        return "This is not a whole key. A key is one line of 205 letters, and this text has $(($Text -replace '[^A-Za-z0-9]', '').Length). Copy the whole line and paste it again. Short keys from before version 4.0 no longer work."
+    }
+    if ((Get-STKeyNumber $Text $alt) -eq 1) { return "This is a key for $other. $what needs another one: ask for a $what key." }
+    if ($codes.Count -eq 1 -and $codes[0] -ne $pc) { return "This key was made for $($codes[0]), but this PC has the code $pc. Ask for a key for this code." }
+    return "This key was made for another PC. Copy the PC code $pc, send it to the person you got Shadow Tweaks from and ask for a new key. A new mainboard or a new Windows drive changes the code."
+}
+# A box of one line drops everything behind the first line of what is pasted. Here all of it stays, in one line, so the key may stand anywhere in the message.
+function Set-STPasteAll($Box) {
+    $Box.MaxLength = 50000
+    [System.Windows.DataObject]::AddPastingHandler($Box, [System.Windows.DataObjectPastingEventHandler]{
+        param($s, $e)
+        try { $t = [string]$e.SourceDataObject.GetData([System.Windows.DataFormats]::UnicodeText, $true); if ($t) { $d = New-Object System.Windows.DataObject; $d.SetText(($t -replace '\s+', ' ')); $e.DataObject = $d } } catch { }
+    })
 }
 # Keeps a right key for the next start, locked for this Windows user.
 function Save-STKey([string]$Slot, [string]$Key, [int]$Number) {
-    if ($Number -eq 0) { $Key = Get-STAdminMark $Key }
+    if ($Number -eq 0) { $Key = Get-STAdminMark $Key } else { $Key = $Global:STKeyFit }
     Set-STAIValue $Slot (Protect-STText $Key)
 }
 # The number of the saved key. It is checked again at every start.
@@ -24129,11 +25310,10 @@ function Get-STSavedKey([string]$Slot, [string]$For = '') {
     if ($n -eq 0) { try { Save-STKey $Slot $k 0 } catch { Write-STLog "The saved key could not be replaced: $($_.Exception.Message)" } }
     return $n
 }
-$Global:STKeyNoFit = 'does not fit this PC. A key works only with the mainboard and the Windows drive it was made for, and keys from before version 4.0 no longer work. Send your PC code to the person you got Shadow Tweaks from.'
 function Submit-STKey {
     $n = Get-STKeyNumber $UI.KeyBox.Text
     if ($n -lt 0) {
-        $UI.KeyNote.Text = "This key $($Global:STKeyNoFit)"
+        $UI.KeyNote.Text = Get-STKeyWhy $UI.KeyBox.Text
         $UI.KeyNote.Visibility = 'Visible'
         $UI.KeyBox.SelectAll(); [void]$UI.KeyBox.Focus()
         return
@@ -24163,11 +25343,11 @@ function Show-STKeyWindow([bool]$Saved) {
     $UI.KeyBox = New-Object System.Windows.Controls.TextBox
     $UI.KeyBox.Style = Get-STRes 'Input'
     $UI.KeyBox.Tag = 'Paste your key here'
-    $UI.KeyBox.FontSize = 14; $UI.KeyBox.MaxLength = 4000
+    $UI.KeyBox.FontSize = 14; Set-STPasteAll $UI.KeyBox
     [System.Windows.Automation.AutomationProperties]::SetName($UI.KeyBox, 'Your key')
     [void]$sp.Children.Add($UI.KeyBox)
     $UI.KeyNote = New-STText '' 13 '#FF8FA3' -Wrap -Margin '0,10,0,0'
-    $UI.KeyNote.Visibility = 'Collapsed'; if ($Saved) { $UI.KeyNote.Text = "The key saved on this PC $($Global:STKeyNoFit)"; $UI.KeyNote.Visibility = 'Visible' }
+    $UI.KeyNote.Visibility = 'Collapsed'; if ($Saved) { $UI.KeyNote.Text = 'The key saved on this PC does not fit this PC any more. A new mainboard or a new Windows drive changes the PC code. Send the code above to the person you got Shadow Tweaks from.'; $UI.KeyNote.Visibility = 'Visible' }
     [void]$sp.Children.Add($UI.KeyNote)
     $row = New-STPanel 'Horizontal' -Margin '0,18,0,0'
     $ok = New-STButton 'Open Shadow Tweaks' 'Primary' { try { Submit-STKey } catch { $UI.KeyNote.Text = $_.Exception.Message; $UI.KeyNote.Visibility = 'Visible' } } $null '' '0,0,10,0'
