@@ -1,5 +1,5 @@
 ﻿<#
-    Shadow Tweaks 5.9
+    Shadow Tweaks 6.0
     A purple-and-black tweak panel for gaming PCs and laptops (low, mid and high end).
 
     Every change is backed up before it is made and can be turned off again from
@@ -1251,7 +1251,7 @@ public static class ShadowInput
 # ---------------------------------------------------------------------------
 $STDataDir = $env:SHADOW_DATA
 if (-not $STDataDir) { $STDataDir = Join-Path $env:ProgramData 'ShadowTweaks' }
-$Global:ST = @{ App = 'Shadow Tweaks'; Version = '5.9'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
+$Global:ST = @{ App = 'Shadow Tweaks'; Version = '6.0'; Data = $STDataDir; Store = $null; Cache = @{}; Hw = $null
     Tweaks = (New-Object System.Collections.ArrayList); ById = @{}
     Problems = (New-Object System.Collections.ArrayList); Partly = (New-Object System.Collections.ArrayList); NicNow = @{}; NicDirty = @{} }
 
@@ -4945,6 +4945,42 @@ public static class ShadowNvDrs {
         if (p == IntPtr.Zero) throw new Exception("NVAPI function " + id.ToString("X8") + " is missing");
         return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
     }
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int FFind(IntPtr s, IntPtr name, out IntPtr p, IntPtr app);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int FNew(IntPtr s, IntPtr what, out IntPtr p);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int F2(IntPtr s, IntPtr p);
+    const int AppSize = 20492, AppVer = 0x0004500C, ProfSize = 4116, ProfVer = 0x00011014;
+    // Empty memory with a version number and a text in it. Never freed: this process ends right after.
+    static IntPtr Mem(int size, int ver, int at, string text) {
+        IntPtr b = Marshal.AllocHGlobal(size);
+        Marshal.Copy(new byte[size], 0, b, size);
+        if (ver != 0) Marshal.WriteInt32(b, 0, ver);
+        if (text.Length > 2047) throw new Exception("the path of this game is too long");
+        Marshal.Copy(text.ToCharArray(), 0, new IntPtr(b.ToInt64() + at), text.Length);
+        return b;
+    }
+    static void Must(int st, string what) { if (st != 0) throw new Exception(what + " (error " + st + ")"); }
+    static string Ours(string exe) { return "Shadow Tweaks " + exe.Substring(exe.LastIndexOf('/') + 1); }
+    // The profile the driver uses for this game. With "make" a new one when there is none. "app" gets the game's entry.
+    static IntPtr Game(IntPtr s, string exe, bool make, IntPtr app) {
+        IntPtr p;
+        int st = Fn<FFind>(0xEEE566B2)(s, Mem(4096, 0, 0, exe), out p, app);
+        if (st == 0) return p;
+        if (st != -166) Must(st, "The driver could not look up this game");
+        if (!make) return IntPtr.Zero;
+        st = Fn<FNew>(0xCC176068)(s, Mem(ProfSize, ProfVer, 4, Ours(exe)), out p);
+        if (st == -164) st = Fn<FNew>(0x7E4A9A0B)(s, Mem(4096, 0, 0, Ours(exe)), out p);
+        Must(st, "The driver did not make a profile for this game");
+        Must(Fn<FSet>(0x4347A9DE)(s, p, Mem(AppSize, AppVer, 8, exe)), "The driver did not take this game into its profile");
+        return p;
+    }
+    // After an undo: our own profile goes away again, but only when no setting is left in it.
+    static void Drop(IntPtr s, IntPtr p, string exe, IntPtr app) {
+        IntPtr i = Mem(ProfSize, ProfVer, 0, "");
+        Must(Fn<FSet>(0x61CD6FD6)(s, p, i), "The driver did not show the profile of this game");
+        if (Marshal.PtrToStringUni(new IntPtr(i.ToInt64() + 4)) != Ours(exe) || Marshal.ReadInt32(i, 4104) != 0 || Marshal.ReadInt32(i, 4112) != 0) return;
+        Must(Fn<FSet>(0xC5EA85A1)(s, p, app), "The driver did not take this game out of its profile");
+        if (Marshal.ReadInt32(i, 4108) <= 1) Must(Fn<F2>(0x17093206)(s, p), "The driver did not remove the profile of this game");
+    }
     // NVDRS_SETTING version 1: 12320 bytes. Offsets: id 4100, type 4104, predefined flag 4112, current value 8220.
     const int Size = 12320;
     static void Clear(IntPtr b) { Marshal.Copy(new byte[Size], 0, b, Size); }
@@ -4959,21 +4995,29 @@ public static class ShadowNvDrs {
         try {
             st = Fn<F1>(0x375DBD6B)(s);
             if (st != 0) return "e:Could not load the driver settings (error " + st + ")";
-            IntPtr prof;
-            st = Fn<FBase>(0xDA8466A0)(s, out prof);
-            if (st != 0) return "e:No global profile (error " + st + ")";
+            IntPtr prof, app = IntPtr.Zero;
+            string exe = null;
+            if (ops.StartsWith("p:")) {
+                exe = Encoding.UTF8.GetString(Convert.FromBase64String(ops.Split(';')[0].Substring(2))).Replace('\\', '/');
+                app = Mem(AppSize, AppVer, 0, "");
+                prof = Game(s, exe, ops.Contains(";s:"), app);
+            } else {
+                st = Fn<FBase>(0xDA8466A0)(s, out prof);
+                if (st != 0) return "e:No global profile (error " + st + ")";
+            }
             FGet get = Fn<FGet>(0x73BF8338);
             FSet set = Fn<FSet>(0x577DD202);
             FDel del = Fn<FDel>(0xE4A26362);
             bool dirty = false;
             foreach (string op in ops.Split(';')) {
                 string[] a = op.Split(':');
-                if (a.Length < 2) continue;
+                if (a.Length < 2 || a[0] == "p") continue;
                 uint id = Convert.ToUInt32(a[1], 16);
                 if (a[0] == "g") {
                     Clear(buf);
                     Marshal.WriteInt32(buf, 0, Size | (1 << 16));
-                    st = get(s, prof, id, buf);
+                    st = prof == IntPtr.Zero ? -160 : get(s, prof, id, buf);
+                    if (st == 0 && exe != null && Marshal.ReadInt32(buf, 4108) != 0) st = -160;
                     string v;
                     if (st == -160) v = "~absent~";
                     else if (st != 0) v = "~err" + st;
@@ -4989,7 +5033,7 @@ public static class ShadowNvDrs {
                     sb.Append("s:" + a[1] + "=" + st + "\n");
                     if (st == 0) dirty = true;
                 } else if (a[0] == "d") {
-                    st = del(s, prof, id);
+                    st = prof == IntPtr.Zero ? -160 : del(s, prof, id);
                     if (st == -160) st = 0;
                     sb.Append("d:" + a[1] + "=" + st + "\n");
                     if (st == 0) dirty = true;
@@ -5000,7 +5044,9 @@ public static class ShadowNvDrs {
                     sb.Append("v:" + a[1] + "=" + (ok ? b[1] & 31 : -1) + "\n");
                 }
             }
+            if (dirty && exe != null && prof != IntPtr.Zero && !ops.Contains(";s:")) Drop(s, prof, exe, app);
             if (dirty) sb.Append("save=" + Fn<F1>(0xFCBC7E14)(s) + "\n");
+        } catch (Exception x) { return "e:" + x.Message;
         } finally {
             Marshal.FreeHGlobal(buf);
             try { Fn<F1>(0xDAD9CFF8)(s); } catch { }
@@ -5011,7 +5057,7 @@ public static class ShadowNvDrs {
 '@
 # Ops: "g:ID" reads, "s:ID:VALUE" sets, "d:ID" puts the driver default back. IDs are 8 hex digits. "v:NUMBER" asks about G-SYNC on that screen.
 function Invoke-STNvDrs([string]$Ops) {
-    if ($Ops -notmatch '^[gsd]:[0-9A-F]{8}(:\d+)?(;([gsd]:[0-9A-F]{8}(:\d+)?|v:\d{1,2}))*$') { throw "Bad NVIDIA settings request: $Ops" }
+    if ($Ops -notmatch '^(p:[A-Za-z0-9+/]{4,}={0,2};)?[gsd]:[0-9A-F]{8}(:\d+)?(;([gsd]:[0-9A-F]{8}(:\d+)?|v:\d{1,2}))*$') { throw "Bad NVIDIA settings request: $Ops" }
     $exe = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $body = "`$ErrorActionPreference = 'Stop'`r`ntry {`r`nAdd-Type -IgnoreWarnings -TypeDefinition @'`r`n" + $Global:STNvCode + "`r`n'@`r`n[Console]::Out.Write([ShadowNvDrs]::Run('" + $Ops + "'))`r`n} catch { [Console]::Out.Write('e:' + `$_.Exception.Message) }"
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -8813,6 +8859,7 @@ function Get-STTryNot($t, $Nic) {
 function Stop-STLeft {
     if (-not $ST.Hw.IsAdmin) { return }
     if (Test-Path -LiteralPath (Join-Path $ST.Data 'who.etl')) { Stop-STWho }
+    $x = Join-Path $ST.Data 'frames.etl'; if (Test-Path -LiteralPath $x) { try { [void](Invoke-STTool 'logman.exe' 'stop ShadowFrames -ets') } catch { }; Remove-Item -LiteralPath $x -Force -ErrorAction SilentlyContinue }
     $x = $ST.Store['try']; if (-not $x) { return }
     # The note stays when this fails, for example because a USB adapter is not plugged in yet. After three starts it is given up.
     $x['N'] = 1 + [int]$x['N']; if ($x['N'] -ge 3) { [void]$ST.Store.Remove('try') }; Save-STStore
@@ -9686,12 +9733,15 @@ function Set-STStartupItem([string]$Key, [bool]$Enable) {
     Write-STLog "STARTUP $Key -> $Enable"
 }
 function Restore-STStartup {
+    $left = @()
     foreach ($k in @($ST.Store.startup.Keys)) {
         $b = $ST.Store.startup[$k]
-        if ($b.V -is [string]) { Remove-STReg $b.Approved $b.Name } elseif ($b.V -is [int]) { Set-STReg $b.Approved $b.Name 'DWord' $b.V } else { Set-STReg $b.Approved $b.Name 'Binary' ([byte[]]@($b.V)) }
-        $ST.Store.startup.Remove($k)
+        try {
+            if ($b.Task) { $t = Get-STTask $b.Task; if ($t) { $t.Enabled = [bool]$b.V } } elseif ($b.V -is [string]) { Remove-STReg $b.Approved $b.Name } elseif ($b.V -is [int]) { Set-STReg $b.Approved $b.Name 'DWord' $b.V } else { Set-STReg $b.Approved $b.Name 'Binary' ([byte[]]@($b.V)) }
+            $ST.Store.startup.Remove($k)
+        } catch { $left += "$(@($k -split '\|', 2)[1]) ($(Get-STWhy $_))" }
     }
-    Save-STStore
+    Save-STStore; if ($left.Count) { throw ($left -join '; ') }
 }
 
 # ---------------------------------------------------------------------------
@@ -10600,6 +10650,7 @@ function Undo-STAll {
     Set-STProgress 'Restoring game settings, startup apps and DNS...'
     foreach ($g in @($ST.Store.games.Keys)) { try { Reset-STGameOptions $g } catch { [void]$errors.Add("$($ST.Store.games[$g].Name): $($_.Exception.Message)") } }
     foreach ($x in @(Restore-STGfx)) { if ($x) { [void]$errors.Add([string]$x) } }
+    try { Undo-STNvGames } catch { [void]$errors.Add("NVIDIA settings of single games: $($_.Exception.Message)") }
     try { Restore-STStartup } catch { [void]$errors.Add("Startup apps: $($_.Exception.Message)") }
     try { Restore-STDns } catch { [void]$errors.Add("DNS: $($_.Exception.Message)") }
     try { Stop-STBoost } catch { [void]$errors.Add("Shadow Booster: $($_.Exception.Message)") }
@@ -11332,13 +11383,15 @@ function Get-STLapFacts {
     # On the charger Windows' own question always says no, only this note is right (Windows 11 24H2 and newer).
     $x = (Get-STReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'EnergySaverState').Value; $f.Saver = $x -eq 1 -or ($null -eq $x -and [ShadowNative]::Saver()); $f.SaverRule = (Get-STReg 'HKLM:\Software\Policies\Microsoft\Power\EnergySaver' 'EnableEnergySaver').Value -eq 1
     $f.Weak = Get-STWeakCharger
+    [void]$ST.Cache.Remove('NvPower'); $f.Watt = @(Get-STNvPower)[0]
     $f.Screens = @(try { Get-STMonitors } catch { })
     # Memory: sticks, slots and how much the laptop takes. Types 27 to 30 and 35 are the low-power kinds, which are soldered to the board.
-    $f.Ram = @{ Sticks = 0; Slots = 0; MaxGB = 0; Soldered = $false; Mix = $false }
+    $f.Ram = @{ Sticks = 0; Slots = 0; MaxGB = 0; Soldered = $false; Mix = $false; Parts = @() }
     try {
         $m = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop); $f.Ram.Sticks = $m.Count
         $f.Ram.Soldered = [bool]@($m | Where-Object { [int]$_.SMBIOSMemoryType -in 27, 28, 29, 30, 35 }).Count
         $f.Ram.Mix = @($m | ForEach-Object { [long]$_.Capacity } | Select-Object -Unique).Count -gt 1
+        $f.Ram.Parts = @($m | ForEach-Object { @{ Slot = "$($_.DeviceLocator)".Trim(); GB = [int]([double]$_.Capacity / 1GB); Part = "$($_.Manufacturer) $($_.PartNumber)".Trim() -replace '\s+', ' '; Label = [int]$_.Speed; Now = [int]$_.ConfiguredClockSpeed } })
         $a = @(Get-CimInstance Win32_PhysicalMemoryArray -ErrorAction Stop); $f.Ram.Slots = [int]($a | Measure-Object -Property MemoryDevices -Sum).Sum
         $kb = [double]($a | Measure-Object -Property MaxCapacityEx -Sum).Sum; if ($kb -le 0) { $kb = [double]($a | Measure-Object -Property MaxCapacity -Sum).Sum }; $f.Ram.MaxGB = [int]($kb / 1MB)
     } catch { }
@@ -11387,10 +11440,18 @@ function Get-STLapSay($f) {
             else { & $say 'Info' "The laptop screen hangs on the built-in graphics, so every picture takes a detour. If the app of the maker or the BIOS has a MUX switch, Discrete GPU or Ultimate, use it for games.$(if ($f.MuxHint) { " On your laptop: $($f.MuxHint)" })" }
         } elseif ($own -and $dg -contains $s.Adapter) { & $say 'Good' 'The laptop screen hangs straight on the graphics card. That is the fastest way.' }
     }
+    # The power of the graphics chip. The same chip gets 60 watts in one laptop and 150 in another.
+    if ($f.Watt -and $f.Watt.Max -ge 30) {
+        & $row 'Graphics power' "$([int]$f.Watt.Now) watts now, at most $([int]$f.Watt.Max)"
+        if ($hw.IsLaptop -and $f.Watt.Now -lt 0.8 * $f.Watt.Max) { & $say 'Info' "The graphics chip may use $([int]$f.Watt.Now) watts right now, and this laptop allows up to $([int]$f.Watt.Max). Plug the charger in, turn the performance mode on, and look again." }
+    }
     # Memory
     $r = $f.Ram; $t = "$($hw.RamGB) GB $($hw.RamType)"; if ($hw.RamMTs -gt 0) { $t += " at $($hw.RamMTs) MT/s" }
     if ($r.Soldered) { $t += ', soldered to the board' } elseif ($r.Sticks -gt 0) { $t += ", $($r.Sticks) stick$(if ($r.Sticks -ne 1) { 's' })"; }
     if ($r.MaxGB -ge $hw.RamGB -and $r.MaxGB -le 512 -and -not $r.Soldered) { $t += ". The BIOS names $($r.MaxGB) GB as the most" }; & $row 'Memory' $t
+    # Every stick by name: two that do not match run at the speed of the slower one.
+    if (-not $r.Soldered) { foreach ($x in @($r.Parts)) { & $row $(if ($x.Slot) { "Memory in $($x.Slot)" } else { 'Memory stick' }) "$($x.GB) GB $($x.Part)$(if ($x.Label -gt 0) { ", made for $($x.Label) MT/s" })$(if ($x.Now -gt 0) { ", runs at $($x.Now)" })" } }
+    if (-not $r.Soldered -and @($r.Parts | ForEach-Object { $_.Part } | Select-Object -Unique).Count -gt 1 -and -not $r.Mix) { & $say 'Info' 'The memory sticks are different models. They then all run at the speed of the slowest one, and some pairs are not stable. As long as nothing crashes, leave them.' }
     if (-not $r.Soldered -and $r.Sticks -eq 1) {
         $x = 'One memory stick: the memory works only half as wide. A second one gives more FPS, most of all with built-in graphics.'
         if ($r.Slots -gt 1) { $x += ' The BIOS lists an empty position, but that does not always mean a real slot.' }
@@ -11406,8 +11467,7 @@ function Get-STLapSay($f) {
     # Heat
     if ($f.Held -gt 0) { & $say 'Info' "On $($f.Held) of the last 7 days Windows noted that the firmware put a cap on the processor. That can be heat or too little power, but some laptops write it without any harm. The check `"Does your laptop slow itself down?`" below shows if it costs you speed." }
     foreach ($x in @($f.Disks)) { if ($x -and $x[0] -in 'Bad', 'Warn') { [void]$find.Add($x) } }
-    $rank = @{ Bad = 0; Warn = 1; Info = 2; Good = 3 }; $n = 0
-    $list = @($find | ForEach-Object { [pscustomobject]@{ R = $rank[[string]$_[0]]; N = $n++; F = $_ } } | Sort-Object R, N | ForEach-Object { , $_.F })
+    $list = Sort-STFindings $find
     return @{ Maker = $f.Maker; Model = $f.Model; Serial = $f.Serial; Rows = $rows.ToArray(); Find = $list; Ids = @($ids | Select-Object -Unique) }
 }
 function Get-STLaptopCheck {
@@ -11573,6 +11633,303 @@ function Get-STDrives {
     if ($new.Count) { $ST.Store['hot'] = $new; if ($ST.Hw.IsAdmin) { Save-STStore } }
     return (Get-STDriveSay $f)
 }
+
+
+# ---------------------------------------------------------------------------
+#  Finding the problem (6.0)
+# ---------------------------------------------------------------------------
+# ----- Record my game (6.0): what the numbers of one recording say
+# The looks are hashtables: Windows PowerShell 5.1 cannot measure, group or sort those by a name, so the values are taken out first.
+# What a driver does and what helps against it. Only entries with a source, everything else gets the general words.
+$Global:STDriverSay = @{
+    'acpi.sys' = @('the firmware of the PC', 'Install the newest BIOS from the support page of your model. No Windows setting changes it.')
+    'nvlddmkm.sys' = @('the NVIDIA graphics driver', 'Install the newest driver. If it began with a driver update, go back to the one before.')
+    'amdkmdag.sys' = @('the AMD graphics driver', 'Install the newest driver. If it began with a driver update, go back to the one before.')
+    'igdkmdnd64.sys' = @('the Intel graphics driver', 'Install the newest driver.'); 'igdkmd64.sys' = @('the Intel graphics driver', 'Install the newest driver.')
+    'dxgkrnl.sys' = @('the graphics part of Windows', 'The time belongs to the graphics driver it calls, so update that one.')
+    'ndis.sys' = @('the network part of Windows', 'The time belongs to the driver of your Wi-Fi or network card, so update that one. For a test, play with a cable or with Wi-Fi off.')
+    'tcpip.sys' = @('the network part of Windows', 'The time belongs to the driver of your Wi-Fi or network card, so update that one. For a test, play with a cable or with Wi-Fi off.')
+    'storport.sys' = @('the drive part of Windows', 'Update the driver of the drive controller and the firmware of the SSD. Never change the storage mode in the BIOS: Windows may no longer start.')
+    'stornvme.sys' = @('the driver of the SSD', 'Update the firmware of the SSD with the tool of its maker.')
+    'wdf01000.sys' = @('a part of Windows that other drivers run in', 'Windows did not say which driver it was. Unplug USB devices one by one and record again.')
+}
+function Get-STDriverSay([string]$Name) {
+    $x = $Global:STDriverSay[$Name.ToLower()]; if ($x) { return $x }
+    return @('a driver', 'Look for a newer one on the support page of your PC. As a test, switch the device off in Device Manager and record again.')
+}
+# What held the FPS back. $r is the result of a recording, S its looks once a second. Gives the kind and one sentence.
+function Get-STGameLimit($r) {
+    $s = @($r.S); $g = @($s | Where-Object { $_.Gpu -ge 0 }); $t = @($s | Where-Object { $_.Thread -ge 0 }); if (-not $t.Count) { return @('?', '') }
+    $th = [int]($t | ForEach-Object Thread | Measure-Object -Average).Average; $cpu = [int]($s | ForEach-Object Cpu | Measure-Object -Average).Average
+    if (-not $g.Count) { return @('?', "The busiest part of the game took $th% of its core. The graphics driver did not say how busy the card was.") }
+    $gp = [int]($g | ForEach-Object Gpu | Measure-Object -Average).Average; $say = "The graphics card was busy $gp% of the time, the busiest part of the game took $th% of its core, and the whole processor was at $cpu%."
+    if ($gp -ge 90 -and $th -ge 85) { return @('both', "$say Both are at their limit, so this PC is well balanced for this game. More FPS come from lower graphics settings and from fewer programs in the background.") }
+    if ($gp -ge 90) { return @('gpu', "$say So the graphics card is the limit. More FPS: a lower resolution or an upscaler, and lower shadows, effects and reflections. Tweaks for Windows bring little here.") }
+    if ($r.Even -ge 80 -and $r.Fps -gt 0) { return @('cap', "$say Nearly every frame took the same time, so something holds the FPS at about $([int]$r.Fps): a limit in the game or in the driver, or V-Sync. If you set it yourself, all is fine.") }
+    if ($th -ge 80) { return @('cpu', "$say So the processor is the limit. More FPS: close programs in the background, lower the view distance and the number of people, and use two memory sticks. A lower resolution does not help here.") }
+    return @('none', "$say Neither was at its limit. Often the game itself, a limit, the network or the drive makes it wait.")
+}
+# Worst first, otherwise in the order they were found. The comma keeps each finding in one piece.
+function Sort-STFindings($List) {
+    $rank = @{ Bad = 0; Warn = 1; Info = 2; Good = 3 }; $n = 0
+    return , @($List | ForEach-Object { [pscustomobject]@{ R = $rank[[string]$_[0]]; N = $n++; F = $_ } } | Sort-Object R, N | ForEach-Object { , $_.F })
+}
+# Rows for the table and findings. A finding is @(level, text, ids of switches that help).
+function Get-STGameSay($r) {
+    $rows = New-Object System.Collections.ArrayList; $find = New-Object System.Collections.ArrayList; $ci = [Globalization.CultureInfo]::InvariantCulture; $deg = "$([char]0xB0)C"
+    $row = { param($a, $b, $c) [void]$rows.Add(@($a, $b, $c)) }; $say = { param($lv, $x, $ids) if ($ids) { [void]$find.Add(@($lv, $x, @($ids))) } else { [void]$find.Add(@($lv, $x)) } }; $s = @($r.S); $n = [Math]::Max(1, $s.Count)
+    $pct = { param($want) [int](100 * @($s | Where-Object $want).Count / $n) }
+    if ($r.Count -ge 200) {
+        & $row 'Average' ('{0:N0} FPS' -f $r.Fps) 'Text'
+        $c = 'Good'; if ($r.Low1 -lt 0.5 * $r.Fps) { $c = 'Warn' }; & $row '1% low' ('{0:N0} FPS: the average of the slowest hundredth' -f $r.Low1) $c
+        if ($r.Count -ge 10000) { & $row '0.1% low' ('{0:N0} FPS' -f $r.Low01) 'Text' }
+        $c = 'Good'; if ($r.StutPct -ge 3) { $c = 'Bad' } elseif ($r.StutPct -ge 1) { $c = 'Warn' }; & $row 'Stutters' ('{0}, together {1:N1}% of the time' -f $r.Stut, $r.StutPct) $c
+        & $row 'Longest frame' ('{0:N0} ms' -f $r.Worst) 'Text'
+        if ($r.StutPct -lt 1 -and $r.Low1 -ge 0.5 * $r.Fps) { & $say 'Good' 'Even frames: the game ran smoothly.' }
+        elseif ($r.StutPct -ge 1) { & $say $(if ($r.StutPct -ge 3) { 'Bad' } else { 'Warn' }) ('{0} times a frame took more than two and a half times as long as the ones around it. That is what you feel as a stutter.' -f $r.Stut) }
+    } elseif ($r.Count -gt 0) { & $say 'Info' 'Too few frames were seen to judge the FPS. Play at least 30 seconds without leaving the game.' }
+    else { & $say 'Info' 'Windows noted no frames of this program. Some games draw in a way it does not note. The load below still counts.' }
+    $k, $x = Get-STGameLimit $r; $g = @($s | Where-Object { $_.Gpu -ge 0 }); $t = @($s | Where-Object { $_.Thread -ge 0 })
+    if ($g.Count) { & $row 'Graphics card busy' "$([int]($g | ForEach-Object Gpu | Measure-Object -Average).Average)%" 'Text' }
+    if ($t.Count) { & $row 'Busiest part of the game' "$([int]($t | ForEach-Object Thread | Measure-Object -Average).Average)% of one core" 'Text' }; if ($s.Count) { & $row 'Whole processor' "$([int]($s | ForEach-Object Cpu | Measure-Object -Average).Average)%" 'Text' }
+    if ($r.Chip) { & $row 'Drawn by' $r.Chip 'Text' }
+    if ($x) { & $say 'Info' $x }
+    if ($r.Wrong) { & $say 'Bad' "The game ran on $($r.Chip), the small chip inside the processor, and not on $($r.Wrong). Turn on the switch, then start the game again." @('gamesgpu') }
+    # What the NVIDIA driver says about itself: 0x40 overheated, 0x84 power, 0x8 one of both. 0x20 is also set at the power limit of a cool chip, so it only counts as heat near the limit.
+    $hot = (Get-STGpuHeatLimit) - 5; $heat = & $pct { ($_.Why -band 0x40) -or (($_.Why -band 0x20) -and $_.Gt -ge $hot) }; $pow = & $pct { $_.Why -band 0x84 }; $hard = & $pct { ($_.Why -band 0x8) -and -not ($_.Why -band 0xE4) }
+    if ($heat -ge 5) { & $say 'Warn' "The NVIDIA driver slowed the graphics card down because of heat for $heat% of the time. Clean the fans, give it air, or set an FPS limit." }
+    if ($hard -ge 5) { & $say 'Warn' "The graphics card held itself back for $hard% of the time, because of heat or because it got too little power." }
+    if ($pow -ge 5 -and $k -in 'gpu', 'both') { & $say 'Info' "The graphics card ran at its power limit for $pow% of the time. In a heavy game that is normal. A stronger mode of the laptop maker raises the limit." @('makermode') }
+    if ($r.Weak) { & $say 'Bad' 'The NVIDIA driver says that the charger is too weak. Use the one that came with the laptop.' }
+    # Memory: Windows has to fetch data from the drive again when it runs short
+    $short = @($s | Where-Object { $_.Free -lt 10 }).Count; $fetch = @($s | Where-Object { $_.Page -gt 1000 }).Count
+    if ($s.Count) { $f = [int]($s | ForEach-Object Free | Measure-Object -Minimum).Minimum; & $row 'Free memory, lowest' "$f%" $(if ($f -lt 10) { 'Warn' } else { 'Good' }) }
+    if ($short -ge 30 -and $fetch -ge 3) { & $say 'Bad' 'The memory ran short, and Windows had to fetch data from the drive while you played. That causes stutters. Close the browser and launchers first, or add memory.' @('chromememory', 'edgesleep') } elseif ($short -ge 30) { & $say 'Warn' 'Less than a tenth of the memory was free. Close the browser and launchers before you play.' }
+    if (@($s | Where-Object { $_.Commit -gt 90 }).Count) { & $say 'Warn' 'Nearly all memory that Windows can give out, with the page file, was promised to programs. Then games can close by themselves. Leave the page file to Windows and keep room on the drive.' @('pagefileauto') }
+    $v = [double]($s | ForEach-Object Vram | Measure-Object -Maximum).Maximum; $all = [double]$ST.Hw.Vram
+    if ($v -gt 0 -and $all -ge 2 -and -not $r.Wrong) { & $row 'Video memory, highest' ('{0:N1} of {1:N0} GB' -f $v, $all) $(if ($v -ge 0.95 * $all) { 'Warn' } else { 'Text' }); if ($v -ge 0.95 * $all) { & $say 'Warn' 'The video memory was full. Textures one or two steps lower take the stutters away, and they cost hardly any FPS otherwise.' } }
+    $c = @($s | Where-Object { $_.Temp -gt 0 }); if ($c.Count) { & $row 'Processor, hottest' ('{0:N0} {1}' -f ($c | ForEach-Object Temp | Measure-Object -Maximum).Maximum, $deg) 'Text' }
+    # The judge of the Laptop page needs one look every 5 seconds, with the text of the graphics sensor, and 6 minutes of them
+    if ($ST.Hw.IsLaptop -and $s.Count -ge 360) {
+        $five = @(for ($i = 0; $i + 4 -lt $s.Count; $i += 5) { $y = $s[$i].Clone(); $y.Gpu = [string]@($s[$i..($i + 4)] | ForEach-Object { $_.Sense } | Where-Object { $_ })[0]; $y })
+        foreach ($q in @((Get-STSlowVerdict $five).Find)) { [void]$find.Add($q) }
+    }
+    if ($r.DriverRun) { Add-STDriverSay $r $find }
+    if ($r.Lost -gt 0) { & $say 'Info' "Windows lost $($r.Lost) notes, because the PC was very busy. The numbers are a little less exact." }
+    return @{ Rows = $rows.ToArray(); Find = (Sort-STFindings $find); Limit = $k }
+}
+function Add-STDriverSay($r, $Find) {
+    $say = { param($lv, $x) [void]$Find.Add(@($lv, $x)) }; $d = @($r.Drivers); $st1 = @($r.During)
+    if (-not $d.Count) { & $say 'Info' 'Windows wrote down no driver times, so nothing can be said about drivers.'; return }
+    # A driver is a reason only when it held a core for a good part of the long picture.
+    $by = @($st1 | Where-Object { $_.Name -and $_.Ms -ge 0.4 * $_.Frame } | Group-Object { $_.Name } | Sort-Object Count -Descending)
+    foreach ($g in @($by | Select-Object -First 2)) { $w = Get-STDriverSay $g.Name; & $say 'Bad' ('In {0} of your {1} stutters {2} ({3}) held a core, for up to {4:N1} ms. {5}' -f $g.Count, $st1.Count, $g.Name, $w[0], ($g.Group | ForEach-Object Ms | Measure-Object -Maximum).Maximum, $w[1]) }
+    if (-not $by.Count) { if ($st1.Count) { & $say 'Good' "No driver is behind your $($st1.Count) stutters. Look at the load, the heat and the memory above." } else { & $say 'Good' 'There was no stutter in this minute, so no driver disturbed the game.' } }
+    foreach ($q in @($d | Where-Object { $_.Max -ge 1000 -and @($by | ForEach-Object Name) -notcontains $_.Name } | Select-Object -First 2)) { $w = Get-STDriverSay $q.Name; & $say 'Warn' ('{0} ({1}) once held a core for {2:N1} ms. {3}' -f $q.Name, $w[0], ($q.Max / 1000), $w[1]) }
+}
+# Two recordings of the same game. Two runs without any change differ by a few percent as well.
+function Get-STRunDiff([string]$Old, [string]$New) {
+    $a = $Old.Split('|'); $b = $New.Split('|'); if ($a[1] -ne $b[1]) { return }
+    foreach ($q in @(@('Average', 2), @('1% low', 3))) {
+        $u = [double]$a[$q[1]]; $v = [double]$b[$q[1]]; if ($u -le 0 -or $v -le 0) { continue }; $d = 100 * ($v / $u - 1)
+        if ([Math]::Abs($d) -lt 5) { , @('Info', ('{0}: {1:N0} FPS before, {2:N0} now. Two runs differ by that much without any change.' -f $q[0], $u, $v)) }
+        else { , @($(if ($d -gt 0) { 'Good' } else { 'Bad' }), ('{0}: {1:N0} FPS before, {2:N0} now, {3:N0}% {4}.' -f $q[0], $u, $v, [Math]::Abs($d), $(if ($d -gt 0) { 'more' } else { 'less' }))) }
+    }
+    $x = @($a[7].Split(' ') | Where-Object { $_ }); $y = @($b[7].Split(' ') | Where-Object { $_ }); $nm = { param($l) $c = @($l).Count; $s = @($l | Select-Object -First 6 | ForEach-Object { if ($ST.ById[$_]) { $ST.ById[$_].Name } else { $_ } }) -join ', '; if ($c -gt 6) { $s += " and $($c - 6) more" }; $s }
+    $on = @($y | Where-Object { $x -notcontains $_ }); $off = @($x | Where-Object { $y -notcontains $_ }); if ($on.Count) { , @('Info', "Turned on in between: $(& $nm $on).") }; if ($off.Count) { , @('Info', "Turned off in between: $(& $nm $off).") }
+}
+# ----- What went wrong on this PC (6.0): the notes Windows writes by itself, counted and put into words
+$Global:STTrouble = @(
+    @{ K = 'boot'; Log = 'System'; P = 'Microsoft-Windows-Kernel-Power'; Id = 41 }
+    @{ K = 'blue'; Log = 'System'; P = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001 }
+    @{ K = 'hard'; Log = 'System'; P = 'Microsoft-Windows-WHEA-Logger'; Id = 18, 20, 46 }
+    @{ K = 'soft'; Log = 'System'; P = 'Microsoft-Windows-WHEA-Logger'; Id = 17, 19, 47 }
+    @{ K = 'gpu'; Log = 'System'; P = 'Display'; Id = 4101 }
+    @{ K = 'gpu'; Log = 'System'; P = 'nvlddmkm'; Id = 13, 14, 153 }
+    @{ K = 'disk'; Log = 'System'; P = 'disk'; Id = 7, 11, 51, 153, 154 }
+    @{ K = 'disk'; Log = 'System'; P = 'stornvme'; Id = 11, 129 }
+    @{ K = 'disk'; Log = 'System'; P = 'storahci'; Id = 129 }
+    @{ K = 'files'; Log = 'System'; P = 'Ntfs'; Id = 55 }
+    @{ K = 'files'; Log = 'System'; P = 'Microsoft-Windows-Ntfs'; Id = 55 }
+    @{ K = 'held'; Log = 'System'; P = 'Microsoft-Windows-Kernel-Processor-Power'; Id = 37 }
+    @{ K = 'mem'; Log = 'System'; P = 'Microsoft-Windows-Resource-Exhaustion-Detector'; Id = 2004 }
+    @{ K = 'app'; Log = 'Application'; P = 'Application Error'; Id = 1000 }
+    @{ K = 'hang'; Log = 'Application'; P = 'Application Hang'; Id = 1002 }
+)
+# What a blue screen points to. Everything else gets the general words.
+$Global:STBlue = @{
+    '116' = 'the graphics driver'; '117' = 'the graphics driver'; '119' = 'the graphics driver'; '141' = 'the graphics driver'; 'EA' = 'the graphics driver'
+    '124' = 'hardware: heat, too little voltage, an overclock or an undervolt'; '101' = 'the processor: an overclock, an undervolt or an old BIOS'; '9C' = 'hardware'
+    '1A' = 'memory: a faulty stick, or XMP/EXPO that does not run stable'; '50' = 'memory or a driver'; '4E' = 'memory or a driver'; '12B' = 'memory: a faulty stick'
+    '133' = 'a driver that took too long, often the one of the drive or the network'; '9F' = 'a driver that did not wake up from sleep'; 'D1' = 'a driver, often the one of the network'; 'A' = 'a driver'
+    '7A' = 'the drive'; '77' = 'the drive'; '154' = 'the drive'; 'F4' = 'the drive or a damaged Windows'; 'EF' = 'a damaged Windows or the drive'; '7B' = 'the drive or its driver'
+}
+function Get-STTroubleFacts([int]$Days = 30) {
+    Set-STProgress "Reading what Windows noted in the last $Days days..."; $from = (Get-Date).AddDays(-$Days); $out = @()
+    foreach ($q in $Global:STTrouble) {
+        try {
+            foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = $q.Log; ProviderName = $q.P; Id = $q.Id; StartTime = $from } -MaxEvents 300 -ErrorAction Stop)) {
+                $out += [pscustomobject]@{ K = $q.K; At = $e.TimeCreated; V = [string[]]@($e.Properties | Select-Object -First 8 | ForEach-Object { [string]$_.Value }) }; try { $e.Dispose() } catch { }
+            }
+        } catch { }   # a source this PC does not have, or nothing found
+    }
+    return @{ Days = $Days; List = $out }
+}
+function Get-STTroubleSay($f) {
+    $rows = @(); $find = New-Object System.Collections.ArrayList; $say = { param($lv, $t) [void]$find.Add(@($lv, $t)) }; $by = @{}; foreach ($g in @($f.List | Group-Object K)) { $by[$g.Name] = @($g.Group | Sort-Object At -Descending) }
+    $day = { param($l) ([datetime]$l[0].At).ToString('MMM d, h:mm tt', [Globalization.CultureInfo]::InvariantCulture) }; $add = { param($n, $l, $c) , @($n, "$($l.Count)", (& $day $l), $c) }; $times = { param($l) if (@($l).Count -eq 1) { 'once' } else { "$(@($l).Count) times" } }
+    if ($by.blue) {
+        $l = $by.blue; $codes = @($l | ForEach-Object { if ([string]$_.V[0] -match '^0x0*([0-9a-fA-F]+)') { $Matches[1].ToUpper() } } | Group-Object | Sort-Object Count -Descending); $rows += , (& $add 'Blue screens' $l 'Bad')
+        foreach ($c in @($codes | Select-Object -First 3)) { $w = $Global:STBlue[$c.Name]; if (-not $w) { $w = 'a driver, memory or a damaged Windows' }; & $say 'Bad' "$($c.Count) blue screen$(if ($c.Count -gt 1) { 's' }) with the code 0x$($c.Name). It points to $w." }
+    }
+    # A restart right before a blue screen note is the same crash, and it counts once.
+    $cold = @($by.boot | Where-Object { $_ -and [string]$_.V[0] -in '', '0' }); if ($cold.Count) { $rows += , (& $add 'Switched off without warning' $cold 'Bad'); & $say 'Bad' "The PC went off $(& $times $cold) without shutting down and without a blue screen. That is a power cut, the power button held down, a frozen PC, or on a laptop heat or an empty battery." }
+    if ($by.hard) { $rows += , (& $add 'Hardware errors' $by.hard 'Bad'); & $say 'Bad' "$($by.hard.Count) serious hardware error$(if ($by.hard.Count -gt 1) { 's' }). Set back every overclock and undervolt first, also the ones in the BIOS, and XMP or EXPO for a test. Then look for a new BIOS and at the temperatures." }
+    if ($by.soft -and $by.soft.Count -ge 20) { $rows += , (& $add 'Hardware errors that were repaired' $by.soft 'Warn'); & $say 'Warn' "$($by.soft.Count) small hardware errors that the PC repaired by itself. Often it is the link to the drive, the Wi-Fi or the graphics chip. New drivers for chipset and Wi-Fi and a new BIOS help. A processor undervolt or overclock can cause it too." }
+    if ($by.gpu) { $rows += , (& $add 'Graphics driver restarted or faulty' $by.gpu 'Warn'); & $say 'Warn' "The graphics driver had a fault $(& $times $by.gpu). You see a black screen for a moment, or the game closes. Set back the overclock of the graphics chip, install the driver fresh, and look at the heat." }
+    if ($by.disk) { $rows += , (& $add 'Drive did not answer in time' $by.disk 'Warn'); & $say 'Warn' "A drive or its cable answered late or with an error $(& $times $by.disk). That is felt as a freeze of a few seconds. Copy your important files, then use `"Check my drives`" on the Cleanup page." }
+    if ($by.files) { $rows += , (& $add 'Damaged file system' $by.files 'Bad'); & $say 'Bad' 'Windows found damage in the file system. Copy your important files, then run "chkdsk C: /scan" from the commands on the Tools page.' }
+    if ($by.mem) { $rows += , (& $add 'Memory was full' $by.mem 'Warn'); & $say 'Warn' "The memory ran full $(& $times $by.mem), so programs could close. Close the browser before you play, leave the page file to Windows, or add memory." }
+    if ($by.held) { $n = @($by.held | ForEach-Object { ([datetime]$_.At).Date } | Select-Object -Unique).Count; $rows += , (& $add 'Firmware held the processor back' $by.held 'Muted'); & $say 'Info' "On $n day$(if ($n -gt 1) { 's' }) the firmware put a cap on the processor. That can be heat or too little power, but some laptops write it without any harm. The check `"Does your laptop slow itself down?`" on the Laptop page shows if it costs you speed." }
+    $apps = @(@($by.app) + @($by.hang) | Where-Object { $_ } | Group-Object { ([string]$_.V[0]).ToLower() } | Sort-Object Count -Descending)
+    if ($apps.Count) {
+        $l = @(@($by.app) + @($by.hang) | Where-Object { $_ } | Sort-Object At -Descending); $rows += , (& $add 'Programs that crashed or froze' $l 'Muted')
+        $top = @($apps | Where-Object { $_.Count -ge 3 } | Select-Object -First 5 | ForEach-Object { "$($_.Group[0].V[0]) ($($_.Count))" }); if ($top.Count) { & $say 'Info' "Crashed or froze more than once: $($top -join ', '). Is a game in it? Let its launcher check the files, and update the graphics driver." }
+    }
+    if (-not $find.Count) { & $say 'Good' "Windows noted nothing serious in the last $($f.Days) days: no blue screens, no sudden restarts, no hardware or drive errors." }
+    return @{ Rows = $rows; Find = $find.ToArray() }
+}
+function Get-STTroubles([int]$Days = 30) { return (Get-STTroubleSay (Get-STTroubleFacts $Days)) }
+# ----- The registry values of the switches, and a file that puts them back without Shadow Tweaks (6.0)
+function Get-STRegBook {
+    Set-STProgress 'Reading the registry values...'; $out = New-Object System.Collections.ArrayList
+    foreach ($t in $ST.Tweaks) {
+        foreach ($e in @($t.Reg)) {
+            if (-not $e) { continue }; $on = $null; try { $on = Get-STValue $e.On } catch { }
+            foreach ($p in @(Resolve-STRegPath $e.P)) {
+                $k = "reg|$p|$($e.N)"; $now = Get-STReg $p $e.N; $was = $now
+                if (Test-STBackup $k) { $b = Get-STBackup $k; $was = @{ Exists = $false }; if ($b -is [hashtable]) { $was = @{ Exists = $true; Kind = [string]$b.k; Value = $b.v } } }
+                [void]$out.Add([pscustomobject]@{ Id = [string]$t.Id; P = $p; N = [string]$e.N; On = (Format-STRegValue $(if ($null -eq $on) { @{ Exists = $false } } else { @{ Exists = $true; Kind = [string]$e.T; Value = $on } })); Now = (Format-STRegValue $now); Was = (Format-STRegValue $was); R = $was })
+            }
+        }
+    }
+    return , $out.ToArray()
+}
+function Format-STRegValue($R) {
+    if (-not $R.Exists) { return 'not there' }
+    switch ([string]$R.Kind) {
+        'DWord' { $n = ConvertTo-STDword $R.Value; if ($n -lt 0 -or $n -gt 65535) { return '0x{0:X8}' -f $n }; return "$n" }
+        'Binary' { $b = [byte[]]@($R.Value); return "$($b.Count) bytes" }
+        'MultiString' { return (@($R.Value) -join ', ') }
+    }
+    if ([string]$R.Value -eq '') { return '(empty)' }; return [string]$R.Value
+}
+# One line of a .reg file. "=-" deletes a value that was not there before.
+function ConvertTo-STRegLine([string]$Name, $R) {
+    $q = { param($s) '"' + ([string]$s).Replace('\', '\\').Replace('"', '\"') + '"' }; $n = '@'; if ($Name) { $n = & $q $Name }
+    if (-not $R.Exists) { return "$n=-" }
+    switch ([string]$R.Kind) {
+        'DWord' { return ('{0}=dword:{1:x8}' -f $n, (ConvertTo-STDword $R.Value)) }
+        'QWord' { $h = 'hex(b)'; $b = [BitConverter]::GetBytes([long]$R.Value) }
+        'Binary' { $h = 'hex'; $b = [byte[]]@($R.Value) }
+        'ExpandString' { $h = 'hex(2)'; $b = [Text.Encoding]::Unicode.GetBytes("$($R.Value)`0") }
+        'MultiString' { $h = 'hex(7)'; $b = [Text.Encoding]::Unicode.GetBytes((@($R.Value) -join "`0") + "`0`0") }
+        default { return "$n=$(& $q $R.Value)" }
+    }
+    return "$n=${h}:" + ((@($b) | ForEach-Object { ([byte]$_).ToString('x2') }) -join ',')
+}
+function Get-STRegFile($Book) {
+    $root = @{ HKLM = 'HKEY_LOCAL_MACHINE'; HKCU = 'HKEY_CURRENT_USER'; HKCR = 'HKEY_CLASSES_ROOT'; HKU = 'HKEY_USERS' }; if ($ST.Hw.UserSid) { $root.HKCU = "HKEY_USERS\$($ST.Hw.UserSid)" }
+    $say = New-Object System.Collections.ArrayList; foreach ($x in 'Windows Registry Editor Version 5.00', '', "; Shadow Tweaks $($ST.Version), $((Get-Date).ToString('yyyy-MM-dd HH:mm'))", '; The values from before Shadow Tweaks changed them. Double-click this file and restart the PC to put them back.') { [void]$say.Add($x) }
+    $seen = @{}
+    foreach ($g in @($Book | Group-Object P | Sort-Object Name)) {
+        $i = $g.Name.IndexOf(':\'); [void]$say.Add(''); [void]$say.Add("[$($root[$g.Name.Substring(0, $i)])\$($g.Name.Substring($i + 2))]")
+        foreach ($x in $g.Group) { if (-not $seen["$($x.P)|$($x.N)"]) { $seen["$($x.P)|$($x.N)"] = 1; [void]$say.Add((ConvertTo-STRegLine $x.N $x.R)) } }
+    }
+    return ($say -join "`r`n") + "`r`n"
+}
+function Save-STRegFile([string]$Dir) {
+    $f = Join-Path $Dir "Shadow Tweaks backup $((Get-Date).ToString('yyyy-MM-dd HH.mm')).reg"; [IO.File]::WriteAllText($f, (Get-STRegFile (Get-STRegBook)), [Text.Encoding]::Unicode); return $f
+}
+# Scheduled tasks that programs added (6.0). The ones of Windows itself lie under \Microsoft and are left out.
+# What must stay on, with the reason: fans, charge limit and hotkeys of the laptop, security, backups, updates that close security holes.
+$Global:STTaskKeep = [ordered]@{
+    'GHelper|LenovoLegionToolkit|\\Lenovo\\|Vantage|ImController|Armoury|ASUS|MSI ?Center|PredatorSense|NitroSense|OMEN|Alienware|HPSA|Synapse|FanControl|Fan ?Control' = 'fans, power mode or charge limit of this PC'
+    'RyzenAdj|ThrottleStop|XTU|Afterburner|Undervolt|Curve|Overclock|ShadowTweaks|Shadow Tweaks' = 'it sets speeds or voltages at the start'
+    'Defender|Avast|AVG|Norton|McAfee|Bitdefender|Kaspersky|ESET|Malwarebytes|Sophos|Avira|Security|Antivirus|Firewall' = 'it protects this PC'
+    'Backup|Acronis|Macrium|Veeam|OneDrive|Dropbox|Restore' = 'it backs up or syncs your files'
+    'GoogleUpdate|GoogleUpdater|MicrosoftEdgeUpdate|Mozilla|Firefox|BraveSoftware|Opera|Vivaldi' = 'it keeps your browser safe'
+    'NVIDIA|NvDriver|AMD|Radeon|Intel|Realtek|Synaptics|Elan|Dolby|Hotkey|Touchpad|Docking|DisplayLink' = 'it belongs to a driver'
+}
+function Get-STTaskKeep([string]$Text) { foreach ($k in $Global:STTaskKeep.Keys) { if ($Text -match $k) { return $Global:STTaskKeep[$k] } }; return '' }
+function Get-STOtherTasks {
+    Set-STProgress 'Reading the scheduled tasks...'; [void](Get-STTask '\none'); $out = @(); $todo = New-Object System.Collections.Queue; $todo.Enqueue('\')
+    while ($todo.Count) {
+        $f = $null; try { $f = $ST.Cache.TaskSvc.GetFolder([string]$todo.Dequeue()) } catch { }; if (-not $f) { continue }
+        foreach ($s in @($f.GetFolders(0))) { if ([string]$s.Path -ne '\Microsoft') { $todo.Enqueue([string]$s.Path) } }
+        foreach ($t in @($f.GetTasks(1))) {
+            $cmd = ''; $who = ''; try { $d = $t.Definition; $who = [string]$d.RegistrationInfo.Author; foreach ($a in @($d.Actions)) { if ($a.Path) { $cmd = "$($a.Path) $($a.Arguments)".Trim(); break } } } catch { }
+            $ran = 'has not run yet'; try { if (([datetime]$t.LastRunTime).Year -gt 2000) { $ran = 'last ran ' + ([datetime]$t.LastRunTime).ToString('MMM d, h:mm tt', [Globalization.CultureInfo]::InvariantCulture) } } catch { }
+            $why = Get-STTaskKeep "$($t.Path) $cmd $who"; if (-not $why -and -not $cmd) { $why = 'nobody can say what it starts' }; if ($why) { $ran = "Leave it on: $why. It $ran" }
+            $k = "Task|$($t.Path)"; $out += [pscustomobject]@{ Key = $k; Keep = [bool]$why; Scope = $ran; Name = ([string]$t.Name -replace '[_ -]*\{[0-9A-Fa-f-]{36}\}', '' -replace '-S-1-5-21[-\d]*$', ''); Command = $(if ($cmd) { $cmd } else { $who }); Approved = [string]$t.Path; Enabled = [bool]$t.Enabled; Changed = $ST.Store.startup.ContainsKey($k) }
+        }
+    }
+    return , @($out | Sort-Object Keep, Name)
+}
+function Set-STOtherTask([string]$Path, [bool]$Enable) {
+    $t = Get-STTask $Path; if (-not $t) { throw 'That task is no longer there.' }; $k = "Task|$Path"; if ($Path -like '\Microsoft\*') { throw 'Tasks of Windows are not touched here.' }
+    $new = -not $ST.Store.startup.ContainsKey($k); if ($new) { $ST.Store.startup[$k] = @{ Task = $Path; V = [bool]$t.Enabled } }
+    try { $t.Enabled = $Enable; if ([bool](Get-STTask $Path).Enabled -ne $Enable) { throw 'Windows did not accept it. The program protects its task.' } } catch { if ($new) { [void]$ST.Store.startup.Remove($k) }; throw }
+    Save-STStore; Write-STLog "TASK $Path -> $Enable"
+}
+# ----- NVIDIA settings for one game (6.0). They lie in the driver, in the profile of that game, and win over the settings for all games.
+# Every choice is a set of driver settings with their values (names and numbers from NVIDIA's own NvApiDriverSettings.h). An empty set: as for all games.
+$Global:STNvGame = [ordered]@{
+    cap  = @{ Name = 'FPS limit'; Ids = @('10835002'); Pick = [ordered]@{} }
+    sync = @{ Name = 'V-Sync'; Ids = @('00A879CF'); Pick = [ordered]@{ Off = @{ '00A879CF' = 0x08416747 }; On = @{ '00A879CF' = 0x47814940 } } }
+    lat  = @{ Name = 'Low Latency Mode'; Ids = '007BA09E', '10835000', '0005F543'; Pick = [ordered]@{ Off = @{ '007BA09E' = 0; '10835000' = 0; '0005F543' = 0 }; On = @{ '007BA09E' = 1; '10835000' = 0; '0005F543' = 1 }; Ultra = @{ '007BA09E' = 1; '10835000' = 1; '0005F543' = 2 } } }
+    pow  = @{ Name = 'Power'; Ids = @('1057EB71'); Pick = [ordered]@{ Normal = @{ '1057EB71' = 5 }; Maximum = @{ '1057EB71' = 1 } } }
+}
+# The path goes over as Base64: a folder name may hold signs that would end the text it stands in.
+function Invoke-STNvGame([string]$Exe, [string]$Ops) { return (Invoke-STNvDrs ('p:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Exe)) + ';' + $Ops)) }
+# What this game has of its own: setting number and value.
+function Get-STNvGame([string]$Exe) {
+    $ids = @($Global:STNvGame.Values | ForEach-Object { $_.Ids }); $r = Invoke-STNvGame $Exe (@($ids | ForEach-Object { "g:$_" }) -join ';'); $out = @{}
+    foreach ($i in $ids) { if ($r[$i] -is [hashtable] -and $null -ne $r[$i].V) { $out[$i] = [string]$r[$i].V } }
+    return @{ Exe = $Exe; Vals = $out; Ours = (Test-STBackup "x|nvgame|$Exe") }
+}
+# $Want: setting number and value. '~absent~': as for all games. '': as it was before this app touched it. The old value is written down first, so the way back always works.
+function Set-STNvGame([string]$Exe, [hashtable]$Want) {
+    $k = "x|nvgame|$Exe"; $keep = @{}; $b = Get-STBackup $k; if ($b -is [hashtable]) { foreach ($i in $b.Keys) { $keep[$i] = [string]$b[$i] } }
+    $now = Invoke-STNvGame $Exe (@($Want.Keys | ForEach-Object { "g:$_" }) -join ';'); $set = @(); $del = @(); $gone = @()
+    foreach ($i in @($Want.Keys)) {
+        $cur = $now[$i]; $has = $cur -is [hashtable] -and $null -ne $cur.V; $to = [string]$Want[$i]
+        if ($to -eq '') { if (-not $keep.ContainsKey($i)) { continue }; $to = $keep[$i] }
+        # A value NVIDIA itself put there comes back when ours is removed.
+        elseif (-not $keep.ContainsKey($i)) { $keep[$i] = '~absent~'; if ($has -and -not $cur.P) { $keep[$i] = [string]$cur.V } }
+        if ($to -eq '~absent~') { if ($has -and -not $cur.P) { $del += "d:$i" } } elseif (-not $has -or [string]$cur.V -ne $to) { $set += "s:$i`:$to" }
+        if ($to -eq $keep[$i]) { $gone += $i }
+    }
+    if ($keep.Count) { Remove-STBackup $k; Save-STBackup $k $keep; Save-STStore }
+    # Two requests: the driver takes a profile this app made away again only in one that sets nothing.
+    foreach ($ops in @(($set -join ';'), ($del -join ';'))) {
+        if (-not $ops) { continue }; $r = Invoke-STNvGame $Exe $ops
+        foreach ($i in $Want.Keys) { $c = $r["fail:$i"]; if ($c -and $c -ne -160) { throw "The NVIDIA driver did not accept the change (setting $i, error $c)." } }
+    }
+    foreach ($i in $gone) { [void]$keep.Remove($i) }; Remove-STBackup $k; if ($keep.Count) { Save-STBackup $k $keep }; Save-STStore
+    Write-STLog "NVGAME $([IO.Path]::GetFileName($Exe)): $(@($set) + @($del) -join ' ')"; return (Get-STNvGame $Exe)
+}
+# Every game goes back to what it had before.
+function Undo-STNvGames {
+    $bad = '' # one game the driver refuses does not hold up the others
+    foreach ($k in @($ST.Store.backups.Keys | Where-Object { [string]$_ -like 'x|nvgame|*' })) {
+        $w = @{}; foreach ($i in @((Get-STBackup $k).Keys)) { $w[$i] = '' }
+        try { [void](Set-STNvGame ([string]$k).Substring(9) $w) } catch { $bad = "$(([string]$k).Split('\')[-1]): $($_.Exception.Message)" }
+    }
+    if ($bad) { throw $bad }
+}
+# The limits on offer: none, the usual round ones and the one that fits a screen with G-SYNC.
+function Get-STNvCaps { $hz = Get-STTopHz; $l = [ordered]@{ 'No limit' = 0 }; foreach ($f in @(@(60, 90, 120) + @((Get-STFpsCap)) | Where-Object { $_ -ge 50 -and $_ -le [Math]::Max(60, $hz) } | Sort-Object -Unique)) { $l["$f"] = [int]$f }; return $l }
 
 #endregion SHADOW-CORE
 $bootGone = @('ShadowNative', 'ShadowWifi', 'ShadowInput', 'ShadowMon' | Where-Object { -not ($_ -as [type]) })
@@ -13963,8 +14320,16 @@ public class LiveGraph : Scene {
         }
         pushes++; since = 0; Back(); if (!IsRunning) Tick(0);
     }
+    // A finished recording with one reading per second: all of it at once, from 0:00 to its end, and nothing moves.
+    bool whole; protected override double Gap { get { return whole ? 0.25 : base.Gap; } }
+    public void Whole(double[] v) {
+        Line l = Now; if (l == null) return; whole = true; MinHeight = 0; Keep = Math.Max(2, v.Length); l.V.Clear(); l.V.AddRange(v); double m = 0; foreach (double x in v) if (x > m) m = x;
+        double p = Math.Pow(10, Math.Floor(Math.Log10(Math.Max(1, m * 1.03)))); l.Top = p * 10; foreach (double f in new double[] { 8, 6, 4.8, 4, 3.2, 2.4, 2, 1.6, 1.2, 1 }) if (m * 1.03 <= p * f) l.Top = p * f;
+        since = 9; Back(); if (!IsRunning) Tick(0);
+    }
+    static string Clock(double s) { int n = (int)Math.Round(s); return (n / 60) + ":" + (n % 60).ToString("00", CultureInfo.InvariantCulture); }
     static double Nice(double x) { if (!(x > 0)) return 1; double p = Math.Pow(10, Math.Floor(Math.Log10(x))), f = x / p; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p; }
-    public static string Show(double v, string unit) { if (double.IsNaN(v)) return "\u2013"; if (unit == "%") return Math.Round(v).ToString(CultureInfo.InvariantCulture) + "%"; return v.ToString(v < 10 ? "0.0" : "0", CultureInfo.InvariantCulture) + " " + unit; }
+    public static string Show(double v, string unit) { if (double.IsNaN(v)) return "\u2013"; if (unit == "%") return Math.Round(v).ToString(CultureInfo.InvariantCulture) + "%"; return v.ToString(v < 10 && v != 0 ? "0.0" : "0", CultureInfo.InvariantCulture) + " " + unit; }
     // "average|highest" of the readings on screen
     public string Stats() {
         Line l = Now; if (l == null) return "|"; double s = 0, m = 0; int n = 0; foreach (double x in l.V) if (!double.IsNaN(x)) { s += x; n++; if (x > m) m = x; }
@@ -13982,7 +14347,7 @@ public class LiveGraph : Scene {
                 double y = Math.Round(r.Bottom - r.Height * i / 4) + 0.5; dc.DrawLine(i == 0 ? rule : faint, new Point(r.Left, y), new Point(r.Right, y));
                 FormattedText t = Fx.Ft(Show(l.Top * i / 4, l.Unit), 10, label, false, Fx.Mono); dc.DrawText(t, new Point(r.Right + 8, y - t.Height / 2));
             }
-            string[] ago = { Keep + " s ago", (Keep * 2 / 3) + " s", (Keep / 3) + " s", "now" };
+            string[] ago = { Keep + " s ago", (Keep * 2 / 3) + " s", (Keep / 3) + " s", "now" }; if (whole) for (int i = 0; i < 4; i++) ago[i] = Clock((Keep - 1) * i / 3.0);
             for (int i = 0; i < 4; i++) { FormattedText t = Fx.Ft(ago[i], 10, label, false, Fx.Mono); double x = r.Left + r.Width * i / 3; dc.DrawText(t, new Point(i == 0 ? x : i == 3 ? x - t.Width : x - t.Width / 2, r.Bottom + 6)); }
         }
     }
@@ -13992,7 +14357,7 @@ public class LiveGraph : Scene {
             Line l = Now; if (l == null || pen == null || ActualWidth < 80 || ActualHeight < 60) return; Rect r = Plot(); int n = l.V.Count; double step = r.Width / (Keep - 1.0);
             dc.PushClip(new RectangleGeometry(r));
             // upright lines that move along, so the eye sees the time pass
-            for (double x = r.Right - ((pushes % 15) + p) * step; x > r.Left; x -= 15 * step) dc.DrawLine(faint, new Point(Math.Round(x) + 0.5, r.Top), new Point(Math.Round(x) + 0.5, r.Bottom));
+            for (double x = r.Right - ((pushes % 15) + p) * step; x > r.Left && !whole; x -= 15 * step) dc.DrawLine(faint, new Point(Math.Round(x) + 0.5, r.Top), new Point(Math.Round(x) + 0.5, r.Bottom));
             if (n == 0) { dc.Pop(); return; }
             Point[] pt = new Point[n]; bool[] ok = new bool[n];
             for (int i = 0; i < n; i++) {
@@ -14017,7 +14382,7 @@ public class LiveGraph : Scene {
                 a = z;
             }
             dc.Pop();
-            if (ok[n - 1]) {
+            if (ok[n - 1] && !whole) {
                 Point e = pt[n - 1]; double pulse = IsRunning ? 0.5 + 0.5 * Math.Sin(T * 4) : 0.5; Color c = l.Col;
                 SolidColorBrush halo = new SolidColorBrush(Color.FromArgb((byte)(0x30 + 0x30 * pulse), c.R, c.G, c.B)); dc.DrawEllipse(halo, null, e, 7 + 3 * pulse, 7 + 3 * pulse); dc.DrawEllipse(white, pen, e, 3.5, 3.5);
             }
@@ -14026,7 +14391,7 @@ public class LiveGraph : Scene {
                 int best = -1; double far = 1e9; for (int i = 0; i < n; i++) if (ok[i] && Math.Abs(pt[i].X - mx) < far) { far = Math.Abs(pt[i].X - mx); best = i; }
                 if (best >= 0 && far < step * 2) {
                     Point h = pt[best]; dc.DrawLine(cross, new Point(h.X, r.Top), new Point(h.X, r.Bottom)); dc.DrawEllipse(dot, null, h, 4, 4);
-                    int secs = (int)Math.Round((n - 1 - best) * Every); FormattedText t = Fx.Ft(Show(l.V[best], l.Unit) + (secs == 0 ? "  now" : "  " + secs + " s ago"), 11.5, white, true, Fx.Mono);
+                    int secs = (int)Math.Round((n - 1 - best) * Every); FormattedText t = Fx.Ft(Show(l.V[best], l.Unit) + (whole ? "  at " + Clock(best) : secs == 0 ? "  now" : "  " + secs + " s ago"), 11.5, white, true, Fx.Mono);
                     double bw = t.Width + 20, bx = h.X + 12 + bw > r.Right ? h.X - 12 - bw : h.X + 12, by = Fx.Clamp(h.Y - 34, r.Top, r.Bottom - 26);
                     dc.DrawRoundedRectangle(tipBack, cross, new Rect(bx, by, bw, 26), 7, 7); dc.DrawText(t, new Point(bx + 10, by + 13 - t.Height / 2));
                 }
@@ -14226,6 +14591,19 @@ public static class GpuSense {
     [DllImport("gdi32.dll")] static extern int D3DKMTQueryAdapterInfo(ref QAI q);
     [DllImport("gdi32.dll")] static extern int D3DKMTCloseAdapter(ref CLOSE c);
     static bool Query(uint h, int type, IntPtr b, int size) { QAI q = new QAI(); q.h = h; q.type = type; q.data = b; q.size = (uint)size; return D3DKMTQueryAdapterInfo(ref q) == 0; }
+    // The name of the card with this number: "0x<high part>_0x<low part>", as Windows writes it in its counters.
+    public static string NameOf(string luid) {
+        string name = ""; IntPtr list = Marshal.AllocHGlobal(20 * 32), b = Marshal.AllocHGlobal(4 * 520);
+        try {
+            ENUM2 e = new ENUM2(); e.n = 32; e.p = list; if (D3DKMTEnumAdapters2(ref e) != 0) return "";
+            for (int i = 0; i < e.n; i++) {
+                CLOSE c = new CLOSE(); c.h = (uint)Marshal.ReadInt32(list, i * 20);
+                if (String.Format("0x{0:X8}_0x{1:X8}", Marshal.ReadInt32(list, i * 20 + 8), Marshal.ReadInt32(list, i * 20 + 4)).Equals(luid, StringComparison.OrdinalIgnoreCase)) { for (int k = 0; k < 2080; k += 4) Marshal.WriteInt32(b, k, 0); if (Query(c.h, 8, b, 2080)) name = Marshal.PtrToStringUni(b) ?? ""; }
+                D3DKMTCloseAdapter(ref c);
+            }
+        } catch { } finally { Marshal.FreeHGlobal(list); Marshal.FreeHGlobal(b); }
+        return name;
+    }
     // Returns "name|MHz|memory MHz|fan RPM|power %|temperature" for the card whose name matches best, or an empty text.
     public static string Read(string want) {
         string best = ""; int score = -1; IntPtr list = Marshal.AllocHGlobal(20 * 32), b = Marshal.AllocHGlobal(4 * 520);
@@ -17753,6 +18131,7 @@ function Add-STGpuGuide($pg) {
     [void]$btns.Children.Add((New-STButton 'Get the latest driver' 'Ghost' { Open-STUrl (Get-STDriverUrl ([string]$this.Tag)) } $v ([string][char]0xE896)))
     [void]$card.Child.Children.Add($btns)
     [void]$sec.Wrap.Children.Add($card)
+    if (Test-STGpuVendor 'NVIDIA') { [void]$sec.Wrap.Children.Add((New-STNvGameCard)) }
 }
 
 # ---------------------------------------------------------------------------
@@ -18016,6 +18395,7 @@ function Add-STProcTools($pg) {
     $UI.StartupPanel = New-STPanel -Margin '0,10,0,0'
     [void]$su.Child.Children.Add($UI.StartupPanel)
     [void]$sec.Wrap.Children.Add($su)
+    [void]$sec.Wrap.Children.Add((New-STTaskCard))
 
     $ax = New-STCard 'Pre-installed apps' 'Remove Windows apps you never use, for your account. You can reinstall any of them from the Microsoft Store.' ([string][char]0xE74D)
     $UI.AppxPanel = New-STPanel -Margin '0,10,0,0'
@@ -18114,12 +18494,11 @@ function Show-STMem($m) {
 }
 function Update-STMem { Invoke-STCall 'Get-STMemInfo' @() 'Reading memory...' { param($r, $err) if (-not $err) { Show-STMem $r.Result } } }
 function Update-STStartup { Invoke-STCall 'Get-STStartupItems' @() 'Reading startup apps...' { param($r, $err) Show-STStartup $r $err } }
-function Show-STStartup($r, $err) {
-    $p = $UI.StartupPanel
+function Show-STStartup($r, $err, $p = $UI.StartupPanel, [string]$None = 'No startup apps found.', [string]$Tip = 'On = starts with Windows', [scriptblock]$Do = $null) {
     $p.Children.Clear()
     if ($err) { [void]$p.Children.Add((New-STText $err 12.5 'Warn' -Wrap)); return }
     $items = @($r.Result)
-    if (-not $items.Count) { [void]$p.Children.Add((New-STText 'No startup apps found.' 12.5 'Muted')); return }
+    if (-not $items.Count) { [void]$p.Children.Add((New-STText $None 12.5 'Muted')); return }
     foreach ($it in $items) {
         $g = New-Object System.Windows.Controls.Grid
         $g.Margin = '0,5,0,5'
@@ -18128,7 +18507,7 @@ function Show-STStartup($r, $err) {
         $tx = New-STPanel
         $nm = New-STText ([string]$it.Name) 13 'Text' -Wrap
         [void]$tx.Children.Add($nm)
-        $cmd = New-STText "$($it.Scope)  |  $($it.Command)" 11 'Faint'
+        $cmd = New-STText ((@($it.Scope, $it.Command) | Where-Object { $_ }) -join '  |  ') 11 'Faint'
         $cmd.TextTrimming = 'CharacterEllipsis'
         $cmd.ToolTip = [string]$it.Command
         [void]$tx.Children.Add($cmd)
@@ -18140,8 +18519,8 @@ function Show-STStartup($r, $err) {
         $sw.Margin = '12,0,0,0'
         $sw.VerticalAlignment = 'Center'
         $sw.IsEnabled = [bool]$ST.Hw.IsAdmin -or [bool]$UI.Snapshot
-        $sw.ToolTip = 'On = starts with Windows'
-        $sw.Add_Click({ Invoke-STCall 'Set-STStartupItem' @([string]$this.Tag, [bool]$this.IsChecked) 'Changing startup app...' { param($r, $err) if ($err) { Show-STMessage 'Startup app not changed' $err } else { Set-STStatus 'Startup app changed. It takes effect the next time you sign in.' }; Update-STStartup } })
+        $sw.ToolTip = $Tip
+        if ($Do) { $sw.Add_Click($Do) } else { $sw.Add_Click({ Invoke-STCall 'Set-STStartupItem' @([string]$this.Tag, [bool]$this.IsChecked) 'Changing startup app...' { param($r, $err) if ($err) { Show-STMessage 'Startup app not changed' $err } else { Set-STStatus 'Startup app changed. It takes effect the next time you sign in.' }; Update-STStartup } }) }
         [System.Windows.Controls.Grid]::SetColumn($sw, 1)
         [void]$g.Children.Add($sw)
         [void]$p.Children.Add($g)
@@ -18556,6 +18935,16 @@ function Open-STGenerator {
 #  Update log: every update with its day, the newest first
 # ---------------------------------------------------------------------------
 $Global:STNews = @(
+    @('6.0', 'Jan 2, 2027', @(
+        'Record my game, new on the Live page: average FPS, 1% low, stutters and a curve of the whole recording, counted the way reviewers do. It says what holds you back: graphics card, processor, heat, power, memory or a limit.'
+        'It keeps your last six recordings and compares two of the same game, so you see if a change really helped.'
+        'Find the driver behind stutters: one minute of play, and it names the driver that stopped a processor core for too long, and what to do about it.'
+        'What went wrong on this PC? Reads blue screens, sudden restarts, hardware errors, drive and graphics driver faults of the last 30 days and says what they point to.'
+        'NVIDIA settings for one game on the Graphics page: its own FPS limit, V-Sync, Low Latency Mode and power mode, and one button back.'
+        'The laptop guide got level 4 for strong gaming laptops and level 5 for experts: 28 more steps.'
+        'Check my laptop now also shows the power of the graphics chip and every memory stick.'
+        'Scheduled tasks of other programs, next to the startup apps. It says which ones should stay on.'
+        'The registry values of the switches in one list, with what they control, and a backup file for them that works without Shadow Tweaks.')),
     @('5.9', 'Jan 1, 2027', @(
         'Laptops: a guide from easy to advanced, new at the top of the Laptop page. 42 steps, each with what to do, the gain, the downside, how you test it and how you undo it.'
         'Check my laptop: looks at charger, battery, memory, drive, heat, screen and performance mode, says what holds your laptop back, and turns on what helps.'
@@ -19091,6 +19480,9 @@ function Build-STLive {
     }
     $ch.Pick(0)
     [void]$w2.Children.Add($ch)
+
+    $sf = New-STSection $pg 'Find the problem' 'What holds your FPS back, which driver causes stutters, and what Windows noted about crashes.' -Full
+    foreach ($c in @((New-STGameCard), (New-STTroubleCard))) { [void]$sf.Wrap.Children.Add($c) }
 
     $sec = New-STSection $pg 'Processor and graphics card' 'One bar for each processor core, and what the graphics driver reports about the card.'
     $sec.Wrap.Tag = 'half'
@@ -20222,6 +20614,722 @@ function Show-STCommands([string]$Kind) {
         [void]$p.Children.Add($w)
     }
 }
+$Global:STTraceCode = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class ShadowDriver { public string Name; public int Dpc, Isr, Long; public double DpcMaxUs, IsrMaxUs, TotalMs, MaxAtSec; }
+public class ShadowLong { public string Name; public ulong Routine; public long Begin, End; public int Cpu; public bool Isr; }
+public class ShadowFrames { public int Count, Stutters; public double Fps, Low1, Low01, WorstMs, StutterPercent; public List<int> StutterAt = new List<int>(); }
+
+// Writes down every frame of every program and, on request, every driver routine that stops a core, with what Windows has. Nothing is loaded into the game.
+// The numbers are offsets in the Windows structures of a 64-bit program (evntrace.h, evntcons.h, evntprov.h).
+public sealed class ShadowTrace
+{
+    delegate void RecordCallback(IntPtr record);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int StartTraceW(out ulong session, string name, IntPtr properties);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int ControlTraceW(ulong session, string name, IntPtr properties, uint code);
+    [DllImport("advapi32.dll")] static extern int EnableTraceEx2(ulong session, ref Guid provider, uint code, byte level, ulong anyKeyword, ulong allKeyword, uint timeout, IntPtr parameters);
+    [DllImport("advapi32.dll")] static extern int TraceQueryInformation(ulong session, int what, [Out] uint[] data, uint size, out uint got);
+    [DllImport("advapi32.dll")] static extern int TraceSetInformation(ulong session, int what, uint[] data, uint size);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern ulong OpenTraceW(IntPtr logfile);
+    [DllImport("advapi32.dll")] static extern int ProcessTrace(ulong[] handles, uint count, IntPtr start, IntPtr end);
+    [DllImport("advapi32.dll")] static extern int CloseTrace(ulong handle);
+
+    static void Check(int error, string what) { if (error != 0) throw new Win32Exception(error, what + ": " + new Win32Exception(error).Message + " (" + error + ")"); }
+    static IntPtr Zeroed(int size) { IntPtr p = Marshal.AllocHGlobal(size); for (int i = 0; i < size; i += 8) Marshal.WriteInt64(p, i, 0); return p; }
+
+    // ----- Recording. EVENT_TRACE_PROPERTIES (120 bytes), then 1024 characters for the session name and 1024 for the file name.
+    const int PropSize = 120, NameBytes = 2048;
+    static IntPtr Properties()
+    {
+        IntPtr p = Zeroed(PropSize + 2 * NameBytes);
+        Marshal.WriteInt32(p, 0, PropSize + 2 * NameBytes);     // Wnode.BufferSize
+        Marshal.WriteInt32(p, 112, PropSize + NameBytes);       // LogFileNameOffset
+        Marshal.WriteInt32(p, 116, PropSize);                   // LoggerNameOffset
+        return p;
+    }
+
+    public static void Start(string name, string file, int maxMB, bool drivers, bool win11)
+    {
+        if (IntPtr.Size != 8) throw new NotSupportedException("This check needs 64-bit Windows PowerShell.");
+        Stop(name);                                             // a session outlives the program that started it
+        IntPtr p = Properties(); ulong s = 0; bool ok = false;
+        try
+        {
+            byte[] f = Encoding.Unicode.GetBytes(file); Guid id = Guid.NewGuid();
+            Marshal.Copy(f, 0, IntPtr.Add(p, PropSize + NameBytes), Math.Min(f.Length, NameBytes - 2));
+            Marshal.Copy(id.ToByteArray(), 0, IntPtr.Add(p, 24), 16);          // Wnode.Guid: an own one, not SystemTraceControlGuid
+            Marshal.WriteInt32(p, 40, 1);                                      // Wnode.ClientContext: 1 = QPC clock
+            Marshal.WriteInt32(p, 44, 0x20000);                                // Wnode.Flags: WNODE_FLAG_TRACED_GUID
+            Marshal.WriteInt32(p, 48, drivers ? 128 : 64);                     // BufferSize in KB
+            Marshal.WriteInt32(p, 52, Environment.ProcessorCount * 4);         // MinimumBuffers, made ready at the start: a driver routine cannot wait for a new one
+            Marshal.WriteInt32(p, 56, Environment.ProcessorCount * 8);         // MaximumBuffers
+            Marshal.WriteInt32(p, 60, maxMB);                                  // MaximumFileSize: Windows ends the recording there
+            Marshal.WriteInt32(p, 64, 1 | (drivers ? 0x02000000 : 0));         // LogFileMode: sequential, EVENT_TRACE_SYSTEM_LOGGER_MODE
+            Marshal.WriteInt32(p, 72, drivers ? 0x4 | 0x20 | 0x40 : 0);        // EnableFlags: IMAGE_LOAD, DPC, INTERRUPT
+            Check(StartTraceW(out s, name, p), "StartTrace");
+            if (drivers)
+            {
+                // Wdf01000.sys runs the routines of many drivers. With PERF_WDF_DPC and PERF_WDF_INTERRUPT it writes down whose routine it calls.
+                // Without them only that name is missing, so an error does not matter.
+                uint[] mask = new uint[8]; uint got;
+                if (TraceQueryInformation(s, 4, mask, 32, out got) == 0) { mask[4] |= 0x01000000 | 0x02000000; TraceSetInformation(s, 4, mask, 32); }
+            }
+            Enable(s, id, "CA11C036-0102-4A2D-A6AD-F03CFED5D3C9", 0x8000000000000002, 42, 55);      // Microsoft-Windows-DXGI: DirectX 10, 11, 12
+            Enable(s, id, "783ACA0A-790E-4D7F-8451-AA850511C6B9", 0x8000000000000002, 1);           // Microsoft-Windows-D3D9
+            Enable(s, id, "802EC45A-1E99-4B83-9920-87C98277BA9D", win11 ? 0x8000001UL : 1UL, 184);  // Microsoft-Windows-DxgKrnl: Vulkan, OpenGL
+            ok = true;
+        }
+        finally { Marshal.FreeHGlobal(p); if (!ok && s != 0) Stop(name); }
+    }
+
+    // Only the named event numbers: Windows drops all others before they reach the file
+    static void Enable(ulong session, Guid id, string provider, ulong keyword, params ushort[] ids)
+    {
+        Guid g = new Guid(provider); IntPtr p = Zeroed(128);
+        try
+        {
+            Marshal.WriteInt32(p, 0, 2);                               // ENABLE_TRACE_PARAMETERS (48): Version
+            Marshal.WriteInt32(p, 4, 0x10);                            //   EnableProperty: EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0
+            Marshal.Copy(id.ToByteArray(), 0, IntPtr.Add(p, 12), 16);  //   SourceId
+            Marshal.WriteIntPtr(p, 32, IntPtr.Add(p, 48));             //   EnableFilterDesc
+            Marshal.WriteInt32(p, 40, 1);                              //   FilterDescCount
+            Marshal.WriteIntPtr(p, 48, IntPtr.Add(p, 64));             // EVENT_FILTER_DESCRIPTOR (16): Ptr
+            Marshal.WriteInt32(p, 56, 4 + 2 * ids.Length);             //   Size: must agree with Count, or the call fails
+            Marshal.WriteInt32(p, 60, unchecked((int)0x80000200));     //   Type: EVENT_FILTER_TYPE_EVENT_ID
+            Marshal.WriteByte(p, 64, 1);                               // EVENT_FILTER_EVENT_ID: FilterIn
+            Marshal.WriteInt16(p, 66, (short)ids.Length);              //   Count
+            for (int i = 0; i < ids.Length; i++) Marshal.WriteInt16(p, 68 + 2 * i, (short)ids[i]);
+            Check(EnableTraceEx2(session, ref g, 1, 0, keyword, keyword, 0, p), "EnableTraceEx2 " + provider);
+        }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    // Comes back with the number of lost events and buffers, or -1 when no such recording ran
+    public static int Stop(string name)
+    {
+        IntPtr p = Properties();
+        try { return ControlTraceW(0, name, p, 1) == 0 ? Marshal.ReadInt32(p, 88) + Marshal.ReadInt32(p, 96) : -1; }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    // ----- Reading
+    struct Image { public ulong Base, End; public string Name; }
+    static long Half(string guid, int at) { return BitConverter.ToInt64(new Guid(guid).ToByteArray(), at); }
+    static readonly long Dxgi1 = Half("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9", 0), Dxgi2 = Half("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9", 8),
+        D3d1 = Half("783ACA0A-790E-4D7F-8451-AA850511C6B9", 0), D3d2 = Half("783ACA0A-790E-4D7F-8451-AA850511C6B9", 8),
+        Krnl1 = Half("802EC45A-1E99-4B83-9920-87C98277BA9D", 0), Krnl2 = Half("802EC45A-1E99-4B83-9920-87C98277BA9D", 8),
+        Perf1 = Half("CE1DBFB4-137E-4DA6-87B0-3F59AA102CBC", 0), Perf2 = Half("CE1DBFB4-137E-4DA6-87B0-3F59AA102CBC", 8),
+        Img1 = Half("2CB15D1D-5FC1-11D2-ABE1-00A0C911F518", 0), Img2 = Half("2CB15D1D-5FC1-11D2-ABE1-00A0C911F518", 8);
+
+    public long Freq, First, Last; public int Lost, Events, Bad; public string Error;
+    public Dictionary<int, Dictionary<long, List<long>>> Dx = new Dictionary<int, Dictionary<long, List<long>>>(), Kernel = new Dictionary<int, Dictionary<long, List<long>>>();
+    public List<ShadowLong> Long = new List<ShadowLong>();                  // every routine over Microsoft's limit, to compare with the stutters
+    readonly Dictionary<ulong, ShadowDriver> routines = new Dictionary<ulong, ShadowDriver>();
+    readonly List<Image> images = new List<Image>();
+    readonly long[] wdfAt = new long[4096], wdfRoutine = new long[4096];    // per core, one half for DPCs, one for interrupts
+
+    public static ShadowTrace Read(string file)
+    {
+        if (IntPtr.Size != 8) throw new NotSupportedException("This check needs 64-bit Windows PowerShell.");
+        ShadowTrace r = new ShadowTrace(); RecordCallback back = r.OnRecord;    // this reference must live until ProcessTrace is back
+        IntPtr p = Zeroed(448), n = Marshal.StringToHGlobalUni(file); ulong h = ulong.MaxValue;
+        try
+        {
+            Marshal.WriteIntPtr(p, 0, n);                                           // EVENT_TRACE_LOGFILEW (448): LogFileName
+            Marshal.WriteInt32(p, 28, 0x10000000 | 0x1000);                         //   ProcessTraceMode: EVENT_RECORD, RAW_TIMESTAMP
+            Marshal.WriteIntPtr(p, 424, Marshal.GetFunctionPointerForDelegate(back)); // EventRecordCallback
+            h = OpenTraceW(p);
+            if (h == ulong.MaxValue) Check(Marshal.GetLastWin32Error(), "OpenTrace");
+            int clock = Marshal.ReadInt32(p, 392);                                  //   LogfileHeader.ReservedFlags: 1 QPC, 2 system time, 3 processor cycles
+            r.Freq = clock == 2 ? 10000000L : clock == 3 ? 1000000L * Marshal.ReadInt32(p, 172) : Marshal.ReadInt64(p, 376);
+            r.Lost = Marshal.ReadInt32(p, 168) + Marshal.ReadInt32(p, 396);         //   LogfileHeader.EventsLost, BuffersLost
+            Check(ProcessTrace(new ulong[] { h }, 1, IntPtr.Zero, IntPtr.Zero), "ProcessTrace");
+            if (r.Error != null) throw new InvalidOperationException(r.Error);
+        }
+        finally { if (h != ulong.MaxValue) CloseTrace(h); GC.KeepAlive(back); Marshal.FreeHGlobal(n); Marshal.FreeHGlobal(p); }
+        return r;
+    }
+
+    // An exception must not leave this function: ProcessTrace would end with ERROR_NOACCESS
+    public void OnRecord(IntPtr r)
+    {
+        try
+        {
+            long at = Marshal.ReadInt64(r, 16), g1 = Marshal.ReadInt64(r, 24), g2 = Marshal.ReadInt64(r, 32);
+            int flags = Marshal.ReadInt16(r, 4), id = (ushort)Marshal.ReadInt16(r, 40), op = Marshal.ReadByte(r, 45), len = (ushort)Marshal.ReadInt16(r, 86);
+            int cpu = (flags & 0x200) != 0 ? (ushort)Marshal.ReadInt16(r, 80) : Marshal.ReadByte(r, 80);
+            IntPtr d = Marshal.ReadIntPtr(r, 96);
+            Events++; if (First == 0) First = at; Last = at;
+            if (g1 == Perf1 && g2 == Perf2)
+            {
+                bool isr = op == 67 || op == 50; int slot = (cpu & 2047) + (isr || op == 96 ? 2048 : 0);
+                if ((op == 98 || op == 96) && len >= 8) { wdfAt[slot] = at; wdfRoutine[slot] = Marshal.ReadInt64(d, 0); }
+                else if ((isr || op == 68 || op == 69 || op == 66) && len >= 16)
+                {
+                    // The event is written when the routine is over. Its first field is the time when the routine began, in the clock of the recording.
+                    long begin = Marshal.ReadInt64(d, 0); double us = (at - begin) * 1000000.0 / Freq;
+                    ulong routine = (ulong)(wdfAt[slot] >= begin ? wdfRoutine[slot] : Marshal.ReadInt64(d, 8)); wdfAt[slot] = 0;
+                    if (us < 0 || us > 10000000) { Bad++; return; }
+                    ShadowDriver v; if (!routines.TryGetValue(routine, out v)) routines[routine] = v = new ShadowDriver();
+                    v.TotalMs += us / 1000; if (us > Math.Max(v.DpcMaxUs, v.IsrMaxUs)) v.MaxAtSec = (begin - First) / (double)Freq;
+                    if (isr) { v.Isr++; v.IsrMaxUs = Math.Max(v.IsrMaxUs, us); } else { v.Dpc++; v.DpcMaxUs = Math.Max(v.DpcMaxUs, us); }
+                    if (us > (isr ? 25 : 100)) { v.Long++; Long.Add(new ShadowLong { Routine = routine, Begin = begin, End = at, Cpu = cpu, Isr = isr }); }
+                }
+            }
+            else if (g1 == Img1 && g2 == Img2)
+            {
+                // 10 loaded, 2 unloaded, 3 and 4 the list of what is loaded. Only the kernel half of the addresses counts.
+                if ((op == 10 || op == 2 || op == 3 || op == 4) && len > 58 && Marshal.ReadInt64(d, 0) < 0)
+                {
+                    Image m = new Image(); m.Base = (ulong)Marshal.ReadInt64(d, 0); m.End = m.Base + (ulong)Marshal.ReadInt64(d, 8);
+                    string f = Marshal.PtrToStringUni(IntPtr.Add(d, 56), (len - 56) / 2).TrimEnd('\0'); m.Name = f.Substring(f.LastIndexOf('\\') + 1);
+                    images.Add(m);
+                }
+            }
+            else if (g1 == Dxgi1 && g2 == Dxgi2)
+            {
+                // A 32-bit program writes pointers of 4 bytes. DXGI_PRESENT_TEST (1) shows nothing, the program only asks whether its window can be seen.
+                int ptr = (flags & 0x20) != 0 ? 4 : 8;
+                if ((id == 42 || id == 55) && len >= ptr + 4 && (Marshal.ReadInt32(d, ptr) & 1) == 0) Add(Dx, r, ptr == 4 ? (uint)Marshal.ReadInt32(d, 0) : Marshal.ReadInt64(d, 0), at);
+            }
+            else if (g1 == D3d1 && g2 == D3d2) { if (id == 1 && len >= 8) Add(Dx, r, (flags & 0x20) != 0 ? (uint)Marshal.ReadInt32(d, 0) : Marshal.ReadInt64(d, 0), at); }
+            else if (g1 == Krnl1 && g2 == Krnl2) { if (id == 184 && len >= 12) Add(Kernel, r, Marshal.ReadInt64(d, 4), at); }      // hContext, then hWindow
+        }
+        catch (Exception e) { if (Error == null) Error = e.Message; }
+    }
+    static void Add(Dictionary<int, Dictionary<long, List<long>>> to, IntPtr r, long key, long at)
+    {
+        int pid = Marshal.ReadInt32(r, 12); Dictionary<long, List<long>> a; List<long> b;
+        if (!to.TryGetValue(pid, out a)) to[pid] = a = new Dictionary<long, List<long>>();
+        if (!a.TryGetValue(key, out b)) a[key] = b = new List<long>();
+        b.Add(at);
+    }
+
+    // The frames of one program: its picture (swap chain) with the most frames. Vulkan and OpenGL have none, there the window counts.
+    public List<long> Frames(int pid)
+    {
+        List<long> a = Most(Dx, pid), b = Most(Kernel, pid); if (b.Count > 2 * a.Count) a = b;
+        a.Sort(); return a;
+    }
+    static List<long> Most(Dictionary<int, Dictionary<long, List<long>>> from, int pid)
+    {
+        List<long> best = new List<long>(); Dictionary<long, List<long>> a;
+        if (from.TryGetValue(pid, out a)) foreach (List<long> b in a.Values) if (b.Count > best.Count) best = b;
+        return best;
+    }
+
+    // Average, 1% low, 0.1% low and stutters exactly as CapFrameX counts them
+    public ShadowFrames Stats(List<long> t)
+    {
+        ShadowFrames r = new ShadowFrames(); int n = t.Count - 1; if (n < 1) return r;
+        double[] f = new double[n]; double sum = 0, bad = 0, run = 0;
+        for (int i = 0; i < n; i++) { f[i] = (t[i + 1] - t[i]) * 1000.0 / Freq; sum += f[i]; }
+        double[] s = (double[])f.Clone(); Array.Sort(s);
+        r.Count = n; r.Fps = 1000.0 * n / sum; r.WorstMs = s[n - 1]; r.Low1 = Low(s, 0.99); r.Low01 = Low(s, 0.999);
+        int win = Math.Max(1, Convert.ToInt32(Math.Sqrt(sum / n) * 10));
+        for (int i = 0; i < n; i++)
+        {
+            run += Calm(f, i); if (i >= win) run -= Calm(f, i - win);
+            if (f[i] > 2.5 * run / Math.Min(i + 1, win)) { r.Stutters++; r.StutterAt.Add(i); bad += f[i]; }
+        }
+        r.StutterPercent = 100 * bad / sum; return r;
+    }
+    // The frames between two points in time
+    public static List<long> Cut(List<long> t, long from, long to) { List<long> r = new List<long>(); foreach (long x in t) if (x >= from && x <= to) r.Add(x); return r; }
+    // Frames in every second, for the curve. The last second is not full and stays out.
+    public double[] Seconds(List<long> t)
+    {
+        if (t.Count < 2) return new double[0]; double[] r = new double[(int)((t[t.Count - 1] - t[0]) / Freq)];
+        foreach (long x in t) { int i = (int)((x - t[0]) / Freq); if (i < r.Length) r[i]++; }
+        return r;
+    }
+    // How many percent of the frames took as long as the middle one, give or take 5%. With an FPS limit it is nearly all of them.
+    public double Even(List<long> t)
+    {
+        int n = t.Count - 1; if (n < 1) return 0; double[] f = new double[n]; for (int i = 0; i < n; i++) f[i] = t[i + 1] - t[i];
+        Array.Sort(f); double m = f[n / 2]; int c = 0; foreach (double x in f) if (Math.Abs(x - m) <= 0.05 * m) c++; return 100.0 * c / n;
+    }
+    static double Calm(double[] f, int i) { return i > 0 && f[i] > 3 * f[i - 1] ? f[i - 1] : f[i]; }
+    static double Low(double[] sorted, double q)
+    {
+        int n = sorted.Length; double h = (n + 1 / 3.0) * q + 1 / 3.0; int k = (int)h;
+        double x = k < 1 ? sorted[0] : k >= n ? sorted[n - 1] : sorted[k - 1] + (h - k) * (sorted[k] - sorted[k - 1]);
+        double sum = 0; int c = 0; for (int i = n - 1; i >= 0 && sorted[i] >= x; i--) { sum += sorted[i]; c++; }
+        return 1000.0 * c / sum;
+    }
+
+    // Every driver with the time it held a core, the longest single run first. Long: runs over Microsoft's limit, 100 microseconds for a DPC and 25 for an interrupt
+    public List<ShadowDriver> Drivers()
+    {
+        images.Sort(delegate(Image a, Image b) { return a.Base.CompareTo(b.Base); });
+        ulong[] start = new ulong[images.Count]; for (int i = 0; i < start.Length; i++) start[i] = images[i].Base;
+        foreach (ShadowLong x in Long) x.Name = NameOf(start, x.Routine);
+        Dictionary<string, ShadowDriver> all = new Dictionary<string, ShadowDriver>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<ulong, ShadowDriver> x in routines)
+        {
+            string name = NameOf(start, x.Key); ShadowDriver d, v = x.Value;
+            if (!all.TryGetValue(name, out d)) { d = new ShadowDriver(); d.Name = name; all[name] = d; }
+            if (Math.Max(v.DpcMaxUs, v.IsrMaxUs) > Math.Max(d.DpcMaxUs, d.IsrMaxUs)) d.MaxAtSec = v.MaxAtSec;
+            d.DpcMaxUs = Math.Max(d.DpcMaxUs, v.DpcMaxUs); d.IsrMaxUs = Math.Max(d.IsrMaxUs, v.IsrMaxUs);
+            d.Dpc += v.Dpc; d.Isr += v.Isr; d.Long += v.Long; d.TotalMs += v.TotalMs;
+        }
+        List<ShadowDriver> l = new List<ShadowDriver>(all.Values);
+        l.Sort(delegate(ShadowDriver a, ShadowDriver b) { return Math.Max(b.DpcMaxUs, b.IsrMaxUs).CompareTo(Math.Max(a.DpcMaxUs, a.IsrMaxUs)); });
+        return l;
+    }
+    // For every stutter: the driver whose long runs took most of one core during that frame, and how many milliseconds. Call Drivers() first, it finds the names.
+    // It is a reason only when the milliseconds come near the length of the frame.
+    public List<KeyValuePair<string, double>> During(List<long> t, ShadowFrames s)
+    {
+        List<KeyValuePair<string, double>> r = new List<KeyValuePair<string, double>>();
+        foreach (int i in s.StutterAt)
+        {
+            Dictionary<string, double> sum = new Dictionary<string, double>(); string name = ""; double most = 0;
+            foreach (ShadowLong x in Long)
+            {
+                double ms = (Math.Min(x.End, t[i + 1]) - Math.Max(x.Begin, t[i])) * 1000.0 / Freq, had; if (ms <= 0) continue;
+                string k = x.Name + "|" + x.Cpu; sum.TryGetValue(k, out had); sum[k] = had += ms; if (had > most) { most = had; name = x.Name; }
+            }
+            r.Add(new KeyValuePair<string, double>(name, most));
+        }
+        return r;
+    }
+    string NameOf(ulong[] start, ulong routine)
+    {
+        int i = Array.BinarySearch(start, routine); if (i < 0) i = ~i - 1;
+        return i >= 0 && routine < images[i].End ? images[i].Name : "unknown driver";
+    }
+}
+
+// How busy the processor is, its busiest core and the busiest thread of one program: one question to Windows each, nothing is opened inside the program.
+// The numbers are offsets in the Windows structures of a 64-bit program (SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION).
+public sealed class ShadowLoad
+{
+    [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int what, IntPtr data, int size, out int got);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [StructLayout(LayoutKind.Sequential)] struct Perf { public int Size; public IntPtr Commit, Limit, Peak, Total, Free, Cache, KTotal, KPaged, KNon, Page; public int Handles, Procs, Threads; }
+    [DllImport("psapi.dll")] static extern bool GetPerformanceInfo(out Perf p, int size);
+    public double Cpu, Core, Thread, FreePercent, CommitPercent;     // percent of the time since the last look. Thread: -1 = the program was not found
+    IntPtr buf = Marshal.AllocHGlobal(1 << 20); int size = 1 << 20, last; long at; long[] idle = new long[0], all = new long[0]; Dictionary<long, long> had = new Dictionary<long, long>();
+
+    public static int Front() { int id; IntPtr w = GetForegroundWindow(); if (w == IntPtr.Zero) return 0; GetWindowThreadProcessId(w, out id); return id; }
+    public void Close() { Marshal.FreeHGlobal(buf); buf = IntPtr.Zero; }
+
+    // False on the first look, which only starts the counting
+    public bool Read(int pid)
+    {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp(); double gone = (now - at) * 1e7 / System.Diagnostics.Stopwatch.Frequency; bool ok = at != 0 && gone > 0; at = now;
+        int got; int n = 0; if (NtQuerySystemInformation(8, buf, size, out got) == 0) n = got / 48;
+        long[] i2 = new long[n], a2 = new long[n]; double sum = 0, top = 0; int count = 0;
+        for (int i = 0; i < n; i++)
+        {
+            i2[i] = Marshal.ReadInt64(buf, i * 48); a2[i] = Marshal.ReadInt64(buf, i * 48 + 8) + Marshal.ReadInt64(buf, i * 48 + 16);     // idle, then kernel (idle is part of it) and user
+            if (i >= idle.Length || a2[i] <= all[i]) continue;
+            double busy = 100 - 100.0 * (i2[i] - idle[i]) / (a2[i] - all[i]); busy = Math.Max(0, Math.Min(100, busy)); sum += busy; count++; if (busy > top) top = busy;
+        }
+        idle = i2; all = a2; Cpu = count > 0 ? sum / count : 0; Core = top;
+
+        int e; while ((e = NtQuerySystemInformation(5, buf, size, out got)) == unchecked((int)0xC0000004) && size < 1 << 26) { size = Math.Max(size * 2, got + 65536); Marshal.FreeHGlobal(buf); buf = Marshal.AllocHGlobal(size); }
+        Dictionary<long, long> t2 = new Dictionary<long, long>(); Thread = -1;
+        if (e == 0 && pid > 0)
+            for (long p = 0; ;)
+            {
+                IntPtr b = new IntPtr(buf.ToInt64() + p);
+                if (Marshal.ReadInt64(b, 0x50) == pid)
+                {
+                    int threads = Marshal.ReadInt32(b, 4); Thread = 0;
+                    for (int k = 0; k < threads; k++)
+                    {
+                        int q = 0x100 + k * 0x50; long id = Marshal.ReadInt64(b, q + 0x30), used = Marshal.ReadInt64(b, q) + Marshal.ReadInt64(b, q + 8), before; t2[id] = used;
+                        if (ok && pid == last && had.TryGetValue(id, out before)) Thread = Math.Max(Thread, Math.Min(100, 100.0 * (used - before) / gone));
+                    }
+                    break;
+                }
+                int next = Marshal.ReadInt32(b, 0); if (next == 0) break; p += next;
+            }
+        had = t2; last = pid;
+        Perf m; if (GetPerformanceInfo(out m, Marshal.SizeOf(typeof(Perf))) && m.Total != IntPtr.Zero && m.Limit != IntPtr.Zero) { FreePercent = 100.0 * m.Free.ToInt64() / m.Total.ToInt64(); CommitPercent = 100.0 * m.Commit.ToInt64() / m.Limit.ToInt64(); }
+        return ok;
+    }
+}
+
+// The NVIDIA driver's own word on load and on why the card does not run faster. nvml.dll is part of the driver.
+public sealed class ShadowNvml
+{
+    [StructLayout(LayoutKind.Sequential)] struct Rates { public uint Gpu, Memory; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibraryW(string file);
+    [DllImport("nvml.dll")] static extern int nvmlInit_v2();
+    [DllImport("nvml.dll")] static extern int nvmlShutdown();
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetCount_v2(out uint n);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetHandleByIndex_v2(uint i, out IntPtr d);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetUtilizationRates(IntPtr d, out Rates r);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetCurrentClocksThrottleReasons(IntPtr d, out ulong r);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetPowerSource(IntPtr d, out uint s);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetTemperature(IntPtr d, int which, out uint t);
+    List<IntPtr> cards = new List<IntPtr>();
+    public int Load = -1, Temp; public long Why; public bool WeakCharger;
+    // Only the one in the Windows folder: loaded by its full path first, so no other folder is searched
+    public ShadowNvml() { if (LoadLibraryW(Environment.SystemDirectory + "\\nvml.dll") == IntPtr.Zero) throw new DllNotFoundException("nvml.dll"); if (nvmlInit_v2() != 0) return; uint n; if (nvmlDeviceGetCount_v2(out n) != 0) return; for (uint i = 0; i < n && i < 4; i++) { IntPtr d; if (nvmlDeviceGetHandleByIndex_v2(i, out d) == 0) cards.Add(d); } }
+    // The busiest card counts. Why: 0x4 and 0x80 power, 0x20 and 0x40 heat, 0x8 either of them
+    public void Read()
+    {
+        Load = -1; Why = 0; Temp = 0;
+        foreach (IntPtr d in cards) { Rates r; ulong w; uint t; if (nvmlDeviceGetUtilizationRates(d, out r) != 0 || (int)r.Gpu <= Load) continue; Load = (int)r.Gpu; Why = nvmlDeviceGetCurrentClocksThrottleReasons(d, out w) == 0 ? (long)w : 0; Temp = nvmlDeviceGetTemperature(d, 0, out t) == 0 ? (int)t : 0; }
+        try { uint s; if (cards.Count > 0 && nvmlDeviceGetPowerSource(cards[0], out s) == 0 && s == 2) WeakCharger = true; } catch (EntryPointNotFoundException) { }   // drivers before 2020 do not have it
+    }
+    public void Close() { cards.Clear(); nvmlShutdown(); }
+}
+'@
+# ---------------------------------------------------------------------------
+#  Record my game (6.0): the recorder and its card on the Live page
+# ---------------------------------------------------------------------------
+# Runs in its own thread. Windows itself writes down every picture of every program into a file, nothing is loaded into the game. Once a second it reads a few numbers.
+$Global:STGameScript = @'
+param($S, $Code)
+$ErrorActionPreference = 'Stop'; $on = $false; $nv = $null; $load = $null
+function New-Ctr([string]$Cat, [string]$Name, [string]$Inst) { try { $c = New-Object System.Diagnostics.PerformanceCounter($Cat, $Name, $Inst, $true); [void]$c.NextValue(); return $c } catch { return $null } }
+try {
+    if (-not ('ShadowTrace' -as [type])) { Add-Type -IgnoreWarnings -TypeDefinition $Code }
+    $load = New-Object ShadowLoad; if ($S.Nv) { try { $nv = New-Object ShadowNvml } catch { } }
+    $perf = New-Ctr 'Processor Information' '% Processor Performance' '_Total'; $page = New-Ctr 'Memory' 'Pages Input/sec' ''; $cat = @{}
+    foreach ($n in 'GPU Engine', 'GPU Adapter Memory') { try { $c = New-Object System.Diagnostics.PerformanceCounterCategory $n; [void]$c.ReadCategory(); $cat[$n] = $c } catch { } }
+    # Without this right Windows 11 24H2 hides where the drivers lie, and they would have no names.
+    if ($S.DriverRun) { try { [Diagnostics.Process]::EnterDebugMode() } catch { } }
+    [ShadowTrace]::Start('ShadowFrames', $S.File, $S.MaxMB, $S.DriverRun, $S.Win11); $on = $true
+    $names = @{}; $prev = @{}; $list = New-Object System.Collections.ArrayList; $sw = [Diagnostics.Stopwatch]::StartNew(); $n = 0; $S.Phase = 'run'
+    while (-not $S.Stop -and $sw.Elapsed.TotalSeconds -lt $S.Seconds) {
+        Start-Sleep -Milliseconds 1000; $n++; $id = [ShadowLoad]::Front()
+        if ($id -gt 0 -and -not $names.ContainsKey($id)) { $names[$id] = ''; try { $p = [Diagnostics.Process]::GetProcessById($id); $names[$id] = $p.ProcessName; $p.Dispose() } catch { } }
+        $ok = $load.Read($id)
+        $x = @{ Tick = [Diagnostics.Stopwatch]::GetTimestamp(); At = [DateTime]::Now; Pid = $id; Name = [string]$names[$id]; Cpu = $load.Cpu; Load = $load.Cpu; Thread = $load.Thread; Free = $load.FreePercent; Commit = $load.CommitPercent; Page = 0.0; Gpu = -1.0; Sense = ''; Why = 0; Gt = 0; Vram = 0.0; Luid = ''; MHz = 0.0; Pct = [ShadowNative]::Charge() }
+        $x.Temp = [ShadowCpu.Chip]::Temp(); $x.Max = [ShadowCpu.Chip]::Limit; $x.Held = [ShadowCpu.Chip]::Held
+        # The PC slept: the clock ran on, the game did not. The recording ends before that.
+        if ($list.Count -and $x.Tick - $list[$list.Count - 1].Tick -gt 30 * [Diagnostics.Stopwatch]::Frequency) { break }
+        if ($perf) { try { $x.MHz = $S.Base * $perf.NextValue() / 100 } catch { } }; if ($page) { try { $x.Page = [double]$page.NextValue() } catch { } }
+        if ($nv) { try { $nv.Read(); $x.Gpu = [double]$nv.Load; $x.Why = $nv.Why; $x.Gt = $nv.Temp; if ($nv.WeakCharger) { $S.Weak = $true } } catch { $nv = $null } }
+        # These two lists are long, so only every fifth time
+        if ($n % 5 -eq 0) {
+            try { $x.Sense = [string][ShadowFx.GpuSense]::Read([string]$S.Gpu) } catch { }
+            if ($cat['GPU Engine']) { try {
+                $sum = @{}; $own = @{}; $next = @{}
+                foreach ($i in @($cat['GPU Engine'].ReadCategory()['utilization percentage'].Values)) {
+                    $k = [string]$i.InstanceName; $next[$k] = $i.Sample; if (-not $prev.ContainsKey($k) -or $k -notmatch 'pid_(\d+)_luid_(0x[0-9a-fA-F]+_0x[0-9a-fA-F]+).*engtype_(.+)$') { continue }
+                    $v = [System.Diagnostics.CounterSample]::Calculate($prev[$k], $i.Sample); $q = $Matches[2] + '|' + $Matches[3]; $sum[$q] = [double]$sum[$q] + $v; if ([int]$Matches[1] -eq $id) { $own[$Matches[2]] = [double]$own[$Matches[2]] + $v }
+                }
+                $prev = $next; if ($sum.Count) { $x.Gpu = [Math]::Min(100.0, [Math]::Max([double]$x.Gpu, [double]($sum.Values | Measure-Object -Maximum).Maximum)) }
+                foreach ($k in $own.Keys) { if ($own[$k] -gt 5 -and $own[$k] -gt [double]$own[$x.Luid]) { $x.Luid = $k } }
+            } catch { } }
+            if ($cat['GPU Adapter Memory']) { try { foreach ($i in @($cat['GPU Adapter Memory'].ReadCategory()['dedicated usage'].Values)) { $x.Vram = [Math]::Max($x.Vram, [double]$i.RawValue / 1GB) } } catch { } }
+        }
+        if ($ok) { [void]$list.Add($x); $S.Name = $x.Name }; $S.Secs = [int]$sw.Elapsed.TotalSeconds
+    }
+    $S.Lost = [Math]::Max(0, [ShadowTrace]::Stop('ShadowFrames')); $on = $false; $S.Phase = 'read'
+    # The game: what was in front the longest, without Windows, browsers and this app
+    $r = @{ Game = ''; S = @(); Secs = 0; Count = 0; Fps = 0.0; Low1 = 0.0; Low01 = 0.0; Worst = 0.0; Stut = 0; StutPct = 0.0; Even = 0.0; Curve = @(); Drivers = @(); During = @(); DriverRun = [bool]$S.DriverRun; Lost = [int]$S.Lost; Weak = [bool]$S.Weak; Luid = '' }
+    $top = @($list | Where-Object { $_.Name -and $_.Name -notmatch $S.NoGame } | Group-Object { $_.Pid } | Sort-Object Count -Descending)[0]
+    if ($top) {
+        $id = [int]$top.Name; $r.Game = [string]$top.Group[0].Name
+        # Its longest stretch without a break. The first 5 seconds are the way back into the game.
+        $best = @(0, -1); $from = -1
+        for ($i = 0; $i -le $list.Count; $i++) {
+            if ($i -lt $list.Count -and $list[$i].Pid -eq $id) { if ($from -lt 0) { $from = $i } } elseif ($from -ge 0) { if ($i - $from -gt $best[1] - $best[0] + 1) { $best = @($from, ($i - 1)) }; $from = -1 }
+        }
+        $a = [Math]::Min($best[0] + 5, $best[1]); $r.S = @($list.GetRange($a, $best[1] - $a + 1)); $r.Secs = $r.S.Count
+        $t0 = [long]$list[$a].Tick; $t1 = [long]$list[$best[1]].Tick
+        $tr = [ShadowTrace]::Read($S.File); $f = [ShadowTrace]::Cut($tr.Frames($id), $t0, $t1); $r.Count = $f.Count
+        if ($f.Count -ge 2) {
+            $q = $tr.Stats($f); $r.Fps = $q.Fps; $r.Low1 = $q.Low1; $r.Low01 = $q.Low01; $r.Worst = $q.WorstMs; $r.Stut = $q.Stutters; $r.StutPct = $q.StutterPercent; $r.Even = $tr.Even($f); $r.Curve = $tr.Seconds($f)
+            if ($S.DriverRun) {
+                $r.Drivers = @($tr.Drivers() | Select-Object -First 12 | ForEach-Object { @{ Name = $_.Name; Max = [Math]::Max($_.DpcMaxUs, $_.IsrMaxUs); Dpc = $_.DpcMaxUs; Isr = $_.IsrMaxUs; Long = $_.Long; Total = $_.TotalMs } })
+                $k = 0; $r.During = @(foreach ($z in $tr.During($f, $q)) { $j = $q.StutterAt[$k]; $k++; @{ Name = $z.Key; Ms = $z.Value; Frame = ($f[$j + 1] - $f[$j]) * 1000.0 / $tr.Freq } })
+            }
+        } elseif ($S.DriverRun) { $r.Drivers = @($tr.Drivers() | Select-Object -First 12 | ForEach-Object { @{ Name = $_.Name; Max = [Math]::Max($_.DpcMaxUs, $_.IsrMaxUs); Dpc = $_.DpcMaxUs; Isr = $_.IsrMaxUs; Long = $_.Long; Total = $_.TotalMs } }) }
+        $l = @($r.S | Where-Object { $_.Luid } | Group-Object { $_.Luid } | Sort-Object Count -Descending)[0]; if ($l) { $r.Luid = [string]$l.Name }
+    }
+    $S.Result = $r
+} catch { $S.Error = $_.Exception.Message; if ($_.Exception.InnerException) { $S.Error = $_.Exception.InnerException.Message } }
+finally {
+    if ($on) { try { [void][ShadowTrace]::Stop('ShadowFrames') } catch { } }
+    if ($S.DriverRun) { try { [Diagnostics.Process]::LeaveDebugMode() } catch { } }
+    if ($nv) { try { $nv.Close() } catch { } }; if ($load) { $load.Close() }
+    try { [IO.File]::Delete($S.File) } catch { }
+    $S.Done = $true
+}
+'@
+function New-STGameCard {
+    $c = New-STCard 'Record my game' 'Counts every frame the way reviewers do and says what holds your FPS back: graphics card, processor, heat, power, memory or a limit. Press the button, play for 2 to 10 minutes, come back and press Stop.' ([string][char]0xE9D9); $UI.Spots.game = $c
+    $w = New-STWrap -Margin '0,12,0,0'
+    $UI.GameBtn = New-STButton 'Record my game' 'Primary' { try { Switch-STGame $false } catch { Show-STError $_ } } $null '' '0,0,10,8'; $UI.GameBtn2 = New-STButton 'Find the driver behind stutters' 'Ghost' { try { Switch-STGame $true } catch { Show-STError $_ } } $null '' '0,0,10,8'
+    foreach ($b in $UI.GameBtn, $UI.GameBtn2) { [void]$w.Children.Add($b) }; [void]$c.Child.Children.Add($w)
+    $UI.GameSay = New-STText 'Windows itself writes the frames down. Nothing is loaded into the game, and no file of the game is touched.' 12.5 'Muted' -Wrap; $UI.GameOut = New-STPanel; $UI.RunsOut = New-STPanel
+    foreach ($x in $UI.GameSay, $UI.GameOut, $UI.RunsOut) { [void]$c.Child.Children.Add($x) }; Show-STRuns; return $c
+}
+function Switch-STGame([bool]$Drivers) {
+    # the second half of a double-click is not Stop
+    if ($UI.Game) { if ($UI.Game.S.Secs -lt 2) { return }; $UI.Game.S.Stop = $true; $UI.GameSay.Text = 'Reading the recording...'; return }
+    if (-not $ST.Hw.IsAdmin) { Show-STMessage 'Start as administrator' 'Windows only gives these numbers to a program with administrator rights. Right-click Shadow Tweaks and choose Run as administrator.'; return }
+    $dir = [string]$ST.Data; $room = 1TB; try { $room = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($dir))).AvailableFreeSpace } catch { }; if ($room -lt 500MB) { Show-STMessage 'Too little room' 'The recording needs up to 300 MB on the drive for a moment. Make some room first.'; return }
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Force -Path $dir) }
+    $sec = 600; $mb = 256; if ($Drivers) { $sec = 75; $mb = 160 }; if ($env:SHADOW_GAME_SECONDS) { $sec = [int]$env:SHADOW_GAME_SECONDS }
+    $S = [hashtable]::Synchronized(@{ File = (Join-Path $dir 'frames.etl'); Seconds = $sec; MaxMB = $mb; DriverRun = $Drivers; Win11 = ($ST.Hw.Build -ge 22000); Nv = [bool]@($ST.Hw.Gpus | Where-Object { $_.Name -match 'NVIDIA' }).Count; Gpu = [string]$ST.Hw.Gpu; Base = [double]$ST.Hw.BaseMHz; NoGame = "$Global:STNoGame|$Global:STShell"; Stop = $false; Done = $false; Phase = 'start'; Secs = 0; Name = ''; Lost = 0; Weak = $false; Error = $null; Result = $null })
+    $rs = [runspacefactory]::CreateRunspace(); $rs.Open(); $ps = [powershell]::Create(); $ps.Runspace = $rs; [void]$ps.AddScript($Global:STGameScript).AddArgument($S).AddArgument($Global:STTraceCode); $h = $ps.BeginInvoke()
+    $tm = New-Object System.Windows.Threading.DispatcherTimer; $tm.Interval = [TimeSpan]::FromMilliseconds(500); $tm.Add_Tick({ try { Update-STGame } catch { Stop-STGame; Show-STError $_ } })
+    $UI.Game = @{ S = $S; Ps = $ps; Rs = $rs; H = $h; Timer = $tm }; $UI.GameOut.Children.Clear(); $UI.GameBtn.Content = 'Stop'; $UI.GameBtn2.Visibility = 'Collapsed'; $UI.GameSay.Text = 'Starting...'; $tm.Start()
+}
+function Stop-STGame {
+    $g = $UI.Game; if (-not $g) { return }; $UI.Game = $null; $g.Timer.Stop(); $g.S.Stop = $true
+    # Windows goes on recording after the app has closed, so the recording ends here in any case.
+    if (-not $g.S.Done) { try { [void][ShadowTrace]::Stop('ShadowFrames') } catch { } } else { try { [void]$g.Ps.EndInvoke($g.H) } catch { }; try { $g.Ps.Dispose(); $g.Rs.Dispose() } catch { } }
+    if ($UI.GameBtn) { $UI.GameBtn.Content = 'Record my game'; $UI.GameBtn2.Visibility = 'Visible' }
+}
+function Update-STGame {
+    $S = $UI.Game.S
+    if (-not $S.Done) {
+        # Behind a game nothing is drawn
+        if (-not $UI.Win.IsActive -and -not $UI.Snapshot) { return }
+        if ($S.Phase -eq 'read') { $UI.GameSay.Text = 'Reading the recording...' } elseif ($S.Phase -eq 'run') { $UI.GameSay.Text = "Recording for $([Math]::Floor($S.Secs / 60)):$('{0:00}' -f ($S.Secs % 60)). Go into your game now$(if ($S.DriverRun) { ' and play for one minute' } else { ', play for 2 to 10 minutes, then come back and press Stop' })." }
+        return
+    }
+    Stop-STGame; if ($S.Error) { $UI.GameSay.Text = "The recording did not work: $($S.Error)"; return }
+    $r = $S.Result; if (-not $r.Game -or $r.S.Count -lt 5) { $UI.GameSay.Text = 'No game was in front long enough. Press the button, go into the game within a few seconds, and stay in it for at least 30 seconds.'; return }
+    if ($r.Luid) { $n = [string][ShadowFx.GpuSense]::NameOf($r.Luid); $r.Chip = $n; if ($ST.Hw.HasDgpu -and $n -and $n -ne [string]$ST.Hw.Gpu -and $n -match 'Intel|Radeon\(TM\) (Graphics|Vega)|Radeon (Graphics|Vega)|Radeon \d{3}M') { $r.Wrong = [string]$ST.Hw.Gpu } }
+    $UI.GameSay.Text = "$($r.Game), $([Math]::Floor($r.Secs / 60)):$('{0:00}' -f ($r.Secs % 60)) minutes counted."
+    Invoke-STCall 'Get-STGameSay' @(, $r) 'Reading the numbers...' { param($q, $err, $r)
+        if ($err) { $UI.GameSay.Text = "The recording could not be read: $err"; return }
+        Show-STGame $r $q.Result; if ($r.Count -ge 200 -and $r.Secs -ge 25) { Save-STRun $r $q.Result.Limit }; Show-STRuns
+    } $r
+}
+function Show-STGame($r, $d) {
+    $p = $UI.GameOut; $p.Children.Clear()
+    if (@($r.Curve).Count -ge 10) {
+        [void]$p.Children.Add((New-STText 'FPS in every second of the recording' 12 'Muted' -Margin '0,12,0,4')); $g = New-Object ShadowFx.LiveGraph; $g.Height = 200; [void]$g.Add('FPS', 'FPS', '#F36BE6', 0); $g.Whole([double[]]$r.Curve); [void]$p.Children.Add($g)
+    }
+    [void]$p.Children.Add((New-STRows $d.Rows))
+    if (@($r.Drivers).Count) { [void]$p.Children.Add((New-STTable @('DRIVER', 'LONGEST', 'TOO LONG', 'WHAT IT IS') @($r.Drivers | Select-Object -First 8 | ForEach-Object { , @($_.Name, @(('{0:N0} {1}s' -f $_.Max, [char]0xB5), $(if ($_.Max -ge 1000) { 'Bad' } elseif ($_.Max -gt 100) { 'Warn' } else { 'Good' })), "$($_.Long) times", (Get-STDriverSay $_.Name)[0]) }) @(150, 90, 100, 0))) }
+    Add-STFindings $p $d.Find
+    $ids = @($d.Find | ForEach-Object { if (@($_).Count -gt 2) { $_[2] } } | Select-Object -Unique | Where-Object { Test-STCanApply $_ })
+    if ($ids.Count) { $b = New-STButton 'Turn on what helps' 'Primary' { try { Show-STApplyList 'What helps here' @($this.Tag) } catch { Show-STError $_ } } $ids '' '0,12,0,0'; $b.HorizontalAlignment = 'Left'; [void]$p.Children.Add($b) }
+}
+# The last six recordings: when, game, average, 1% low, stutters in percent of the time, limit, seconds, switches that were on
+function Save-STRun($r, [string]$Limit) {
+    $f = { param($q) ([double]$q).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) }; $on = @($UI.State.Keys | Where-Object { $UI.State[$_].On } | Sort-Object) -join ' '
+    $new = @((Get-Date).ToString('yyyy-MM-dd HH:mm'), ($r.Game -replace '\|', ' '), (& $f $r.Fps), (& $f $r.Low1), (& $f $r.StutPct), $Limit, [string]$r.Secs, $on) -join '|'
+    Save-STUiPref @{ Runs = (@($new) + @(Get-STRuns) | Select-Object -First 6) -join "`n" }
+}
+function Get-STRuns { $o = Get-STUiPref; if ($o -and $o.Runs) { foreach ($x in ([string]$o.Runs).Split("`n")) { if ($x.Split('|').Count -eq 8) { $x } } } }
+function Show-STRuns {
+    $p = $UI.RunsOut; if (-not $p) { return }; $p.Children.Clear(); $l = @(Get-STRuns); if (-not $l.Count) { return }; $ci = [Globalization.CultureInfo]::InvariantCulture
+    $lim = @{ gpu = 'graphics card'; cpu = 'processor'; both = 'both'; cap = 'a limit'; none = 'none'; '?' = 'not known' }
+    [void]$p.Children.Add((New-STText 'Your last recordings' 13 'Text' 'SemiBold' -Margin '0,16,0,0'))
+    [void]$p.Children.Add((New-STTable @('WHEN', 'GAME', 'AVERAGE', '1% LOW', 'STUTTERS', 'HELD BACK BY') @($l | ForEach-Object { $x = $_.Split('|'); , @(([datetime]$x[0]).ToString('MMM d, h:mm tt', $ci), $x[1], "$([int][double]$x[2])", "$([int][double]$x[3])", "$($x[4])%", $lim[$x[5]]) }) @(130, 190, 80, 70, 85, 0)))
+    $old = @($l | Select-Object -Skip 1 | Where-Object { $_.Split('|')[1] -eq $l[0].Split('|')[1] })[0]; if ($old) { Add-STFindings $p @(Get-STRunDiff $old $l[0]) }
+    [void]$p.Children.Add((New-STText 'To compare a change, play the same place in the game for the same time, before and after it, and do it twice.' 12 'Faint' -Wrap -Margin '0,6,0,0'))
+}
+# ---------------------------------------------------------------------------
+#  Find the problem (6.0): what went wrong, tasks of other programs, the registry list
+# ---------------------------------------------------------------------------
+function New-STTroubleCard {
+    $c = New-STCard 'What went wrong on this PC?' 'Windows writes down blue screens, sudden restarts, hardware errors, faults of drives and graphics drivers, full memory and crashed programs. This reads the last 30 days and says what they point to. It changes nothing.' ([string][char]0xE7BA); $UI.Spots.trouble = $c
+    $b = New-STButton 'Look for problems' 'Primary' { Invoke-STCall 'Get-STTroubles' @() 'Reading what Windows noted...' { param($r, $err) Show-STTroubles $r.Result $err } } $null ([string][char]0xE768) '0,12,0,0'; $b.HorizontalAlignment = 'Left'
+    [void]$c.Child.Children.Add($b); $UI.TroubleOut = New-STPanel -Margin '0,8,0,0'; [void]$c.Child.Children.Add($UI.TroubleOut); return $c
+}
+function Show-STTroubles($d, $err) {
+    $p = $UI.TroubleOut; $p.Children.Clear(); if ($err -or -not $d) { [void]$p.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }
+    if (@($d.Rows).Count) { [void]$p.Children.Add((New-STTable @('WHAT', 'HOW OFTEN', 'LAST TIME') @($d.Rows | ForEach-Object { , @($_[0], @($_[1], $_[3]), $_[2]) }) @(300, 110, 0))) }
+    Add-STFindings $p $d.Find
+}
+function New-STTaskCard {
+    $c = New-STCard 'Scheduled tasks of other programs' 'Programs can also start by the clock. Update tasks keep programs safe, so leave those of browsers and drivers on. Turn off what you do not need, for example trial programs. Tasks of Windows itself are not in this list.' ([string][char]0xE823); $UI.Spots.tasks = $c
+    $b = New-STButton 'Show them' 'Ghost' { Update-STOtherTasks } $null '' '0,12,0,0'; $b.HorizontalAlignment = 'Left'; [void]$c.Child.Children.Add($b)
+    $UI.TaskPanel = New-STPanel -Margin '0,10,0,0'; [void]$c.Child.Children.Add($UI.TaskPanel); return $c
+}
+function Update-STOtherTasks {
+    Invoke-STCall 'Get-STOtherTasks' @() 'Reading the scheduled tasks...' { param($r, $err)
+        Show-STStartup $r $err $UI.TaskPanel 'No program has a scheduled task here.' 'On = Windows starts it by the clock' {
+            Invoke-STCall 'Set-STOtherTask' @(([string]$this.Tag).Substring(5), [bool]$this.IsChecked) 'Changing the task...' { param($r, $err) if ($err) { Show-STMessage 'Task not changed' $err } else { Set-STStatus 'Task changed.' }; Update-STOtherTasks }
+        }
+    }
+}
+# ----- The registry values of the switches in one file, and a backup of them that works without this app
+function New-STRegCard {
+    $c = New-STCard 'The registry values of the switches' 'The exact path of every value in the list, what it controls, what it brings, what it needs, the value now, the value of the tweak and the one from before. The backup is a normal .reg file: a double-click puts the values of this list back, also without Shadow Tweaks. Not in it: services, the power plan, device and screen settings, single games, startup apps, tasks and driver settings. "Undo everything" on the Home page puts back all of it.' ([string][char]0xE8F1); $UI.Spots.reg = $c
+    $w = New-STWrap -Margin '0,12,0,0'
+    [void]$w.Children.Add((New-STButton 'Open the list' 'Primary' { Invoke-STCall 'Get-STRegBook' @() 'Reading the registry values...' { param($r, $err) if ($err) { Show-STMessage 'The list could not be made' $err } else { try { Save-STRegList $r.Result } catch { Show-STError $_ } } } } $null ([string][char]0xE8A7) '0,0,10,8'))
+    [void]$w.Children.Add((New-STButton 'Save a backup' 'Ghost' { Invoke-STCall 'Save-STRegFile' @((Get-STDesk)) 'Saving the values from before...' { param($r, $err) if ($err) { Show-STMessage 'No backup was saved' $err } else { Show-STMessage 'Backup saved' "It is on your desktop:`n$($r.Result)`n`nTo use it, double-click it, say yes, and restart the PC. It holds the registry values of the switches from before Shadow Tweaks changed them. Values that you never changed stay as they are now.`n`nDo you want to remove Shadow Tweaks? Use `"Undo everything`" on the Home page first: that also puts back services, devices, the power plan and the rest." } } } $null ([string][char]0xE74E) '0,0,10,8'))
+    [void]$c.Child.Children.Add($w); return $c
+}
+function Get-STDesk { $d = [Environment]::GetFolderPath('Desktop'); if (-not $d) { $d = $env:USERPROFILE }; return $d }
+function Save-STRegList($Book) {
+    $h = { param($s) [Net.WebUtility]::HtmlEncode([string]$s) }; $o = New-Object System.Text.StringBuilder; $seen = 0
+    [void]$o.Append("<!DOCTYPE html><html lang=`"en`"><head><meta charset=`"utf-8`"><title>Shadow Tweaks registry list</title><style>body{font:15px/1.5 Segoe UI,sans-serif;background:#0d0818;color:#e8e0f0;max-width:1100px;margin:32px auto;padding:0 16px}h1{font-size:26px}h2{font-size:18px;margin:34px 0 4px;color:#f36be6}p{margin:4px 0}table{border-collapse:collapse;width:100%;margin-top:8px}td,th{border:1px solid #3a2550;padding:6px 8px;text-align:left;vertical-align:top;font-size:13px}th{color:#a99bb8}code{word-break:break-all}.on{color:#3ddc97}</style></head><body>")
+    [void]$o.Append("<h1>The registry values of the switches</h1><p>Version $(& $h $ST.Version), $((Get-Date).ToString('MMMM d, yyyy', [Globalization.CultureInfo]::InvariantCulture)). Press Ctrl+F to search. HKLM is HKEY_LOCAL_MACHINE, HKCU is HKEY_CURRENT_USER.</p><p><b>Back up:</b> `"Save a backup`" on the Advanced page of Shadow Tweaks writes the values of this list from before into one .reg file. By hand: in regedit click the key, then File, Export. <b>Restore:</b> click the switch in Shadow Tweaks again, or double-click the .reg file. </p><p><b>Not in this list:</b> services, the power plan, device and screen settings, single games, startup apps, tasks and driver settings. `"Undo everything`" in Shadow Tweaks puts those back too.</p>")
+    foreach ($g in @($Book | Group-Object Id)) {
+        $t = $ST.ById[$g.Name]; $seen++; $say = Get-STEffect $g.Name; $on = ''; if ($UI.State[$g.Name] -and $UI.State[$g.Name].On) { $on = ' <span class="on">on</span>' }
+        [void]$o.Append("<h2>$(& $h $t.Name)$on</h2><p>$(& $h "$($t.Desc) $($t.Info)".Trim())</p>"); if ($say.Text) { [void]$o.Append("<p><b>What it brings:</b> $(& $h $say.Text)</p>") }; [void]$o.Append("<p><b>Works on:</b> $(& $h (Get-STFitWord $t))$(if ($t.Note) { " <b>Counts after:</b> $(& $h $t.Note)" })</p>")
+        [void]$o.Append('<table><tr><th>Key</th><th>Value</th><th>Now</th><th>With the tweak</th><th>Before</th></tr>')
+        foreach ($x in $g.Group) { [void]$o.Append("<tr><td><code>$(& $h ($x.P -replace ':\\', '\'))</code></td><td><code>$(& $h $x.N)</code></td><td>$(& $h $x.Now)</td><td>$(& $h $x.On)</td><td>$(& $h $x.Was)</td></tr>") }
+        [void]$o.Append('</table>')
+    }
+    [void]$o.Append('</body></html>'); $f = Join-Path (Get-STDesk) 'Shadow Tweaks registry list.html'; [IO.File]::WriteAllText($f, $o.ToString(), (New-Object Text.UTF8Encoding $false)); Start-STTool 'explorer.exe' "`"$f`""; Set-STStatus "The list with $seen tweaks is on your desktop."
+}
+# ----- NVIDIA settings for one game (6.0): the card on the Graphics page
+function New-STNvGameCard {
+    $c = New-STCard 'NVIDIA settings for one game' 'The switches on this page count for all games. Here one game gets its own values, and those win: the lowest delay for a shooter, even frames for a story game. They lie in the NVIDIA driver, in the profile of that game. No file of the game is touched.' ([string][char]0xE7FC); $UI.Spots.pergame = $c
+    $b = New-STButton 'Show my games' 'Primary' { Invoke-STCall 'Get-STGames' @() 'Reading your games...' { param($r, $err) Show-STNvGames $r $err } } $null '' '0,12,0,0'; $b.HorizontalAlignment = 'Left'; [void]$c.Child.Children.Add($b)
+    $UI.NvGames = New-STWrap -Margin '0,12,0,0'; $UI.NvGameOut = New-STPanel; foreach ($x in $UI.NvGames, $UI.NvGameOut) { [void]$c.Child.Children.Add($x) }; return $c
+}
+function Show-STNvGames($r, $err) {
+    $w = $UI.NvGames; $w.Children.Clear(); $UI.NvGameOut.Children.Clear(); if ($err) { [void]$w.Children.Add((New-STText "$err" 12.5 'Warn' -Wrap)); return }; $l = @($r.Result | Where-Object { $_.Exists })
+    if (-not $l.Count) { [void]$w.Children.Add((New-STText 'No games yet. Press "Find my games" on the Games page first.' 12.5 'Muted' -Margin '0,6,12,0')); [void]$w.Children.Add((New-STButton 'Open Games' 'Ghost' { Show-STPage 'Games' })); return }
+    foreach ($g in $l) { [void]$w.Children.Add((New-STPick ([string]$g.Name) 'nvgame' ([string]$g.Exe) $false { Invoke-STCall 'Get-STNvGame' @([string]$this.Tag) 'Reading the settings of this game...' { param($r, $err) Show-STNvGame $r $err } })) }
+}
+# One row of choices for each setting. What fits none of them was set somewhere else and is named as it is.
+function Show-STNvGame($r, $err) {
+    $p = $UI.NvGameOut; $p.Children.Clear(); if ($err) { [void]$p.Children.Add((New-STText "The NVIDIA driver did not answer: $err" 12.5 'Warn' -Wrap)); return }; $d = $r.Result; $exe = [string]$d.Exe; $lock = -not ($ST.Hw.IsAdmin -or $UI.Snapshot)
+    [void]$p.Children.Add((New-STText ([IO.Path]::GetFileName($exe)) 12 'Faint' -Margin '0,10,0,2'))
+    foreach ($k in $Global:STNvGame.Keys) {
+        $s = $Global:STNvGame[$k]; $pick = $s.Pick; if ($k -eq 'cap') { $pick = [ordered]@{}; $c = Get-STNvCaps; foreach ($n in $c.Keys) { $pick[$n] = @{ $s.Ids[0] = $c[$n] } } }
+        $own = @($s.Ids | Where-Object { $d.Vals[$_] }).Count; $hit = ''; if ($own) { foreach ($n in $pick.Keys) { if (-not @($s.Ids | Where-Object { [string]$(if ($null -eq $d.Vals[$_]) { 0 } else { $d.Vals[$_] }) -ne [string]$pick[$n][$_] }).Count) { $hit = $n; break } } }
+        [void]$p.Children.Add((New-STText $s.Name 13 'Text' 'SemiBold' -Margin '0,10,0,6')); $w = New-STWrap; $all = @{}; foreach ($i in $s.Ids) { $all[$i] = '~absent~' }
+        $rows = @(, @('As for all games', $all, (-not $own))); foreach ($n in $pick.Keys) { $rows += , @($n, $pick[$n], ($hit -eq $n)) }; if ($own -and -not $hit) { $rows += , @('Your own value', $null, $true) }
+        foreach ($x in $rows) { $b = New-STPick $x[0] "nvgame$k" @{ Exe = $exe; Want = $x[1] } $x[2] { if ($this.Tag.Want) { Invoke-STCall 'Set-STNvGame' @($this.Tag.Exe, $this.Tag.Want) 'Saving in the NVIDIA driver...' { param($r, $err, $exe) if ($err) { Show-STMessage 'Setting not saved' $err; Invoke-STCall 'Get-STNvGame' @([string]$exe) 'Reading the settings of this game...' { param($r, $err) Show-STNvGame $r $err } } else { Set-STStatus 'Saved. It counts from the next start of the game.'; Show-STNvGame $r $null } } $this.Tag.Exe } }; $b.IsEnabled = -not $lock; [void]$w.Children.Add($b) }
+        [void]$p.Children.Add($w)
+    }
+    $say = 'A shooter: no limit, V-Sync off, Low Latency Mode on. With NVIDIA Reflex turned on in the game, Reflex takes over the last one. A story game: a limit you reach everywhere, and the rest as for all games. Profiles of the NVIDIA app and this card are the same thing, so a change there shows up here too.'; if ($ST.Hw.IsLaptop) { $say += ' On a laptop whose screen hangs on the built-in graphics the V-Sync choice here does nothing: turn V-Sync off in the game.' }
+    if ($lock) { $say = 'Start Shadow Tweaks as administrator to change these. ' + $say }; [void]$p.Children.Add((New-STText $say 12.5 'Muted' -Wrap -Margin '0,10,0,0'))
+    if ($d.Ours -and -not $lock) { $w = @{}; foreach ($s in $Global:STNvGame.Values) { foreach ($i in $s.Ids) { $w[$i] = '' } }
+        $b = New-STButton 'As it was before' 'Ghost' { Invoke-STCall 'Set-STNvGame' @($this.Tag.Exe, $this.Tag.Want) 'Putting this game back...' { param($r, $err) if ($err) { Show-STMessage 'Not put back' $err } else { Set-STStatus 'This game has its own old settings again.'; Show-STNvGame $r $null } } } @{ Exe = $exe; Want = $w } '' '0,12,0,0'; $b.HorizontalAlignment = 'Left'; [void]$p.Children.Add($b) }
+}
+# Level 4 and 5 of the laptop guide (6.0). The fields are the same as in the first three levels. Numbers and their sources: docs/r59/cooling.md.
+$Global:STLapSteps['Level 4'] = @(
+    @{ T = 'Record your game before you change anything'; Cat = 'Monitoring'; Fx = 'Nothing, it only measures'; Fit = 'Every PC with Windows 10 or 11, 64-bit'; Go = 'spot:Live:game'; B = 'Open the recorder'
+       Do = 'Press "Record my game", play the same place for 3 to 5 minutes, come back and press Stop.', 'Change one thing only, and record the same place again. The card compares both recordings by itself.', 'Same game, same mode, charger in, same room, same FPS limit or none. Let a laptop cool down in between.', 'Look at the 1% low and the stutters more than at the average.'
+       Gain = 'On a strong laptop most changes bring little. Without a recording nobody can tell that from luck.'
+       Bad = 'None. The recording lies on your PC and is deleted after it was read.'; Try = 'Record twice without a change first. That is how much the numbers move by themselves.'; Undo = 'Nothing to undo.'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.' },
+    @{ T = 'The strongest mode of the maker, only if it pays off'; Cat = 'Power'; Fx = 'FPS, heat and noise'; Fit = 'Gaming laptops with a mode above Performance, such as Turbo, Extreme, Unleash or G-Mode'; Go = 'spot:Live:game'; B = 'Open the recorder'
+       Do = 'Original charger in, laptop on a hard surface with the back raised.', 'Record 10 minutes of your game in the normal performance mode with "Record my game" on the Live page.', 'Let the laptop cool down for 10 minutes. Then record the same game in the strongest mode.', 'Keep the strongest mode only if the 1% low is clearly higher and the battery does not drain.'
+       Gain = 'The processor and the graphics chip may use more power. How much that brings differs from laptop to laptop. In one test the step from Balanced to Performance gave 14.5% more FPS.'
+       Bad = 'The fans run at or near full speed. On some HP laptops the strongest modes take extra power from the battery even while the charger is in. On Dell G laptops the change can freeze the picture for about a second, so do it before the match.'
+       Try = 'Compare the 1% low and the stutters of both recordings.'; Undo = 'Pick Performance or Balanced in the app of the maker.'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.' },
+    @{ T = 'See how much power the graphics card gets'; Cat = 'Graphics'; Fx = 'FPS'; Fit = 'Laptops with NVIDIA graphics, when the driver says it'; Gpu = 'NVIDIA'; Go = 'spot:Laptop:check'; B = 'Check my laptop'
+       Do = 'Press the button. The row "Graphics power" shows the limit in watts right now and the highest one your laptop allows.', 'Is the limit far below the highest one? Charger in, performance mode on, and look again.', 'The same graphics card can have twice the power in another laptop. That is decided by the maker, and no tweak changes it.'
+       Gain = 'You see if the laptop holds the card back, and if there is something left to get.'
+       Bad = 'None.'; Try = 'Read the value once in balanced mode and once in performance mode.'; Undo = 'Nothing to undo.' },
+    @{ T = 'Graphics settings for one game only'; Cat = 'Graphics'; Fx = 'FPS, input delay or picture, as you choose'; Fit = 'NVIDIA and AMD graphics'; Go = 'spot:GPU:pergame'; B = 'Open it'
+       Do = 'NVIDIA: press the button and pick the game. It can get its own FPS limit, V-Sync, Low Latency Mode and power mode. Everything else stays as for all games.', 'AMD: AMD Software, Gaming, Games. Pick the game and change it there. Those values win over the ones for all games.'
+       Gain = 'A shooter gets the lowest delay and a story game even frames, without switching each time.'
+       Bad = 'One more place to look at when a game behaves oddly.'; Try = 'Start the game and look at its FPS limit.'; Undo = 'The button "As it was before" in the same card.'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.' },
+    @{ T = 'Frame pacing: one limit, in the right place'; Cat = 'Frame pacing'; Fx = 'Stability and input delay'; Fit = 'Strong laptops that go far above the refresh rate'; Go = 'page:Games'; B = 'Open Games'
+       Do = 'Shooters with Reflex: no limit, V-Sync off. Or with a G-SYNC screen: Reflex on in the game and V-Sync on in the NVIDIA driver. Only both together hold the FPS just below the refresh rate.', 'AMD with FreeSync: a limit a few FPS below the refresh rate.', 'Story games: a limit you hold everywhere, for example 90 or 120.', 'Never two limits at once (game, driver, RTSS). The lower one wins and the other adds uneven frames.'
+       Gain = 'Even frame times feel smoother than a higher average that jumps.'
+       Bad = 'A lower average on the counter.'; Try = 'Record it: the 1% low should come closer to the average.'; Undo = 'Take the limit out again.' },
+    @{ T = 'Memory at its full speed'; Cat = 'Memory'; Fx = 'FPS, most of all the 1% low'; Fit = 'Laptops with memory slots'; Go = 'spot:Laptop:check'; B = 'Check my memory'
+       Do = 'Press the button. It shows the speed the memory runs at and the speed on its label.', 'Two equal sticks from one pack. Two different ones run at the slower speed, some not in pairs.', 'A few laptops with HX processors have XMP in the BIOS. On most the maker sets the speed, and faster memory than that brings nothing. Have your BitLocker recovery key ready before you change anything in the BIOS (aka.ms/myrecoverykey).'
+       Gain = 'The processor waits less for data. It shows when the processor is the limit, so with low settings and high FPS.'
+       Bad = 'XMP can make the laptop unstable. Then turn it off again.'; Try = 'Record a map where the processor is the limit.'; Undo = 'Turn XMP off again, or put the old sticks back.' },
+    @{ T = 'BIOS switches of strong laptops'; Cat = 'BIOS'; Fx = 'FPS and stability'; Fit = 'Gaming laptops'; Go = 'page:BIOS'; B = 'Open BIOS'
+       Do = 'Worth a look: Discrete graphics or MUX, Performance mode, Resizable BAR (leave it on), Fan always on.', 'Leave alone: Secure Boot, TPM and virtualization. Anti-cheats and Windows need them.', 'Write down every value before you change it. One change at a time. Have your BitLocker recovery key ready before you change anything in the BIOS (aka.ms/myrecoverykey).'
+       Gain = 'The switches the maker built in are the ones that are safe for this laptop.'
+       Bad = 'A wrong value can keep Windows from starting. Then set the value you wrote down again. Be careful with "Load defaults": it also resets the storage mode (VMD, RAID, AHCI), and Windows only starts with the one it was installed with.'; Try = 'Record the same map before and after.'; Undo = 'Set the value you wrote down.' },
+    @{ T = 'Record and stream with little loss of FPS'; Cat = 'Apps'; Fx = 'FPS and stability'; Fit = 'Graphics chips with a video encoder: GTX 16 and RTX, RX 6000 and newer (not RX 6300M to 6550M, 6400 and 6500 XT), Intel since 2015'
+       Do = 'In OBS: Settings, Output, Encoder: NVENC (NVIDIA), AMF (AMD) or QuickSync (Intel), never x264 on a laptop.', 'Record at 1080p with 60 FPS. The game may run higher.', 'Turn Instant Replay off when you do not use it.'
+       Gain = 'The encoder is a part of its own in the graphics chip, so the game loses only a few percent.'
+       Bad = 'Slightly bigger files than with x264.'; Try = 'Record the FPS with and without OBS.'; Undo = 'Pick the old encoder.' },
+    @{ T = 'A cooling pad that seals the bottom'; Cat = 'Cooling'; Fx = 'Heat, and FPS only when heat slows the laptop down'; Fit = 'Laptops that take in air at the bottom and slow down because of heat'; Go = 'spot:Laptop:heat'; B = 'Measure it'
+       Do = 'First find out if heat slows your laptop down: record 10 minutes with the button. If it holds its speed, save the money.', 'Look where your laptop takes in air. Only openings at the bottom gain from a pad.', 'A pad with a foam ring presses its air into these openings. A plain pad with small fans mostly blows against the case.', 'Put the laptop on so that the foam closes all around and no opening at the back or the sides is covered.', 'Record again and compare.'
+       Gain = 'In one test a sealed pad made the hottest moment of the graphics chip 9 degrees cooler, 72 instead of 81. The FPS stayed the same, because heat did not slow that laptop down. Plain pads brought between 0 and 12 degrees on the processor.'
+       Bad = 'It costs money and is loud. One laptop went from 54 to 59 dB with a plain pad.'
+       Try = 'The same 10 minutes of the same game with and without the pad, in the same room.'; Undo = 'Take the laptop off the pad.' },
+    @{ T = 'Clean inside and new thermal paste'; Cat = 'Cooling'; Fx = 'Heat and noise, and FPS only when heat slows the laptop down'; Fit = 'Laptops that got hotter or louder over the years, not new ones'; Go = 'spot:Laptop:cool'; B = 'Cooling and fans'
+       Do = 'Do the free steps first: raise the back, blow the dust out from outside, set an FPS limit. Record again.', 'Still too hot: ask the maker if opening the laptop touches the warranty. With warranty left, let the maker do it.', 'A repair shop cleans fans and fins and puts on new paste or a PTM7950 pad. Name your exact model: some laptops use liquid metal, and that is work for a shop.', 'Record 10 minutes before and after, in the same mode and the same room.'
+       Gain = 'Cooler chips and quieter fans when dust or old paste was the reason. Reports reach from no difference to 9 degrees. PTM7950 is not colder than fresh paste, it stays good longer.'
+       Bad = 'It costs money. Whoever opens the laptop without practice can break clips, cables or the board.'
+       Try = 'Compare temperature and clock speed of both recordings. Only one of the two says nothing.'; Undo = 'Cannot be undone, and does not have to be.' },
+    @{ T = 'Experimental: overclock only with the switch of the maker'; Cat = 'Graphics'; Fx = 'FPS'; Fit = 'Gaming laptops whose own app or the NVIDIA app offers it'; Go = 'spot:Laptop:cool'; B = 'Show the app of my maker'
+       Do = 'First check that the laptop does not slow itself down. If it does, more clock speed brings nothing.', 'Use only the function of the maker (for example Armoury Crate, Legion Space or OMEN Gaming Hub, on models that have it) or "Automatic tuning" in the NVIDIA app. Small steps.', 'Never raise the voltage, never flash a foreign graphics BIOS, never unlock a power limit with hacked drivers.'
+       Gain = 'A few percent more FPS when the graphics card is the limit and there is cooling left.'
+       Bad = 'Crashes when it is too much, more heat, and on some laptops trouble with the warranty.'; Try = 'Record the same map before and after, then play an evening without a crash.'; Undo = 'Set the function of the maker back to 0 or Default.' },
+    @{ T = 'Experimental: undervolting, only where the maker offers it'; Cat = 'Processor'; Fx = 'Heat, and it can cost stability'; Fit = 'Few laptops: some OMEN models in OMEN Gaming Hub, some XMG and ASUS ROG models in the BIOS'; Go = 'page:BIOS'; B = 'BIOS page'
+       Do = 'Look in the app of the maker or in the BIOS for "Undervolt" or "Voltage offset". Nothing there: stop here. Makers have locked it since 2019 because of a security hole, and that lock should stay. Have your BitLocker recovery key ready before you change anything in the BIOS (aka.ms/myrecoverykey).', 'If it is there, take the smallest step below zero that it offers.', 'Run "Long test" under "Processor test" on the CPU page, then play for a day. Only then take the next step.', 'A crash, a frozen picture or a blue screen: back to 0.'
+       Gain = 'The processor needs less power for the same speed. XMG measured 11% more points in a load program on one of its laptops. A test with games was not found, so expect nothing for FPS until you have measured it.'
+       Bad = 'Too much makes games crash or the laptop restart, sometimes only after days. A BIOS update can take the option away again.'
+       Try = 'The 10-minute recording before and after: same clock speed, lower temperature.'; Undo = 'Set the offset back to 0.' }
+)
+$Global:STLapSteps['Level 5'] = @(
+    @{ T = 'Processor or graphics card: which one is the limit?'; Cat = 'Processor and graphics'; Fx = 'FPS'; Fit = 'Every PC'; Go = 'spot:Live:game'; B = 'Open the recorder'
+       Do = 'Record 3 minutes of your game. The result names the limit.', 'Graphics card: a lower resolution or an upscaler, then shadows, effects and reflections.', 'Processor: lower view distance and crowds, close programs, take the performance mode. A lower resolution does not help then.', 'Neither, with nearly even frames: it is an FPS limit or V-Sync.', 'Look at "Busiest part of the game" and "Whole processor" in the result. One core near 100% while the whole processor is far from busy means that one part of the game is the limit. Fixed cores or a higher priority do not help then. Lower view distance, crowds and shadows do.'
+       Gain = 'You change the settings that count and leave the others pretty.'
+       Bad = 'None.'; Try = 'Change one of them and record again.'; Undo = 'Set the option back in the game.'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.' },
+    @{ T = 'Heat, power limit or charger: find the real reason'; Cat = 'Monitoring'; Fx = 'Nothing, it only measures'; Fit = 'Every laptop'; Go = 'spot:Laptop:heat'; B = 'Record 10 minutes'
+       Do = 'Record 10 minutes of a heavy game with the button.', 'The processor gets slower and is within 5 degrees of its limit: heat. Raise the back, clean the dust out, let the fans turn up earlier.', 'The processor gets slower and stays 10 degrees or more below its limit: power limit. Cleaning does not help. Use the performance mode of the maker and the original charger.', 'The battery gets emptier while the charger is in: the charger is too weak, or it is in the wrong port.', 'Nothing gets slower and the FPS are still low: lower the settings in the game, and look at the memory in "Check my laptop".'
+       Gain = 'You spend your time and money on the right thing.'
+       Bad = 'None. The temperature of the processor needs "Get the driver" on the CPU page.'
+       Try = 'Change one thing, then record again.'; Undo = 'Nothing to undo.' },
+    @{ T = 'Ask the NVIDIA chip why it holds back'; Cat = 'Monitoring'; Fx = 'Nothing, it only shows'; Fit = 'Laptops with NVIDIA graphics'; Gpu = 'NVIDIA'; Go = 'spot:Tools:cmds'; B = 'Commands'
+       Do = 'Start your game in a window and leave it running.', 'Open the Command Prompt and type: nvidia-smi -q -d TEMPERATURE,POWER,PERFORMANCE', '"GPU Target Temperature" is the point where the chip of this laptop starts to hold back. On most laptops it is 87, on some 75 to 82.', '"SW Power Cap: Active" in a heavy game is normal: the chip runs at the power limit of the laptop.', '"SW Thermal Slowdown: Active" means heat only when the temperature is within 5 degrees of that target. On cool laptops it shows up together with the power limit and means nothing.', '"HW Thermal Slowdown: Active" is real overheating. Stop the game and clean the laptop.'
+       Gain = 'You see if more cooling can help at all. A chip at its power limit does not get faster on a cooling pad.'
+       Bad = 'None.'; Try = 'Do it once cold and once after 10 minutes.'; Undo = 'Nothing to undo.' },
+    @{ T = 'The battery gets empty although the charger is in'; Cat = 'Power'; Fx = 'FPS and stability'; Fit = 'Gaming laptops, and laptops that charge with USB-C'; Go = 'spot:Laptop:check'; B = 'Check my laptop'
+       Do = 'Use the charger that came with the laptop, in its own socket and not in a USB-C port.', 'Read the label of the charger: volts times amperes are the watts. 20 V and 11.5 A are 230 W.', 'Take the normal performance mode instead of the strongest one, or set an FPS limit. Record again.', 'Look in the app of the maker for a charge limit such as 60 or 80%. The battery then stays at that mark on purpose.', 'It still drains with the original charger in the normal performance mode: ask the maker. Charger, socket or battery can be the reason.'
+       Gain = 'The laptop gets the power it was built for. One test found 47 percent less performance with a 61 or 100 W USB-C charger instead of the original one with 280 W.'
+       Bad = 'The original charger is heavier to carry.'; Try = '"Does your laptop slow itself down?" also shows if the battery lost charge while you played.'; Undo = 'Nothing to undo.' },
+    @{ T = 'Is the memory really too small?'; Cat = 'Memory'; Fx = 'Stability'; Fit = 'Every PC'; Go = 'spot:Live:game'; B = 'Open the recorder'
+       Do = 'Record your game. The result says how little memory was left at the worst moment, and if Windows had to fetch data from the drive instead.', 'Short of memory? Close the browser first and record again. Still short? Then more memory is the answer, not a tweak.'
+       Gain = 'You know if more memory would help before you buy it.'
+       Bad = 'None.'; Try = 'Record again with the browser closed.'; Undo = 'Nothing to undo.'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.' },
+    @{ T = 'Crackling sound and short freezes: which driver is it?'; Cat = 'Driver delay (DPC and interrupts)'; Fx = 'Input delay and stability'; Fit = 'Every PC'; Go = 'spot:Live:game'; B = 'Open the recorder'
+       Do = 'Press "Find the driver behind stutters", go into the game, and play for one minute where it stutters.', 'The result names a driver only when it held a processor core for a good part of a long frame. It also says what helps against it.', 'A driver with more than 1,000 microseconds stands out, even when you felt nothing. Up to 100 is good.'
+       Gain = 'A driver that holds a core for milliseconds stops the game and the sound. The average FPS never show it.'
+       Bad = 'None, it only measures. The file can reach 160 MB for a moment.'; Try = 'Record again after the new driver.'; Undo = 'Device Manager, the device, Properties, Driver, Roll Back Driver.'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.' },
+    @{ T = 'Crashes and restarts: what Windows noted'; Cat = 'Troubleshooting'; Fx = 'Stability'; Fit = 'Every PC'; Go = 'spot:Live:trouble'; B = 'Look for problems'
+       Do = 'Press the button. It reads blue screens, sudden restarts, hardware errors, faults of drives and graphics drivers from the last 30 days.', 'Follow the first red line. Then look again after a few days of play.'
+       Gain = 'It names the part that fails, so you do not have to guess.'
+       Bad = 'None, it only reads.'; Try = 'The list should stay empty for a week.'; Undo = 'Nothing to undo.' },
+    @{ T = 'Test the memory for faults'; Cat = 'Memory'; Fx = 'Stability'; Fit = 'PCs with blue screens or games that close by themselves'; Go = 'spot:Tools:cmds'; B = 'Show the commands'
+       Do = 'Save your work. Run mdsched.exe from the group "Performance" and pick "Restart now".', 'The result comes as a message after you sign in. One error is one too many.', 'With XMP or your own memory values: set them back to default and test again.'
+       Gain = 'Faulty memory looks like every other fault: blue screens, broken files, games that close.'
+       Bad = 'Takes 15 to 60 minutes, and the PC cannot be used meanwhile.'; Try = 'No errors twice in a row.'; Undo = 'Nothing to undo.'; Adm = 'Needed. Windows asks for them.' },
+    @{ T = 'Test the fans'; Cat = 'Cooling'; Fx = 'Nothing, it only tests'; Fit = 'Laptops with a full-speed fan mode in the app of the maker'; Go = 'spot:Laptop:cool'; B = 'Cooling and fans'
+       Do = 'Turn on the full-speed mode of the maker, for example Cooler Boost (MSI), G-Mode (Dell G Series), Turbo (Acer) or Max.', 'Hold your hand behind every outlet. Air must come out of each one.', 'Listen. Rattling or grinding points to a worn bearing, a silent side to a fan that stands still.', 'Turn the mode off again.'
+       Gain = 'A fan that stands still or an outlet full of dust explains heat that no setting can fix.'
+       Bad = 'Loud for a minute.'; Try = 'Compare left and right.'; Undo = 'Pick your usual mode again.' },
+    @{ T = 'Install the graphics driver fresh'; Cat = 'Drivers'; Fx = 'Stability'; Fit = 'PCs with a driver that crashes or a bad update'; Go = 'page:GPU'; B = 'Open Graphics'
+       Do = 'NVIDIA: start the installer, Custom, tick "Perform a clean installation".', 'AMD: run the AMD Cleanup Utility from amd.com, restart, then install the new driver.', 'Only when that fails: Display Driver Uninstaller (DDU) from its own website, in safe mode and offline. It is a tool of a third party. Is your drive encrypted, as on many laptops? Safe mode then asks for the BitLocker recovery key: have it ready first (aka.ms/myrecoverykey).'
+       Gain = 'Left-over files and old profiles of a broken driver are gone.'
+       Bad = 'Your settings in the driver are gone too. Turn the switches here on again afterwards.'; Try = '"Look for problems" shows no new driver faults.'; Undo = 'Install the older driver again.'; Adm = 'Needed. Windows asks for them.' },
+    @{ T = 'Find the program that disturbs (clean start)'; Cat = 'Windows'; Fx = 'Stability'; Fit = 'Every PC with stutters nobody can explain'
+       Do = 'Windows + R, msconfig, tab Services: tick "Hide all Microsoft services" first, then Disable all. Tick the anti-cheat of your game again: vgc (Valorant, League of Legends), EasyAntiCheat and BattlEye (Fortnite and many others). Without it the game does not start.', 'Task Manager, Startup apps: turn all off. Restart and play.', 'Stutter gone? Turn one half on again, restart, play. Keep halving until you have the program.'
+       Gain = 'Four or five restarts find one program among 30.'
+       Bad = 'Fan, touchpad and sound tools of the maker rest meanwhile. Do not leave it that way.'; Try = '"Record my game" on the Live page counts the stutters for you.'; Undo = 'msconfig, General, Normal startup, and turn the startup apps on again.'; Adm = 'Needed.' },
+    @{ T = 'Look through the scheduled tasks'; Cat = 'Background'; Fx = 'Stability'; Fit = 'Every PC'; Go = 'spot:Processes:tasks'; B = 'Show the tasks'
+       Do = 'Press the button, then "Show them". Read the name and what it starts.', 'Turn off what belongs to programs you do not use any more.', 'Leave updates of browsers and drivers, and the tools of the laptop maker on.'
+       Gain = 'A program that starts at 8 in the evening for a check can be the stutter in your match.'
+       Bad = 'A program may not update itself any more.'; Try = 'Play at the same hour as before.'; Undo = 'Click the switch again.'; Adm = 'Needed. Shadow Tweaks asks for them when it starts.' },
+    @{ T = 'Registry: see the values and save a backup'; Cat = 'Registry'; Fx = 'Nothing by itself'; Fit = 'Every PC'; Go = 'spot:Advanced:reg'; B = 'Open it'
+       Do = '"Open the list" shows the registry values of the switches: the exact path, what it controls, what it brings, what it needs, and the value from before.', '"Save a backup" writes the old values of this list into one .reg file.', 'Never load registry packs from the internet. Nobody can tell you what they change.'
+       Gain = 'You can check these values yourself and put them back without this app.'
+       Bad = 'None.'; Try = 'Open regedit and compare a value.'; Undo = 'Double-click the backup file and restart.' },
+    @{ T = 'VPN: better or worse?'; Cat = 'Network'; Fx = 'Ping'; Fit = 'Every PC'; Go = 'page:Network'; B = 'Open Network'
+       Do = 'Measure with "Before and after" on the Network page: "Before" without the VPN, "After" with it.', 'Keep it only when the ping is lower and the spikes are not more.'
+       Gain = 'A VPN is nearly always a detour. Only when your provider takes a bad way to the server can it be shorter.'
+       Bad = 'Some games and shops do not like a VPN.'; Try = 'The result on that page.'; Undo = 'Turn the VPN off.' },
+    @{ T = 'Install Windows again and keep everything'; Cat = 'Windows'; Fx = 'Stability'; Fit = 'Windows 11 22H2 or newer, when DISM and SFC did not help'
+       Do = 'Save your important files on another drive first.', 'Settings, System, Recovery, "Fix problems using Windows Update": Reinstall now. Programs, files and settings stay.', 'Afterwards press "Check everything again" on the Tools page: Windows can set some values back.'
+       Gain = 'Every damaged file of Windows is new, without setting up the PC again.'
+       Bad = 'Takes an hour or more, and the laptop must stay on the charger.'; Try = '"Look for problems" a week later.'; Undo = 'Cannot be undone, but nothing of yours is removed.'; Adm = 'Needed.' },
+    @{ T = 'When it is the hardware'; Cat = 'Troubleshooting'; Fx = 'Stability and your safety'; Fit = 'Every laptop'; Go = 'spot:Laptop:check'; B = 'Check my laptop'
+       Do = 'Stop using it at once: a bulging case or touchpad (swollen battery), a burnt smell.', 'Take it to a shop or the maker: a fan that rattles or stands still, a drive with errors, memory with errors, a charger that loses contact.', '"Drivers and BIOS for this laptop" shows the serial number the support asks for. Look at the warranty before you open the case.'
+       Gain = 'No tweak repairs a broken part.'
+       Bad = 'None.'; Try = 'The checks on this page are green again.'; Undo = 'Nothing to undo.' }
+)
+$Global:STLapLevels['Level 4'] = 'For strong gaming laptops that already run well. Every step is measured, and the experimental ones say so.'
+$Global:STLapLevels['Level 5'] = 'For experts, and for everybody with a fault nobody can explain. These steps find the reason instead of changing things.'
 # Shadow Booster: closed until its own key is typed in. An admin key opens it too.
 function Add-STBooster($pg) {
     $sec = New-STSection $pg 'Shadow Booster' 'Finds the fastest route to the game server that your line allows, shows it on the map, and checks 10 things that raise your ping.' $pg.Top -Full
@@ -21776,7 +22884,7 @@ using System.Net;
 using System.Threading;
 public class ShadowSpeed {
     long bytes; int running; volatile int gen; volatile bool stop; volatile string error;
-    public string Agent = "ShadowTweaks/5.9";
+    public string Agent = "ShadowTweaks/6.0";
     public long Bytes { get { return Interlocked.Read(ref bytes); } }
     public int Running { get { return Thread.VolatileRead(ref running); } }
     public bool Stop { get { return stop; } set { stop = value; } }
@@ -24333,6 +25441,7 @@ function Add-STAdvancedTools($pg) {
     $c = New-STCard 'These tweaks can cause problems' 'They can make games faster or lower delay, but each one has a real downside.' ([string][char]0xE7BA)
     [void]$c.Child.Children.Add((New-STWarnBox 'Each card says in its red box what can go wrong: lower security, more heat and power use, or Windows features that stop working. Shadow Tweaks asks before it changes the risky ones, and none are part of a profile or the recommended list. Make a restore point first (top right). If anything feels wrong afterwards, turn the tweak off again here or use Undo all.'))
     [void]$sec.Wrap.Children.Add($c)
+    [void]$sec.Wrap.Children.Add((New-STRegCard))
 }
 
 # ----- Game guides -----------------------------------------------------------------------------
@@ -25021,7 +26130,7 @@ function Initialize-STWindow {
             Set-STStatus 'Finishing the current change first. Shadow Tweaks closes by itself when it is done.'
         }
     })
-    $win.Add_Closed({ if ($UI.Bar) { $UI.Bar.Close() }; Stop-STPoll; Stop-STUsage; Stop-STSpeed; Stop-STChat; if ($UI.Timer) { $UI.Timer.Stop() }; if ($UI.BuildTimer) { $UI.BuildTimer.Stop() } })
+    $win.Add_Closed({ if ($UI.Bar) { $UI.Bar.Close() }; Stop-STPoll; Stop-STUsage; Stop-STSpeed; Stop-STGame; Stop-STChat; if ($UI.Timer) { $UI.Timer.Stop() }; if ($UI.BuildTimer) { $UI.BuildTimer.Stop() } })
     Initialize-STNav
     Set-STSpace ([bool]$UI.SpaceSwitch.IsChecked)
     $UI.Nav.IsEnabled = $false
